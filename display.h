@@ -171,20 +171,42 @@ inline void dispBuildVisible() {
   }
 }
 
-inline uint32_t dispTileHash(const uint16_t *fb, int tx, int ty) {
-  const uint32_t *p = (const uint32_t *)(fb + ty * 8 * kScreenW + tx * 8);
-  uint32_t h = 0x811C9DC5u;
-  for (int r = 0; r < 8; r++, p += kScreenW / 2) {
-    for (int i = 0; i < 4; i++) {
-      uint32_t k = p[i] * 0xCC9E2D51u;
-      k = (k << 15) | (k >> 17);
-      k *= 0x1B873593u;
-      h ^= k;
-      h = (h << 13) | (h >> 19);
-      h = h * 5 + 0xE6546B64u;
+// Hashes every tile of tile row ty whose bit is set in mask, into out[tx]. It walks the 8 pixel
+// rows once, left to right, so the PSRAM reads are sequential (one tile at a time would stride
+// 480 B per row and miss the cache on every row). Per tile the words are mixed in the same order
+// as a tile-by-tile walk: row by row, 4 words per row.
+inline void dispHashTileRow(const uint16_t *fb, int ty, uint32_t mask, uint32_t *out) {
+  uint32_t bits = mask;
+  while (bits) {
+    const int tx = __builtin_ctz(bits);
+    bits &= bits - 1;
+    out[tx] = 0x811C9DC5u;
+  }
+  const uint32_t *row = (const uint32_t *)(fb + ty * 8 * kScreenW);
+  for (int r = 0; r < 8; r++, row += kScreenW / 2) {
+    bits = mask;
+    while (bits) {
+      const int tx = __builtin_ctz(bits);
+      bits &= bits - 1;
+      const uint32_t *p = row + tx * 4;
+      uint32_t h = out[tx];
+      for (int i = 0; i < 4; i++) {
+        uint32_t k = p[i] * 0xCC9E2D51u;
+        k = (k << 15) | (k >> 17);
+        k *= 0x1B873593u;
+        h ^= k;
+        h = (h << 13) | (h >> 19);
+        h = h * 5 + 0xE6546B64u;
+      }
+      out[tx] = h;
     }
   }
-  return h ^ (h >> 16);
+  bits = mask;
+  while (bits) {
+    const int tx = __builtin_ctz(bits);
+    bits &= bits - 1;
+    out[tx] ^= out[tx] >> 16;
+  }
 }
 
 inline void dispSendRect(uint16_t *fb, int x, int y, int w, int h) {  // w, h multiples of 8
@@ -217,8 +239,6 @@ inline void dispInvalidate() {
   gDispForce = true;
 }
 
-// Sends what changed since the last commit, in one SPI transaction, top to bottom. Returns at
-// once when nothing was drawn.
 inline void dispBlTick() {
   if (!gDispBlPending) {
     return;
@@ -232,6 +252,8 @@ inline void dispBlTick() {
   }
 }
 
+// Sends what changed since the last commit, in one SPI transaction, top to bottom. Returns at
+// once when nothing was drawn.
 inline void dispCommit() {
   dispBlTick();
   if (!gDisplayOk || !gCanvas || (!gDispDirtyAny && !gDispForce)) {
@@ -247,12 +269,16 @@ inline void dispCommit() {
   const bool force = gDispForce;
   for (int ty = 0; ty < kDispTiles; ty++) {
     uint32_t m = (force ? 0xFFFFFFFFu : gDispDirty[ty]) & gDispVisible[ty];
+    uint32_t hashes[kDispTiles];
+    if (m) {
+      dispHashTileRow(fb, ty, m, hashes);
+    }
     uint32_t bits = m;
     while (bits) {
       const int tx = __builtin_ctz(bits);
       bits &= bits - 1;
       tilesChecked++;
-      const uint32_t h = dispTileHash(fb, tx, ty);
+      const uint32_t h = hashes[tx];
       uint32_t &stored = gDispTileHash[ty * kDispTiles + tx];
       if (!force && h == stored) {
         m &= ~(1u << tx);
