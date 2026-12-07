@@ -174,7 +174,7 @@ inline int16_t uiDiscChord(int16_t y, int16_t r) {
 }
 
 inline void uiFillDiscSide(bool right, int16_t radius, uint16_t color) {
-  if (!gDisplayOk || !gLcd || radius <= 0) {
+  if (!gDisplayOk || radius <= 0) {
     return;
   }
   for (int16_t y = kScreenCy - radius; y <= kScreenCy + radius; y++) {
@@ -186,11 +186,11 @@ inline void uiFillDiscSide(bool right, int16_t radius, uint16_t color) {
     const int16_t xR = xL + w - 1;
     if (right) {
       if (xR >= kScreenCx) {
-        gLcd->drawFastHLine(kScreenCx, y, xR - kScreenCx + 1, color);
+        dispHLine(kScreenCx, y, xR - kScreenCx + 1, color);
       }
     } else if (xL < kScreenCx) {
       const int16_t xEnd = xR < kScreenCx ? xR : (int16_t)(kScreenCx - 1);
-      gLcd->drawFastHLine(xL, y, xEnd - xL + 1, color);
+      dispHLine(xL, y, xEnd - xL + 1, color);
     }
   }
 }
@@ -216,7 +216,7 @@ inline bool uiTouchToPct(int16_t x, int16_t y, int *pct) {
 }
 
 inline void uiFillArcSpan(float start, float end, uint16_t color) {
-  if (!gDisplayOk || !gLcd || end <= start + 0.4f) {
+  if (!gDisplayOk || end <= start + 0.4f) {
     return;
   }
   while (start >= 360.0f && end >= 360.0f) {
@@ -224,15 +224,15 @@ inline void uiFillArcSpan(float start, float end, uint16_t color) {
     end -= 360.0f;
   }
   if (end <= 360.0f) {
-    gLcd->fillArc(kScreenCx, kScreenCy, kRingOuter, kRingInner, start, end, color);
+    dispFillArc(kScreenCx, kScreenCy, kRingOuter, kRingInner, start, end, color);
     return;
   }
   if (start < 359.5f) {
-    gLcd->fillArc(kScreenCx, kScreenCy, kRingOuter, kRingInner, start, 359.6f, color);
+    dispFillArc(kScreenCx, kScreenCy, kRingOuter, kRingInner, start, 359.6f, color);
   }
   const float wrap = end - 360.0f;
   if (wrap > 0.4f) {
-    gLcd->fillArc(kScreenCx, kScreenCy, kRingOuter, kRingInner, 0, wrap, color);
+    dispFillArc(kScreenCx, kScreenCy, kRingOuter, kRingInner, 0, wrap, color);
   }
 }
 
@@ -241,7 +241,7 @@ inline float uiLevelAngle(int pct) {
 }
 
 inline void uiDrawLevel() {
-  if (!gDisplayOk || !gLcd || gUi != UI_READY || !uiHasDim()) {
+  if (!gDisplayOk || gUi != UI_READY || !uiHasDim()) {
     return;
   }
   PERF_SCOPE("level");
@@ -356,32 +356,32 @@ inline uint16_t uiRingColor(UiScreen s, unsigned long now) {
 }
 
 inline void uiDrawRings(unsigned long now) {
-  if (!gDisplayOk || !gLcd) {
+  if (!gDisplayOk) {
     return;
   }
   PERF_SCOPE("rings");
   const PageTheme *t = uiTheme();
   const uint16_t ring = uiRingColor(gUi, now);
   if (!(gUi == UI_READY && uiHasDim())) {
-    gLcd->drawCircle(kScreenCx, kScreenCy, kRingOuter, ring);
+    dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, ring);
   }
-  gLcd->drawCircle(kScreenCx, kScreenCy, kBtnRadius, ring);
-  gLcd->drawCircle(kScreenCx, kScreenCy, kBtnRadius - 1, ring);
+  dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius, ring);
+  dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 1, ring);
   if (gUiPressed && (gUi == UI_READY || gUi == UI_EMPTY)) {
-    gLcd->drawCircle(kScreenCx, kScreenCy, kBtnRadius - 2, t->ink);
-    gLcd->drawCircle(kScreenCx, kScreenCy, kBtnRadius - 3, t->ink);
+    dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 2, t->ink);
+    dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 3, t->ink);
   } else {
     uint16_t rest = t->bg;
     if (gUi == UI_READY || gUi == UI_BUSY) {
       rest = uiLightLit() ? colorMix565(t->fillOn, t->accent, 70) : colorMix565(t->fillOff, t->ink, 85);
     }
-    gLcd->drawCircle(kScreenCx, kScreenCy, kBtnRadius - 2, rest);
-    gLcd->drawCircle(kScreenCx, kScreenCy, kBtnRadius - 3, rest);
+    dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 2, rest);
+    dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 3, rest);
   }
 }
 
 inline void uiDrawPageDots(const PageTheme *t) {
-  if (!gDisplayOk || !gLcd || gPageCount < 2) {
+  if (!gDisplayOk || gPageCount < 2) {
     return;
   }
   const uint8_t n = gPageCount;
@@ -409,12 +409,12 @@ inline void uiDrawPageDots(const PageTheme *t) {
   const uint16_t on = t->ink;
   for (uint8_t i = 0; i < n; i++) {
     const int16_t x = x0 + (int16_t)i * (int16_t)(d + gap);
-    gLcd->fillCircle(x, y, d / 2, i == gPageIndex ? on : idle);
+    dispFillCircle(x, y, d / 2, i == gPageIndex ? on : idle);
   }
 }
 
 inline void uiDrawReadyFace() {
-  if (!gDisplayOk || !gLcd || gScreenIdle) {
+  if (!gDisplayOk || gScreenIdle) {
     return;
   }
   PERF_SCOPE("face");
@@ -438,8 +438,10 @@ inline void uiDrawReadyFace() {
   } else {
     const uint16_t fill = uiFillCol(t);
     const uint16_t inner = gUiPressed ? (lit ? t->accent : colorMix565(fill, t->ink, 80)) : fill;
-    gLcd->fillCircle(kScreenCx, kScreenCy, kBtnRadius, fill);
-    gLcd->fillCircle(kScreenCx, kScreenCy, innerR, inner);
+    dispFillCircle(kScreenCx, kScreenCy, kBtnRadius, fill);
+    if (inner != fill) {  // same pixels either way; skips 21k canvas writes when not pressed
+      dispFillCircle(kScreenCx, kScreenCy, innerR, inner);
+    }
   }
   uiDrawRings(millis());
 
@@ -455,7 +457,7 @@ inline void uiDrawReadyFace() {
   uiDrawPageDots(t);
   // Console token rejected: a quiet marker; the switch keeps working from NVS.
   if (gConsoleAuthRejected) {
-    gLcd->fillCircle(kScreenCx, kTokenMarkY, 4, t->error);
+    dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
   }
 }
 
@@ -463,7 +465,7 @@ inline void uiPaint() {
   if (gScreenIdle && (gUi == UI_READY || gUi == UI_EMPTY || gUi == UI_UPDATING)) {
     return;
   }
-  if (!gDisplayOk || !gLcd) {
+  if (!gDisplayOk) {
     gUiPainted = gUi;
     return;
   }
@@ -473,7 +475,7 @@ inline void uiPaint() {
   const PageTheme *t = uiTheme();
   {
     PERF_SCOPE("fillScreen");
-    gLcd->fillScreen(t->bg);
+    dispFill(t->bg);
   }
 
   if (gUi == UI_UPDATING) {
@@ -486,10 +488,10 @@ inline void uiPaint() {
     uiDrawReadyFace();
   } else {
     const uint16_t ring = uiRingColor(gUi, now);
-    gLcd->fillCircle(kScreenCx, kScreenCy, kBtnRadius, t->bg);
-    gLcd->drawCircle(kScreenCx, kScreenCy, kBtnRadius, ring);
-    gLcd->drawCircle(kScreenCx, kScreenCy, kBtnRadius - 1, ring);
-    gLcd->drawCircle(kScreenCx, kScreenCy, kRingOuter, ring);
+    dispFillCircle(kScreenCx, kScreenCy, kBtnRadius, t->bg);
+    dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius, ring);
+    dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 1, ring);
+    dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, ring);
   }
 
   const char *line = "";

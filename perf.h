@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include "log.h"
+#include "esp_heap_caps.h"
 
 // Display timing for development (TIN-1494): how long each draw path holds the CPU, how
 // long a touch takes to reach the panel, and how long the main loop stalls.
@@ -89,21 +90,40 @@ struct PerfScope {
     gPerfDepth--;
     perfLogMs("[disp]", name, end - t0);
     if (gPerfDepth == 0) {
-      gPerfDrawSumUs += end - t0;
-      // An input no draw answered within a second (a still finger on the ring, a lift that
-      // only fired a tap) is dropped rather than credited to an unrelated draw.
-      if (gPerfInputWhat && end - gPerfInputUs > 1000000) {
-        gPerfInputWhat = nullptr;
-      }
-      if (gPerfInputWhat) {
-        char label[48];
-        snprintf(label, sizeof(label), "%s -> pixels sent", gPerfInputWhat);
-        perfLogMs("[disp]", label, end - gPerfInputUs);
-        gPerfInputWhat = nullptr;
-      }
+      gPerfDrawSumUs += end - t0;  // canvas time: nothing reaches the panel before the commit
     }
   }
 };
+
+// Touch reads in the 5 s window: total, short (< 5 bytes) and bad frames.
+inline uint32_t gPerfTouchReads = 0;
+inline uint32_t gPerfTouchShort = 0;
+inline uint32_t gPerfTouchBad = 0;
+inline size_t gPerfHeapMinShown = 0;
+
+// One commit: what was sent, and the input it answers (measured from the input mark to the end
+// of the flush, the same marks as the baseline's "-> pixels sent").
+inline void perfFlush(uint32_t px, uint32_t rects, uint32_t tiles, uint32_t us) {
+  const uint32_t end = micros();
+  gPerfDrawSumUs += us;
+  if (px == 0) {
+    Serial.printf("[disp] commit 0 px (%lu tiles unchanged)\n", (unsigned long)tiles);
+  } else {
+    char label[64];
+    snprintf(label, sizeof(label), "flush %lu px %lu rects %lu tiles", (unsigned long)px, (unsigned long)rects,
+             (unsigned long)tiles);
+    perfLogMs("[disp]", label, us);
+  }
+  if (gPerfInputWhat && end - gPerfInputUs > 1000000) {
+    gPerfInputWhat = nullptr;  // no commit answered it within a second
+  }
+  if (gPerfInputWhat) {
+    char label[48];
+    snprintf(label, sizeof(label), "%s -> pixels sent", gPerfInputWhat);
+    perfLogMs("[disp]", label, end - gPerfInputUs);
+    gPerfInputWhat = nullptr;
+  }
+}
 
 inline void perfLoopEnd(uint32_t startUs) {
   const uint32_t us = micros() - startUs;
@@ -128,6 +148,20 @@ inline void perfLoopEnd(uint32_t startUs) {
                   (unsigned long)(gPerfLoopMaxUs / 1000), (unsigned long)((gPerfLoopMaxUs % 1000) / 10),
                   (unsigned long)(gPerfDrawSumUs / 1000), (unsigned long)((gPerfDrawSumUs % 1000) / 10));
   }
+  // Internal heap: the lowest point since boot, printed when it moved (same caps as ota.h).
+  const size_t heapMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (heapMin != gPerfHeapMinShown) {
+    gPerfHeapMinShown = heapMin;
+    Serial.printf("[heap] internal free %u min %u largest %u psram free %u\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (unsigned)heapMin,
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  }
+  if (gPerfTouchShort || gPerfTouchBad) {
+    Serial.printf("[touch] %lu reads, %lu short, %lu without a point\n", (unsigned long)gPerfTouchReads,
+                  (unsigned long)gPerfTouchShort, (unsigned long)gPerfTouchBad);
+  }
+  gPerfTouchReads = gPerfTouchShort = gPerfTouchBad = 0;
   gPerfLoopWindowStartMs = nowMs;
   gPerfLoopMaxUs = 0;
   gPerfLoopCount = 0;
@@ -146,6 +180,8 @@ inline void perfLoopEnd(uint32_t startUs) {
 #define PERF_HUE_RESULT(ok) perfHueResult(ok)
 #define PERF_LOOP_START() const uint32_t perfLoopStartUs_ = micros()
 #define PERF_LOOP_END() perfLoopEnd(perfLoopStartUs_)
+#define PERF_FLUSH(px, rects, tiles, us) perfFlush(px, rects, tiles, us)
+#define PERF_TOUCH_READ(n, ok) (gPerfTouchReads++, gPerfTouchShort += (n) < 5, gPerfTouchBad += (n) >= 5 && !(ok))
 
 #else
 
@@ -158,5 +194,7 @@ inline void perfLoopEnd(uint32_t startUs) {
 #define PERF_HUE_RESULT(ok) ((void)0)
 #define PERF_LOOP_START() ((void)0)
 #define PERF_LOOP_END() ((void)0)
+#define PERF_FLUSH(px, rects, tiles, us) ((void)0)
+#define PERF_TOUCH_READ(n, ok) ((void)0)
 
 #endif
