@@ -4,6 +4,7 @@
 #include <SPI.h>
 #include "driver/gpio.h"
 #include "json_util.h"
+#include "perf.h"
 
 // Round Display for XIAO: GC9A01 240×240. Seeed pins (no global User_Setup).
 
@@ -53,6 +54,7 @@ inline bool displayBegin() {
   }
   gLcd->fillScreen(RGB565_BLACK);
   gDisplayOk = true;
+  LOG("[disp] GC9A01 SPI %ld Hz\n", (long)kLcdSpiHz);
   return true;
 }
 

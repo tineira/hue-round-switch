@@ -243,6 +243,7 @@ static void tokenMarkTick() {
 }
 
 void loop() {
+  PERF_LOOP_START();
   const unsigned long now = millis();
   usbPoll();
   bootPoll(now);
@@ -267,4 +268,5 @@ void loop() {
     uiPollTouch(now);
   }
   uiTick(now);
+  PERF_LOOP_END();
 }

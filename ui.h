@@ -27,6 +27,14 @@ enum UiScreen {
 
 enum TouchMode { TOUCH_IDLE = 0, TOUCH_CENTER, TOUCH_RING };
 
+// For the timing log (perf.h): which screen a full paint drew.
+inline const char *uiScreenName(UiScreen s) {
+  static const char *const kNames[] = {"paint boot",  "paint wifi",  "paint wifi fail", "paint no bridge",
+                                       "paint loading", "paint pairing", "paint empty", "paint ready",
+                                       "paint busy",  "paint error", "paint token",  "paint updating"};
+  return (unsigned)s < sizeof(kNames) / sizeof(kNames[0]) ? kNames[s] : "paint";
+}
+
 static const int16_t kBtnRadius = 88;
 static const int16_t kRingGrabInner = 96;
 static const int16_t kRingOuter = 118;
@@ -236,6 +244,7 @@ inline void uiDrawLevel() {
   if (!gDisplayOk || !gLcd || gUi != UI_READY || !uiHasDim()) {
     return;
   }
+  PERF_SCOPE("level");
   const PageTheme *t = uiTheme();
   const int pct = gBriKnown ? gBriPct : 0;
   const uint16_t fillCol = uiLightLit() ? t->accent : colorMix565(t->accent, t->ringTrack, 40);
@@ -284,6 +293,7 @@ inline void uiIdleEnter() {
 }
 
 inline void uiIdleWake(unsigned long now) {
+  PERF_INPUT_EDGE("wake touch");
   displayWakePanel();
   gScreenIdle = false;
   gIdleWakeHold = true;
@@ -349,6 +359,7 @@ inline void uiDrawRings(unsigned long now) {
   if (!gDisplayOk || !gLcd) {
     return;
   }
+  PERF_SCOPE("rings");
   const PageTheme *t = uiTheme();
   const uint16_t ring = uiRingColor(gUi, now);
   if (!(gUi == UI_READY && uiHasDim())) {
@@ -406,6 +417,7 @@ inline void uiDrawReadyFace() {
   if (!gDisplayOk || !gLcd || gScreenIdle) {
     return;
   }
+  PERF_SCOPE("face");
   const PageTheme *t = uiTheme();
   const bool split = uiSplitTwoLights();
   const bool tapLit = !gTapOnKnown || gTapOn;
@@ -456,9 +468,13 @@ inline void uiPaint() {
     return;
   }
 
+  PERF_SCOPE(uiScreenName(gUi));
   const unsigned long now = millis();
   const PageTheme *t = uiTheme();
-  gLcd->fillScreen(t->bg);
+  {
+    PERF_SCOPE("fillScreen");
+    gLcd->fillScreen(t->bg);
+  }
 
   if (gUi == UI_UPDATING) {
     otaPaintScreen();
@@ -612,6 +628,8 @@ inline void uiRefreshSoon(unsigned long delayMs) {
 }
 
 inline void uiApplyUserResult(const HueJobResult &r) {
+  PERF_HUE_RESULT(r.ok);
+  PERF_INPUT("hue result");
   const int pageIdx = pagesIndexOf(r.pageId);
   // Scene cursor bookkeeping runs even when this result is not painted (newer tap, other page).
   if (r.isScene && pageIdx >= 0) {
@@ -794,6 +812,7 @@ inline bool uiFireEvent(const char *event) {
   if (gUi != UI_READY && gUi != UI_EMPTY) {
     return false;
   }
+  PERF_FIRE(event);
   const unsigned long now = millis();
   const bool split = uiSplitTwoLights();
   const bool dbl = event && strcmp(event, "double_click") == 0;
@@ -1005,11 +1024,14 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
       pagesPrev();
     }
   }
+  PERF_INPUT("swipe");
   uiOnPageChanged();
   return true;
 }
 
 inline void uiTouchEnd(unsigned long now) {
+  PERF_REARM_EDGE();
+  PERF_INPUT("lift");
   uiIdleNoteTouch(now);
   if (gIdleWakeHold) {
     gIdleWakeHold = false;
@@ -1155,6 +1177,7 @@ inline void uiPollTouch(unsigned long now) {
       gTapWaitDouble = false;
       uiFireEvent("short");
     }
+    PERF_INPUT_EDGE(inRing ? "ring down" : "button down");
     gTouchDown = true;
     gTouchLastPtMs = now;
     gTouchStillSinceMs = now;
@@ -1194,6 +1217,7 @@ inline void uiPollTouch(unsigned long now) {
     gTouchX = x;
     gTouchY = y;
     if (gDimDragging) {
+      PERF_INPUT("ring drag");
       uiDimFromPoint(x, y);
     } else if (gTouchMode == TOUCH_CENTER) {
       uiTrySwipe(x, y);
