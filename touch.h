@@ -46,6 +46,7 @@ inline void touchBegin() {
   Wire.setClock(100000);
   delay(20);
   touchScanI2c();
+  PERF_BEGIN(kPinTouchInt);
 }
 
 inline bool touchIrqPressed() { return digitalRead(kPinTouchInt) == LOW; }
@@ -83,6 +84,7 @@ inline bool touchReadXY(int16_t *x, int16_t *y) {
   if (!x || !y) {
     return false;
   }
+  PERF_SCOPE("touch read (i2c)");
   const uint8_t n = Wire.requestFrom((int)gTouchAddr, 5);
   if (n < 5) {
     return false;
