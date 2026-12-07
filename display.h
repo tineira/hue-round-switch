@@ -308,7 +308,7 @@ inline void dispCommit() {
   uint32_t px = 0, rects = 0;
   gPanel->startWrite();
   int ty = 0;
-  while (ty < kDispTiles) {
+  while (ty < kDispTiles && gDisplayOk) {  // gDisplayOk drops only if the SPI bus got stuck
     const uint32_t m = send[ty];
     if (!m) {
       ty++;
@@ -331,7 +331,16 @@ inline void dispCommit() {
       if (gDispDmaOk && (uint32_t)rw * rh >= kDispDmaMinRectPx) {
         gPanel->writeAddrWindow(rx, ry, rw, rh);
         if (!dispDmaSendRect(fb, rx, ry, rw, rh)) {
-          dispSendRect(fb, rx, ry, rw, rh);  // DMA failed part-way: the whole rectangle again
+          if (gDispDmaBusStuck) {
+            gDisplayOk = false;  // the FIFO path would hang: stop drawing, keep the loop alive
+            break;
+          }
+          // DMA failed part-way: raise and lower CS so the panel drops any partial byte, then
+          // send the whole rectangle again by the FIFO path (RAMWR restarts at its first pixel).
+          gPanel->endWrite();
+          gPanel->startWrite();
+          dispSendRect(fb, rx, ry, rw, rh);
+          dispInvalidate();  // and resend every tile at the next commit, to be sure
         }
       } else {
         dispSendRect(fb, rx, ry, rw, rh);
@@ -429,6 +438,11 @@ inline bool displayBegin() {
   digitalWrite(kPinLcdCs, HIGH);
   gDispDmaOk = dispDmaBegin(kLcdSpiHz);
   gPanel->endWrite();
+  if (gDispDmaBusStuck) {
+    LOGLN("display: SPI bus stuck after the DMA self-test");
+    gDisplayOk = false;
+    return false;
+  }
 #endif
   gDisplayOk = true;
   LOG("[disp] GC9A01 SPI %ld Hz, canvas in %s\n", (long)kLcdSpiHz,
