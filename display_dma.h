@@ -43,6 +43,9 @@ inline gdma_channel_handle_t gDispDma = nullptr;
 inline uint32_t *gDispDmaBuf[2] = {nullptr, nullptr};
 inline dma_descriptor_t gDispDmaDesc;  // internal .bss: GDMA cannot read descriptors from PSRAM
 inline bool gDispDmaOk = false;
+// A stalled transfer left the SPI peripheral busy: the FIFO path would spin forever in the
+// library's poll, so the display stops being updated (the switch keeps working) until restart.
+inline bool gDispDmaBusStuck = false;
 #if DISPLAY_TIMING
 inline uint32_t gDispDmaBufs = 0;      // buffers sent in the current commit
 inline uint32_t gDispDmaWaitUs = 0;    // time the CPU waited for the wire (refill was faster)
@@ -108,7 +111,12 @@ inline bool dispDmaWait() {
       while (hw->cmd.usr && micros() - t1 < 5000) {
       }
       gDispDmaOk = false;
-      LOGLN("[disp] dma transfer stalled: DMA off, FIFO path until restart");
+      if (hw->cmd.usr) {
+        gDispDmaBusStuck = true;
+        LOGLN("[disp] dma transfer stalled and the SPI bus stays busy: display stopped until restart");
+      } else {
+        LOGLN("[disp] dma transfer stalled: DMA off, FIFO path until restart");
+      }
       return false;
     }
   }
