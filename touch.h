@@ -9,6 +9,8 @@
 static const int kPinTouchInt = D7;
 static const uint8_t kTouchChsc = 0x2E;
 static const uint8_t kTouchCst = 0x15;
+// 400 kHz: a 5-byte read takes about a third of the time it took at 100 kHz.
+static const uint32_t kTouchI2cHz = 400000;
 
 inline uint8_t gTouchAddr = kTouchChsc;
 inline bool gTouchFound = false;
@@ -43,7 +45,7 @@ inline void touchScanI2c() {
 inline void touchBegin() {
   pinMode(kPinTouchInt, INPUT_PULLUP);
   Wire.begin(SDA, SCL);
-  Wire.setClock(100000);
+  Wire.setClock(kTouchI2cHz);
   delay(20);
   touchScanI2c();
   PERF_BEGIN(kPinTouchInt);
@@ -87,10 +89,12 @@ inline bool touchReadXY(int16_t *x, int16_t *y) {
   PERF_SCOPE("touch read (i2c)");
   const uint8_t n = Wire.requestFrom((int)gTouchAddr, 5);
   if (n < 5) {
+    PERF_TOUCH_READ(n, false);
     return false;
   }
   uint8_t t[5] = {0};
   Wire.readBytes(t, 5);
+  PERF_TOUCH_READ(n, t[0] == 0x01);
   // CHSC6X Seeed: t[0]==1, x=t[2], y=t[4] (sometimes 0..127, not 0..239)
   if (t[0] == 0x01) {
     return touchMapRaw(t[2], t[4], x, y);

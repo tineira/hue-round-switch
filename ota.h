@@ -516,14 +516,14 @@ inline void otaPaintRing(int from, int to) {
 
 // Called by uiPaint for UI_UPDATING.
 inline void otaPaintScreen() {
-  if (!gDisplayOk || !gLcd) {
+  if (!gDisplayOk) {
     return;
   }
   const PageTheme *t = uiTheme();
   const uint8_t ph = gOtaUiPhase;
   gOtaShownPhase = ph;
   if (ph == OTA_UI_FAILED) {
-    gLcd->drawCircle(kScreenCx, kScreenCy, kRingOuter, t->error);
+    dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, t->error);
     displayTextCenter("Update failed", 120, 1, t->ink);
     gOtaShownPct = -1;
     return;

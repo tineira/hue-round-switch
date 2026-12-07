@@ -95,6 +95,7 @@ void setup() {
 
   uiSet(UI_BOOT);
   uiPaint();
+  dispCommit();
   usbPump(1000);
 
   WiFi.persistent(true);
@@ -109,6 +110,7 @@ void setup() {
   }
   uiSet(wifiHasArduinoCreds() ? UI_WIFI : UI_WIFI_FAIL);
   uiPaint();
+  dispCommit();
   LOGLN("tap/double = recipe. swipe = page. ring = dim. BOOT hold 3s = re-pair.");
 }
 
@@ -268,5 +270,7 @@ void loop() {
     uiPollTouch(now);
   }
   uiTick(now);
+  // The one normal commit: everything this pass drew reaches the panel together.
+  dispCommit();
   PERF_LOOP_END();
 }
