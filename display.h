@@ -209,6 +209,8 @@ inline void dispHashTileRow(const uint16_t *fb, int ty, uint32_t mask, uint32_t 
   }
 }
 
+#include "display_dma.h"
+
 inline void dispSendRect(uint16_t *fb, int x, int y, int w, int h) {  // w, h multiples of 8
   gPanel->writeAddrWindow(x, y, w, h);
   uint16_t *row = fb + y * kScreenW + x;
@@ -324,7 +326,19 @@ inline void dispCommit() {
         bits &= ~(1u << (tx0 + run));
         run++;
       }
+#if DISPLAY_DMA
+      const int rx = tx0 * 8, ry = ty * 8, rw = run * 8, rh = rows * 8;
+      if (gDispDmaOk && (uint32_t)rw * rh >= kDispDmaMinRectPx) {
+        gPanel->writeAddrWindow(rx, ry, rw, rh);
+        if (!dispDmaSendRect(fb, rx, ry, rw, rh)) {
+          dispSendRect(fb, rx, ry, rw, rh);  // DMA failed part-way: the whole rectangle again
+        }
+      } else {
+        dispSendRect(fb, rx, ry, rw, rh);
+      }
+#else
       dispSendRect(fb, tx0 * 8, ty * 8, run * 8, rows * 8);
+#endif
       px += (uint32_t)run * rows * 64;
       rects++;
     }
@@ -334,6 +348,15 @@ inline void dispCommit() {
   gDispWakeFrameSent = true;
   dispBlTick();
   PERF_FLUSH(px, rects, tilesChecked, micros() - t0);
+#if DISPLAY_TIMING && DISPLAY_DMA
+  if (gDispDmaBufs) {
+    Serial.printf("[disp]   dma %lu buffers, cpu waited %lu us for the wire, crc checks %lu, bad %lu\n",
+                  (unsigned long)gDispDmaBufs, (unsigned long)gDispDmaWaitUs, (unsigned long)gDispDmaCrcChecks,
+                  (unsigned long)gDispDmaCrcBad);
+  }
+  gDispDmaBufs = 0;
+  gDispDmaWaitUs = 0;
+#endif
 }
 
 // ---------------------------------------------------------------- primitives (canvas only)
@@ -399,6 +422,14 @@ inline bool displayBegin() {
     return false;
   }
   dispBuildVisible();
+#if DISPLAY_DMA
+  // DMA self-test inside the library's SPI transaction (clock, mode, lock) but with the panel
+  // deselected, so the test bytes never reach it.
+  gPanel->startWrite();
+  digitalWrite(kPinLcdCs, HIGH);
+  gDispDmaOk = dispDmaBegin(kLcdSpiHz);
+  gPanel->endWrite();
+#endif
   gDisplayOk = true;
   LOG("[disp] GC9A01 SPI %ld Hz, canvas in %s\n", (long)kLcdSpiHz,
       esp_ptr_external_ram(gCanvas->getFramebuffer()) ? "PSRAM" : "internal RAM");
