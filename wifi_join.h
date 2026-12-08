@@ -1,0 +1,741 @@
+#pragma once
+
+// Which network to join, and when (contract hue-switch-console#101 "Joining and staying
+// connected", design TIN-1526 rev 2 "Firmware rules the review added"). Pure: a state machine
+// driven by a clock value, the credential list, scan results and the connection state. It asks
+// for one action at a time (scan, stop the scan, join, restart the driver or the chip); the
+// hardware glue (wifi_net.h) carries it out. No passwords pass through here.
+//
+// - Scan only ranks: visible home networks (primary, secondary) by signal, ties within 5 dB
+//   keep primary before secondary, current before next; then the home credentials the scan did
+//   not see (hidden SSIDs) directly; then the kept (dropped) ones; `backup` last, and only once
+//   every home network has been down for 3 minutes in a row.
+// - Connected to a home network below -75 dBm: scan every 15 minutes; move only to a home
+//   network at least 10 dB stronger.
+// - On the backup: scan every 60 s; join a home network as soon as one shows up (or try one the
+//   scan cannot see). If that join fails, rejoin the backup at once and retry that SSID with
+//   backoff (10 min doubling to 60) until the list revision changes.
+// - A scan while connected starts only after 30 s without input, and stops on any input edge.
+// - Never give up: without a network, cycle through every credential; restart the Wi-Fi driver
+//   every 30 minutes; restart the chip once per outage after 60 minutes, not while an updated
+//   image waits for its confirmation.
+
+#include <stdint.h>
+#include <string.h>
+#include "wifi_list.h"
+
+// ---------------------------------------------------------------- starting values (one place)
+
+static const int8_t kWifiPoorRssi = -75;                             // dBm: below it, look around
+static const int8_t kWifiRoamMarginDb = 10;                          // move only to this much stronger
+static const int8_t kWifiTieDb = 5;                                  // within it, the fixed order decides
+static const uint32_t kWifiRoamScanMs = 15UL * 60UL * 1000UL;        // poor signal: scan this often
+static const uint32_t kWifiBackupAfterMs = 3UL * 60UL * 1000UL;      // every home network down this long
+static const uint32_t kWifiBackupScanMs = 60UL * 1000UL;             // on the backup: scan this often
+static const uint32_t kWifiScanIdleMs = 30UL * 1000UL;               // no input this long before a scan
+static const uint32_t kWifiDriverRestartMs = 30UL * 60UL * 1000UL;   // without a network
+static const uint32_t kWifiChipRestartMs = 60UL * 60UL * 1000UL;     // once per outage
+static const uint32_t kWifiLeaveBackoffMinMs = 10UL * 60UL * 1000UL; // leaving the backup failed
+static const uint32_t kWifiLeaveBackoffMaxMs = 60UL * 60UL * 1000UL;
+// Implementation values (not in the contract).
+static const uint32_t kWifiJoinTimeoutMs = 15000;   // one join attempt, association and DHCP
+static const uint32_t kWifiScanTimeoutMs = 8000;    // a scan that never reports
+static const uint32_t kWifiCycleGapMs = 2000;       // between two rounds without a network
+static const uint16_t kWifiScanDwellMs = 120;       // per channel, active, while connected
+static const uint16_t kWifiScanDwellIdleMs = 300;   // per channel, without a network
+static const uint8_t kWifiMaxSeen = 24;             // scan results kept
+
+// ---------------------------------------------------------------- types
+
+struct JoinCred {
+  char id[kWifiIdMax + 1];
+  uint8_t role;
+  bool next;
+  bool dropped;
+  char ssid[kWifiSsidMax + 1];
+};
+
+struct JoinSeen {
+  char ssid[kWifiSsidMax + 1];
+  int8_t rssi;
+  uint8_t bssid[6];
+  uint8_t channel;
+};
+
+enum JoinKind : uint8_t {
+  JOIN_NONE = 0,
+  JOIN_SCAN,            // start an all-channel scan (hidden SSIDs included); `whileConnected`
+  JOIN_SCAN_STOP,       // stop the scan in flight
+  JOIN_CONNECT,         // join `id` (with bssid/channel when the scan saw it)
+  JOIN_RESTART_DRIVER,  // Wi-Fi off and on again
+  JOIN_RESTART_CHIP,    // restart the chip (once per outage)
+};
+
+struct JoinAction {
+  JoinKind kind;
+  bool whileConnected;
+  char id[kWifiIdMax + 1];
+  bool hasBssid;
+  uint8_t bssid[6];
+  uint8_t channel;
+  int8_t rssi;         // as seen by the scan; 0 when not seen
+  const char *reason;  // for the log line
+};
+
+struct JoinIn {
+  uint32_t now;
+  // During a join: associated with an IP *for this join*. Otherwise: associated with an IP.
+  bool connected;
+  int8_t rssi;           // when connected
+  uint8_t bssid[6];      // when connected
+  bool joinFailed;       // the driver gave up on the join in flight
+  uint32_t lastInputMs;  // last input edge (touch)
+  bool inputEdge;        // an input edge since the last tick
+  bool busy;             // an update or a console call in flight: no scan or move while connected
+  bool otaPending;       // the running image waits for its confirmation
+};
+
+class WifiJoin {
+ public:
+  enum Phase : uint8_t {
+    P_IDLE = 0,  // no credentials
+    P_START,     // about to scan without a network
+    P_SCAN,
+    P_NEXT,      // next candidate of the round
+    P_JOIN,
+    P_GAP,       // round over, short pause
+    P_ON,        // connected
+    P_ON_SCAN,   // connected, scanning
+    P_MOVE,      // moving to a stronger home network
+    P_LEAVE,     // leaving the backup for a home network
+    P_REJOIN,    // back to the backup after that failed
+  };
+
+  void begin(uint32_t now, bool restartedInOutage) {
+    memset(this, 0, sizeof(*this));
+    phase_ = P_START;
+    netDownSince_ = now;
+    homeDownSince_ = now;
+    homeDownForce_ = restartedInOutage;  // the outage began before the chip restart
+    chipRestartUsed_ = restartedInOutage;
+    lastDriverRestart_ = now;
+  }
+
+  void setCreds(const JoinCred *c, uint8_t n, uint32_t nrev) {
+    nCreds_ = n > kWifiMaxCreds ? kWifiMaxCreds : n;
+    for (uint8_t i = 0; i < nCreds_; i++) {
+      creds_[i] = c[i];
+    }
+    if (nrev != nrev_) {
+      nBackoff_ = 0;  // the list revision changed: retry every SSID
+    }
+    nrev_ = nrev;
+    if (on_ && onId_[0] && credIndex(onId_) < 0) {
+      onId_[0] = 0;  // replaced over USB while on it: still connected, id no longer known
+    }
+  }
+
+  void onScan(const JoinSeen *s, uint8_t n) {
+    nSeen_ = n > kWifiMaxSeen ? kWifiMaxSeen : n;
+    for (uint8_t i = 0; i < nSeen_; i++) {
+      seen_[i] = s[i];
+    }
+    scanReady_ = true;
+  }
+
+  // USB (Improv) took the radio: forget a scan or a join in flight.
+  void pause() {
+    if (phase_ == P_IDLE) {
+      return;
+    }
+    phase_ = on_ ? P_ON : P_START;
+    scanReady_ = false;
+  }
+
+  // Connected by someone else (Improv) to `id`.
+  void adopt(const char *id, uint32_t now) {
+    wifiCopyStr(target_, sizeof(target_), id);
+    arrived(now);
+  }
+
+  bool connected() const { return on_; }
+  const char *connectedId() const { return on_ ? onId_ : ""; }
+  bool onBackup() const { return on_ && onRole_ == WIFI_BACKUP; }
+  bool joining() const { return phase_ == P_JOIN || phase_ == P_MOVE || phase_ == P_LEAVE || phase_ == P_REJOIN; }
+  bool scanning() const { return phase_ == P_SCAN || phase_ == P_ON_SCAN; }
+  Phase phase() const { return phase_; }
+  bool chipRestartUsed() const { return chipRestartUsed_; }
+
+  // The credential just joined, once (the glue erases the dropped ones that waited for it).
+  bool takeJoined(char *id, size_t cap) {
+    if (!joinedNote_) {
+      return false;
+    }
+    joinedNote_ = false;
+    wifiCopyStr(id, cap, onId_);
+    return true;
+  }
+
+  // The join that just failed, once (for the log).
+  bool takeFailed(char *id, size_t cap) {
+    if (!failedNote_) {
+      return false;
+    }
+    failedNote_ = false;
+    wifiCopyStr(id, cap, failedId_);
+    return true;
+  }
+
+  JoinAction tick(const JoinIn &in) {
+    JoinAction a;
+    memset(&a, 0, sizeof(a));
+    const uint32_t now = in.now;
+
+    if ((phase_ == P_ON || phase_ == P_ON_SCAN) && !in.connected) {
+      const bool wasScanning = phase_ == P_ON_SCAN;
+      leaveNetwork(now);
+      phase_ = P_START;
+      if (wasScanning) {
+        a.kind = JOIN_SCAN_STOP;
+        return a;
+      }
+    }
+
+    if (!on_ && nCreds_ && phase_ != P_IDLE) {
+      const uint32_t down = now - netDownSince_;
+      if (!chipRestartUsed_ && !in.otaPending && down >= kWifiChipRestartMs) {
+        chipRestartUsed_ = true;
+        a.kind = JOIN_RESTART_CHIP;
+        a.reason = "60 min without a network";
+        return a;
+      }
+      if (down >= kWifiDriverRestartMs && now - lastDriverRestart_ >= kWifiDriverRestartMs) {
+        lastDriverRestart_ = now;
+        phase_ = P_START;
+        a.kind = JOIN_RESTART_DRIVER;
+        a.reason = "30 min without a network";
+        return a;
+      }
+    }
+
+    switch (phase_) {
+      case P_IDLE:
+        if (nCreds_) {
+          phase_ = P_START;
+        }
+        return a;
+
+      case P_START:
+        if (!nCreds_) {
+          phase_ = P_IDLE;
+          return a;
+        }
+        phase_ = P_SCAN;
+        phaseAt_ = now;
+        scanReady_ = false;
+        a.kind = JOIN_SCAN;
+        a.reason = "no network";
+        return a;
+
+      case P_SCAN:
+        if (!scanReady_ && now - phaseAt_ < kWifiScanTimeoutMs) {
+          return a;
+        }
+        if (!scanReady_) {
+          nSeen_ = 0;
+          a.kind = JOIN_SCAN_STOP;
+        }
+        scanReady_ = false;
+        buildPlan(backupAllowed(now));
+        planPos_ = 0;
+        phase_ = P_NEXT;
+        return a;
+
+      case P_NEXT:
+        if (planPos_ >= nPlan_) {
+          phase_ = P_GAP;
+          phaseAt_ = now;
+          return a;
+        }
+        return startJoin(plan_[planPos_++], P_JOIN, now);
+
+      case P_JOIN:
+        if (in.connected) {
+          arrived(now);
+        } else if (in.joinFailed || now - phaseAt_ >= kWifiJoinTimeoutMs) {
+          noteFailed();
+          phase_ = P_NEXT;
+        }
+        return a;
+
+      case P_GAP:
+        if (now - phaseAt_ >= kWifiCycleGapMs) {
+          phase_ = P_START;
+        }
+        return a;
+
+      case P_ON: {
+        if (!idle(in)) {
+          return a;
+        }
+        if (onRole_ == WIFI_BACKUP) {
+          if (now - lastConnScan_ >= kWifiBackupScanMs && hasHome()) {
+            return startConnScan(SCAN_LEAVE, now);
+          }
+        } else if (in.rssi < kWifiPoorRssi && now - lastConnScan_ >= kWifiRoamScanMs && hasHome()) {
+          return startConnScan(SCAN_ROAM, now);
+        }
+        return a;
+      }
+
+      case P_ON_SCAN: {
+        if (in.inputEdge || in.busy) {
+          phase_ = P_ON;  // retried once the switch is idle again
+          a.kind = JOIN_SCAN_STOP;
+          return a;
+        }
+        if (!scanReady_) {
+          if (now - phaseAt_ >= kWifiScanTimeoutMs) {
+            lastConnScan_ = now;
+            phase_ = P_ON;
+            a.kind = JOIN_SCAN_STOP;
+          }
+          return a;
+        }
+        scanReady_ = false;
+        lastConnScan_ = now;
+        phase_ = P_ON;
+        if (!idle(in)) {
+          return a;
+        }
+        Cand c;
+        if (scanPurpose_ == SCAN_ROAM) {
+          if (bestRoam(in.rssi, in.bssid, &c)) {
+            leaveNetwork(now);
+            return startJoin(c, P_MOVE, now);
+          }
+        } else if (firstLeave(now, &c)) {
+          wifiCopyStr(backupId_, sizeof(backupId_), onId_);
+          leaveNetwork(now);
+          return startJoin(c, P_LEAVE, now);
+        }
+        return a;
+      }
+
+      case P_MOVE:
+        if (in.connected) {
+          arrived(now);
+        } else if (in.joinFailed || now - phaseAt_ >= kWifiJoinTimeoutMs) {
+          noteFailed();
+          phase_ = P_START;
+        }
+        return a;
+
+      case P_LEAVE:
+        if (in.connected) {
+          arrived(now);
+          return a;
+        }
+        if (in.joinFailed || now - phaseAt_ >= kWifiJoinTimeoutMs) {
+          noteFailed();
+          const int t = credIndex(target_);
+          if (t >= 0) {
+            setBackoff(creds_[t].ssid, now);
+          }
+          const int b = credIndex(backupId_);
+          if (b < 0) {
+            phase_ = P_START;
+            return a;
+          }
+          Cand bc;
+          candFor(static_cast<uint8_t>(b), &bc, "back to the backup");
+          return startJoin(bc, P_REJOIN, now);
+        }
+        return a;
+
+      case P_REJOIN:
+        if (in.connected) {
+          arrived(now);
+        } else if (in.joinFailed || now - phaseAt_ >= kWifiJoinTimeoutMs) {
+          noteFailed();
+          phase_ = P_START;
+        }
+        return a;
+    }
+    return a;
+  }
+
+  // For tests: the round being tried, as credential ids in order.
+  uint8_t planIds(const char **ids, uint8_t max) const {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < nPlan_ && n < max; i++) {
+      ids[n++] = creds_[plan_[i].cred].id;
+    }
+    return n;
+  }
+
+  // For tests: whether this SSID waits for its backoff.
+  bool inBackoff(const char *ssid, uint32_t now) const {
+    const int k = backoffIndex(ssid);
+    return k >= 0 && static_cast<int32_t>(now - backoff_[k].nextAt) < 0;
+  }
+
+ private:
+  enum ScanPurpose : uint8_t { SCAN_NONE = 0, SCAN_ROAM, SCAN_LEAVE };
+
+  struct Cand {
+    uint8_t cred;
+    bool seen;
+    int8_t rssi;
+    uint8_t bssid[6];
+    uint8_t channel;
+    const char *reason;
+  };
+
+  struct Backoff {
+    char ssid[kWifiSsidMax + 1];
+    uint32_t nextAt;
+    uint32_t delay;
+  };
+
+  JoinCred creds_[kWifiMaxCreds];
+  uint8_t nCreds_;
+  uint32_t nrev_;
+  JoinSeen seen_[kWifiMaxSeen];
+  uint8_t nSeen_;
+  bool scanReady_;
+  Cand plan_[kWifiMaxCreds];
+  uint8_t nPlan_;
+  uint8_t planPos_;
+  Phase phase_;
+  uint32_t phaseAt_;
+  uint8_t scanPurpose_;
+  char target_[kWifiIdMax + 1];
+  bool on_;
+  char onId_[kWifiIdMax + 1];
+  uint8_t onRole_;
+  char backupId_[kWifiIdMax + 1];
+  uint32_t netDownSince_;
+  uint32_t homeDownSince_;
+  bool homeDownForce_;
+  uint32_t lastDriverRestart_;
+  bool chipRestartUsed_;
+  uint32_t lastConnScan_;
+  Backoff backoff_[kWifiMaxCreds];
+  uint8_t nBackoff_;
+  bool joinedNote_;
+  bool failedNote_;
+  char failedId_[kWifiIdMax + 1];
+
+  int credIndex(const char *id) const {
+    if (!id || !id[0]) {
+      return -1;
+    }
+    for (uint8_t i = 0; i < nCreds_; i++) {
+      if (strcmp(creds_[i].id, id) == 0) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  bool idle(const JoinIn &in) const { return !in.busy && in.now - in.lastInputMs >= kWifiScanIdleMs; }
+
+  bool hasHome() const {
+    for (uint8_t i = 0; i < nCreds_; i++) {
+      if (wifiRoleIsHome(creds_[i].role)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool backupAllowed(uint32_t now) const {
+    return !hasHome() || homeDownForce_ || now - homeDownSince_ >= kWifiBackupAfterMs;
+  }
+
+  // Strongest scan entry for ssid, skipping one BSSID (the access point the switch is on).
+  bool seenBest(const char *ssid, const uint8_t *skipBssid, JoinSeen *out) const {
+    int best = -1;
+    for (uint8_t i = 0; i < nSeen_; i++) {
+      if (strcmp(seen_[i].ssid, ssid) != 0) {
+        continue;
+      }
+      if (skipBssid && memcmp(seen_[i].bssid, skipBssid, 6) == 0) {
+        continue;
+      }
+      if (best < 0 || seen_[i].rssi > seen_[best].rssi) {
+        best = i;
+      }
+    }
+    if (best < 0) {
+      return false;
+    }
+    *out = seen_[best];
+    return true;
+  }
+
+  void candFor(uint8_t cred, Cand *c, const char *reason) const {
+    memset(c, 0, sizeof(*c));
+    c->cred = cred;
+    c->reason = reason;
+    JoinSeen s;
+    if (seenBest(creds_[cred].ssid, nullptr, &s)) {
+      c->seen = true;
+      c->rssi = s.rssi;
+      memcpy(c->bssid, s.bssid, 6);
+      c->channel = s.channel;
+    }
+  }
+
+  // Fixed order inside a tie: primary before secondary, current before next, then signal.
+  bool fixedBefore(const Cand &a, const Cand &b) const {
+    const JoinCred &x = creds_[a.cred];
+    const JoinCred &y = creds_[b.cred];
+    if (x.role != y.role) {
+      return x.role < y.role;
+    }
+    if (x.next != y.next) {
+      return !x.next;
+    }
+    return a.rssi > b.rssi;
+  }
+
+  // Appends pool to the plan: the strongest remaining entry and everything within kWifiTieDb of
+  // it form a group in the fixed order; repeat.
+  void appendRanked(Cand *pool, uint8_t n) {
+    bool used[kWifiMaxCreds] = {false};
+    for (uint8_t done = 0; done < n;) {
+      int top = -1;
+      for (uint8_t i = 0; i < n; i++) {
+        if (!used[i] && (top < 0 || pool[i].rssi > pool[top].rssi)) {
+          top = i;
+        }
+      }
+      uint8_t group[kWifiMaxCreds];
+      uint8_t g = 0;
+      for (uint8_t i = 0; i < n; i++) {
+        if (!used[i] && pool[top].rssi - pool[i].rssi <= kWifiTieDb) {
+          group[g++] = i;
+          used[i] = true;
+        }
+      }
+      for (uint8_t i = 1; i < g; i++) {
+        for (uint8_t j = i; j > 0 && fixedBefore(pool[group[j]], pool[group[j - 1]]); j--) {
+          const uint8_t t = group[j];
+          group[j] = group[j - 1];
+          group[j - 1] = t;
+        }
+      }
+      for (uint8_t i = 0; i < g && nPlan_ < kWifiMaxCreds; i++) {
+        plan_[nPlan_++] = pool[group[i]];
+      }
+      done += g;
+    }
+  }
+
+  // Home credentials for a round or for leaving the backup, in order. skipBackoff: leave out
+  // SSIDs waiting for their backoff.
+  void homeCands(uint32_t now, bool skipBackoff) {
+    Cand pool[kWifiMaxCreds];
+    uint8_t n = 0;
+    // Listed, seen: by signal.
+    for (uint8_t i = 0; i < nCreds_; i++) {
+      const JoinCred &c = creds_[i];
+      if (c.dropped || !wifiRoleIsHome(c.role) || (skipBackoff && inBackoff(c.ssid, now))) {
+        continue;
+      }
+      Cand k;
+      candFor(i, &k, "best signal");
+      if (k.seen) {
+        pool[n++] = k;
+      }
+    }
+    appendRanked(pool, n);
+    // Listed, not seen (hidden SSID, or out of range): tried directly, in the fixed order.
+    for (uint8_t role = WIFI_PRIMARY; role <= WIFI_SECONDARY; role++) {
+      for (int nx = 0; nx < 2; nx++) {
+        for (uint8_t i = 0; i < nCreds_ && nPlan_ < kWifiMaxCreds; i++) {
+          const JoinCred &c = creds_[i];
+          if (c.dropped || c.role != role || c.next != (nx == 1) || (skipBackoff && inBackoff(c.ssid, now))) {
+            continue;
+          }
+          Cand k;
+          candFor(i, &k, "not seen, tried directly");
+          if (!k.seen) {
+            plan_[nPlan_++] = k;
+          }
+        }
+      }
+    }
+    // Kept (dropped) home credentials: last resort, seen ones first.
+    for (int pass = 0; pass < 2; pass++) {
+      for (uint8_t i = 0; i < nCreds_ && nPlan_ < kWifiMaxCreds; i++) {
+        const JoinCred &c = creds_[i];
+        if (!c.dropped || !wifiRoleIsHome(c.role) || (skipBackoff && inBackoff(c.ssid, now))) {
+          continue;
+        }
+        Cand k;
+        candFor(i, &k, "kept, last resort");
+        if (k.seen == (pass == 0)) {
+          plan_[nPlan_++] = k;
+        }
+      }
+    }
+  }
+
+  void buildPlan(bool includeBackup) {
+    nPlan_ = 0;
+    homeCands(0, false);
+    if (!includeBackup) {
+      return;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+      for (uint8_t i = 0; i < nCreds_ && nPlan_ < kWifiMaxCreds; i++) {
+        const JoinCred &c = creds_[i];
+        if (c.role != WIFI_BACKUP || c.dropped != (pass == 1)) {
+          continue;
+        }
+        Cand k;
+        candFor(i, &k, pass == 0 ? "backup: home down 3 min" : "kept backup, last resort");
+        plan_[nPlan_++] = k;
+      }
+    }
+  }
+
+  bool firstLeave(uint32_t now, Cand *out) {
+    const uint8_t keepN = nPlan_;
+    Cand keep[kWifiMaxCreds];
+    memcpy(keep, plan_, sizeof(keep));
+    nPlan_ = 0;
+    homeCands(now, true);
+    const bool any = nPlan_ > 0;
+    if (any) {
+      *out = plan_[0];
+      out->reason = out->seen ? "leave the backup: home network seen" : "leave the backup: not seen, tried directly";
+    }
+    memcpy(plan_, keep, sizeof(keep));
+    nPlan_ = keepN;
+    return any;
+  }
+
+  bool bestRoam(int8_t rssi, const uint8_t *bssid, Cand *out) const {
+    bool found = false;
+    for (uint8_t i = 0; i < nCreds_; i++) {
+      const JoinCred &c = creds_[i];
+      if (c.dropped || !wifiRoleIsHome(c.role)) {
+        continue;
+      }
+      JoinSeen s;
+      if (!seenBest(c.ssid, bssid, &s) || s.rssi - rssi < kWifiRoamMarginDb) {
+        continue;
+      }
+      Cand k;
+      memset(&k, 0, sizeof(k));
+      k.cred = i;
+      k.seen = true;
+      k.rssi = s.rssi;
+      memcpy(k.bssid, s.bssid, 6);
+      k.channel = s.channel;
+      k.reason = "stronger home network (+10 dB)";
+      if (!found || k.rssi - out->rssi > kWifiTieDb || (out->rssi - k.rssi <= kWifiTieDb && fixedBefore(k, *out))) {
+        *out = k;
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  JoinAction startConnScan(uint8_t purpose, uint32_t now) {
+    JoinAction a;
+    memset(&a, 0, sizeof(a));
+    phase_ = P_ON_SCAN;
+    phaseAt_ = now;
+    scanPurpose_ = purpose;
+    scanReady_ = false;
+    a.kind = JOIN_SCAN;
+    a.whileConnected = true;
+    a.reason = purpose == SCAN_ROAM ? "weak signal" : "on the backup";
+    return a;
+  }
+
+  JoinAction startJoin(const Cand &c, Phase p, uint32_t now) {
+    JoinAction a;
+    memset(&a, 0, sizeof(a));
+    phase_ = p;
+    phaseAt_ = now;
+    wifiCopyStr(target_, sizeof(target_), creds_[c.cred].id);
+    a.kind = JOIN_CONNECT;
+    wifiCopyStr(a.id, sizeof(a.id), creds_[c.cred].id);
+    a.hasBssid = c.seen;
+    memcpy(a.bssid, c.bssid, 6);
+    a.channel = c.channel;
+    a.rssi = c.seen ? c.rssi : 0;
+    a.reason = c.reason;
+    return a;
+  }
+
+  void arrived(uint32_t now) {
+    on_ = true;
+    phase_ = P_ON;
+    const int k = credIndex(target_);
+    wifiCopyStr(onId_, sizeof(onId_), k >= 0 ? target_ : "");
+    onRole_ = k >= 0 ? creds_[k].role : static_cast<uint8_t>(WIFI_PRIMARY);
+    lastConnScan_ = now;
+    chipRestartUsed_ = false;  // the outage is over
+    if (onRole_ != WIFI_BACKUP) {
+      homeDownForce_ = false;
+      if (k >= 0) {
+        clearBackoff(creds_[k].ssid);
+      }
+    }
+    joinedNote_ = k >= 0;
+  }
+
+  void leaveNetwork(uint32_t now) {
+    if (on_ && onRole_ != WIFI_BACKUP) {
+      homeDownSince_ = now;
+    }
+    on_ = false;
+    netDownSince_ = now;
+  }
+
+  void noteFailed() {
+    failedNote_ = true;
+    wifiCopyStr(failedId_, sizeof(failedId_), target_);
+  }
+
+  int backoffIndex(const char *ssid) const {
+    for (uint8_t i = 0; i < nBackoff_; i++) {
+      if (strcmp(backoff_[i].ssid, ssid) == 0) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  void setBackoff(const char *ssid, uint32_t now) {
+    int k = backoffIndex(ssid);
+    if (k < 0) {
+      if (nBackoff_ >= kWifiMaxCreds) {
+        return;
+      }
+      k = nBackoff_++;
+      wifiCopyStr(backoff_[k].ssid, sizeof(backoff_[k].ssid), ssid);
+      backoff_[k].delay = kWifiLeaveBackoffMinMs;
+    } else {
+      const uint32_t d = backoff_[k].delay * 2;
+      backoff_[k].delay = d > kWifiLeaveBackoffMaxMs ? kWifiLeaveBackoffMaxMs : d;
+    }
+    backoff_[k].nextAt = now + backoff_[k].delay;
+  }
+
+  void clearBackoff(const char *ssid) {
+    const int k = backoffIndex(ssid);
+    if (k < 0) {
+      return;
+    }
+    backoff_[k] = backoff_[nBackoff_ - 1];
+    nBackoff_--;
+  }
+};

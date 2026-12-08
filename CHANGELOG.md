@@ -4,6 +4,14 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.11.0 — 2026-12-08
+
+- The switch can now know up to three Wi-Fi networks for your home: the main one, a second one for a home that needs two, and a backup, such as your phone's hotspot. It keeps the network you set up before this update as the main one.
+- When you prepare a new Wi-Fi password in the console, the switch receives it ahead of time and moves to it by itself once you change it on your router, without taking it off the wall. Passwords travel locked to this one switch: the console can never read them.
+- With two home networks, the switch joins the one with the better signal, and moves to a much stronger one only while nobody is using it.
+- If every home network is down for 3 minutes, the switch joins your backup network, and goes back to a home network as soon as one is available again. A short router restart doesn't send it to the backup.
+- Without any network the switch keeps trying for as long as it has power. If it restarts itself after an hour without a network, the screen stays dark until you touch it.
+
 ### 0.10.0 — 2026-12-08
 
 - On the Fill look, the height of your finger is now the brightness: near the top is full brightness, near the bottom is the lowest, so one slide takes the light to 100% or 1% from wherever you start, also away from the middle of the circle. When you start to slide, the fill quickly catches up with your finger, then follows it.

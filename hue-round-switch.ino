@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.10.0"
+#define FIRMWARE_VERSION "0.11.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -32,7 +32,6 @@ extern "C" bool verifyRollbackLater() { return true; }
 //   Updates over Wi-Fi download there too; the loop only paints their screen (ota.h).
 
 static const unsigned long kWifiConnectingMs = 15000;  // "Wi-Fi..." before "No Wi-Fi" at boot
-static const unsigned long kWifiRetryMs = 30000;       // Let auto-reconnect work first
 static const unsigned long kWifiDropGraceMs = 5000;    // A short drop keeps Ready on screen
 
 static bool gWifiWasUp = false;
@@ -41,20 +40,6 @@ static unsigned long gWifiBeginMs = 0;
 static unsigned long gWifiDownMs = 0;
 static String gBoundBridgeId;
 static bool gTokenMarkShown = false;
-
-// WiFi.SSID() is empty until associated. The Improv network lives in the STA's NVS.
-static bool wifiHasArduinoCreds() {
-  char ssid[33];
-  staSavedSsid(ssid, sizeof(ssid));
-  return ssid[0] != 0;
-}
-
-static void wifiBeginKnown() {
-  gWifiBeginMs = millis();
-  if (wifiHasArduinoCreds()) {
-    WiFi.begin();
-  }
-}
 
 static void usbPump(unsigned long ms) {
   const unsigned long start = millis();
@@ -90,6 +75,8 @@ void setup() {
   LOGLN("hue-round-switch");
   LOG("firmware %s\n", FIRMWARE_VERSION);
   crumbBoot();
+  // Before the display: a chip restart after 60 min without a network keeps the screen dark.
+  wifiNetEarly();
 
   consoleLoadNvs();
   otaBootCheck();
@@ -105,7 +92,10 @@ void setup() {
   hueLoadStore();
   bootBegin();
   usbPoll();
-  displayBegin();
+  displayBegin(!gWifiQuietBoot);
+  if (gWifiQuietBoot) {
+    uiQuietBegin();
+  }
   touchBegin();
   hueJobBegin();
   consoleJobBegin();
@@ -116,17 +106,12 @@ void setup() {
   dispCommit();
   usbPump(1000);
 
-  WiFi.persistent(true);
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
-
-  // Web Serial DTR-resets the S3; Scan/ping can arrive during the splash.
-  // Do not WiFi.begin over an Improv scan.
-  if (!usbWifiBusy()) {
-    wifiBeginKnown();
-  }
-  uiSet(wifiHasArduinoCreds() ? UI_WIFI : UI_WIFI_FAIL);
+  // Home Wi-Fi list, migration of the driver's network, key pair (wifi_net.h). The join cycle
+  // runs in the loop (wifiTick) and waits while an Improv scan or join has the radio.
+  wifiNetBegin();
+  wifiNetRefreshCreds();
+  gWifiBeginMs = millis();
+  uiSet(wifiNetHasCreds() ? UI_WIFI : UI_WIFI_FAIL);
   uiPaint();
   dispCommit();
   LOGLN("tap/double = recipe. swipe = page. ring = dim. BOOT hold 3s = re-pair.");
@@ -146,11 +131,15 @@ static void gestureDrop() {
   gTouchMode = TOUCH_IDLE;
 }
 
-// Never blocks: the STA reconnects by itself; begin() again only after kWifiRetryMs.
+// Never blocks. Which network to join, and when, is wifi_join.h's (no driver auto-reconnect).
 static void wifiTick(unsigned long now) {
   if (gWifiStaForgotten) {
     wifiKeepForgotten();
   }
+  // Busy: an update, a console call or a Hue call in flight: no scan or move while connected
+  // (a lost network is still rejoined).
+  const bool busy = gUi == UI_UPDATING || consoleJobBusy() || !hueJobUserIdle();
+  wifiNetTick(now, usbWifiBusy(), busy);
   const bool up = !gWifiStaForgotten && WiFi.status() == WL_CONNECTED;
   if (up) {
     if (!gWifiWasUp) {
@@ -169,16 +158,6 @@ static void wifiTick(unsigned long now) {
     gWifiDownMs = now;
     digitalWrite(LED_BUILTIN, LOW);
     LOGLN("WiFi down");
-  }
-  // During an update the STA reconnects by itself; a disconnect here would cut off a download
-  // that could still recover (ota.h ends it after its own stall timeout).
-  if (gUi == UI_UPDATING) {
-    return;
-  }
-  if (!gWifiStaForgotten && !usbWifiBusy() && now - gWifiBeginMs >= kWifiRetryMs && wifiHasArduinoCreds()) {
-    LOGLN("WiFi retry");
-    WiFi.disconnect();
-    wifiBeginKnown();
   }
 }
 
@@ -222,7 +201,7 @@ static void applyScreen(unsigned long now) {
     want = UI_TOKEN;
   } else if (gWifiStaForgotten || WiFi.status() != WL_CONNECTED) {
     if (!gWifiEverUp || gWifiStaForgotten) {
-      const bool connecting = !gWifiStaForgotten && (now - gWifiBeginMs) < kWifiConnectingMs && wifiHasArduinoCreds();
+      const bool connecting = !gWifiStaForgotten && (now - gWifiBeginMs) < kWifiConnectingMs && wifiNetHasCreds();
       want = connecting ? UI_WIFI : UI_WIFI_FAIL;
     } else if (now - gWifiDownMs >= kWifiDropGraceMs) {
       want = UI_WIFI_FAIL;
@@ -299,6 +278,7 @@ void loop() {
   otaLoopTick(now);
   CRUMB(CRUMB_SCREEN);
   applyScreen(now);
+  uiQuietTick(now);
   CRUMB(CRUMB_TOKEN);
   tokenMarkTick();
   CRUMB(CRUMB_TOUCH);

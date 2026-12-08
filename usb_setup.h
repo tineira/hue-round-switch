@@ -5,9 +5,12 @@
 #include <string.h>
 #include "console.h"
 #include "hue_job.h"
+#include "usb_line.h"
+#include "wifi_net.h"
 
-// Improv Serial + HUESET/HUEGET/HUEPAIR/HUECLR on USB CDC. Logs stay behind SERIAL_DEBUG so they
-// do not mix with binary Improv packets in the product binary.
+// Improv Serial + HUESET/HUEGET/HUEPAIR/HUECLR/HUEPUB/HUENET on USB CDC. Logs stay behind
+// SERIAL_DEBUG so they do not mix with binary Improv packets in the product binary. A HUENET
+// line carries a password: it is never logged and the line buffer is wiped once handled.
 
 static const uint8_t kImprovMagic[6] = {'I', 'M', 'P', 'R', 'O', 'V'};
 static const uint8_t kImprovVer = 1;
@@ -47,8 +50,7 @@ inline uint8_t gImprovRx[256];
 inline uint16_t gImprovRxLen = 0;
 inline unsigned long gImprovRxMs = 0;
 inline UsbParse gUsbParse = USB_IDLE;
-inline char gUsbLine[192];
-inline uint8_t gUsbLineLen = 0;
+inline UsbLineReader gUsbLineRd;
 inline bool gImprovConnecting = false;
 inline unsigned long gImprovConnectAt = 0;
 inline bool gImprovScanPending = false;
@@ -215,12 +217,19 @@ inline void improvPollConnect() {
   }
   if (WiFi.status() == WL_CONNECTED) {
     gImprovConnecting = false;
+    if (!wifiNetImprovJoined()) {
+      improvSendError(IMPROV_ERR_UNKNOWN);  // joined, but NVS did not take it
+      improvSendState(IMPROV_ST_READY);
+      return;
+    }
+    gNeedConsoleSync = true;  // register the new u id before the next poll
     improvSendState(IMPROV_ST_PROVISIONED);
     improvSendRpcStrings(IMPROV_CMD_WIFI, nullptr, 0);
     return;
   }
   if (millis() - gImprovConnectAt >= kImprovConnectMs) {
     gImprovConnecting = false;
+    wifiNetImprovAbandon();
     improvSendError(IMPROV_ERR_CONNECT);
     improvSendState(IMPROV_ST_READY);
   }
@@ -252,12 +261,14 @@ inline void improvOnWifi(const uint8_t *p, uint8_t inner) {
   gImprovScanStarted = false;
   gImprovScanDefer = false;
   WiFi.scanDelete();
-  WiFi.persistent(true);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.disconnect(false, false);
   gWifiStaForgotten = false;
+  // Stored (primary, new u id) only once the join works: a failed join stores nothing.
+  wifiNetImprovBegin(ssid, pass);
   WiFi.begin(ssid, pass);
+  memset(pass, 0, sizeof(pass));
   gImprovConnecting = true;
   gImprovConnectAt = millis();
   improvSendState(IMPROV_ST_PROVISIONING);
@@ -300,7 +311,7 @@ inline void improvOnRpc(const uint8_t *data, uint8_t len) {
 inline void usbResetParse() {
   gUsbParse = USB_IDLE;
   gImprovRxLen = 0;
-  gUsbLineLen = 0;
+  gUsbLineRd.reset();
 }
 
 inline bool usbAppendRaw(char *dst, size_t cap, size_t *len, const char *s) {
@@ -367,25 +378,6 @@ inline void nvsCopyStr(Preferences &prefs, const char *key, char *out, size_t ca
   out[n] = 0;
 }
 
-// SSID saved in the STA (driver NVS), even with the radio down. Not the one from config.h.
-inline void staSavedSsid(char *out, size_t cap) {
-  out[0] = 0;
-  if (!cap) {
-    return;
-  }
-  wifi_config_t conf;
-  memset(&conf, 0, sizeof(conf));
-  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
-    return;
-  }
-  size_t n = strnlen(reinterpret_cast<const char *>(conf.sta.ssid), sizeof(conf.sta.ssid));
-  if (n >= cap) {
-    n = cap - 1;
-  }
-  memcpy(out, conf.sta.ssid, n);
-  out[n] = 0;
-}
-
 inline void wifiForgetSta() {
   gWifiStaForgotten = true;
   gImprovConnecting = false;
@@ -393,13 +385,13 @@ inline void wifiForgetSta() {
   gImprovScanStarted = false;
   gImprovScanDefer = false;
   WiFi.scanDelete();
-  WiFi.persistent(true);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   esp_wifi_disconnect();
   wifi_config_t conf;
   memset(&conf, 0, sizeof(conf));
-  esp_wifi_set_config(WIFI_IF_STA, &conf);
+  esp_wifi_set_config(WIFI_IF_STA, &conf);  // RAM only (persistent off)
+  wifiNetClear();                           // namespace wifi and the driver's copy
 }
 
 inline void wifiKeepForgotten() {
@@ -415,7 +407,7 @@ inline void usbReplySta() {
   char mac[13];
   strlcpy(mac, deviceMacHex().c_str(), sizeof(mac));
   char ssid[33];
-  staSavedSsid(ssid, sizeof(ssid));
+  wifiNetPrimarySsid(ssid, sizeof(ssid));  // the current primary, not the network in use
   const bool up = WiFi.status() == WL_CONNECTED;
   char ip[16];
   ip[0] = 0;
@@ -488,6 +480,42 @@ inline void usbCmdPair() {
   usbReply("HUEOK pair");
 }
 
+inline void usbCmdPub() {
+  char line[8 + kSealPkB64Len + 1];
+  memcpy(line, "HUEPUB ", 7);
+  if (!wifiNetPublicKeyB64(line + 7, sizeof(line) - 7)) {
+    usbReply("HUEERR key");
+    return;
+  }
+  usbReply(line);
+}
+
+// HUENET <role> <ssid> <password>: sets the current secondary or backup (an empty SSID removes
+// the role). Does not join. Never logs the line.
+inline void usbCmdNet(const char *args) {
+  HueNetArgs a;
+  const HueNetResult r = hueNetParse(args, &a);
+  if (r != HUENET_OK) {
+    memset(&a, 0, sizeof(a));
+    usbReply(hueNetReply(r));
+    return;
+  }
+  char id[kWifiIdMax + 1] = "";
+  const WifiNetUsb w = wifiNetUsbWrite(a.role, a.ssid, a.pass, id, sizeof(id));
+  memset(&a, 0, sizeof(a));
+  if (w == WIFI_NET_USB_KEY) {
+    usbReply("HUEERR key");
+    return;
+  }
+  if (w != WIFI_NET_USB_OK) {
+    usbReply("HUEERR nvs");
+    return;
+  }
+  gWifiStaForgotten = false;
+  gNeedConsoleSync = true;  // register the new wifi_list before the next poll
+  usbReply("HUEOK net");
+}
+
 inline void usbCmdClear() {
   // Cancel first (the hueJob task aborts pairing / saving), wipe, then bump the epoch
   // so the task restarts only once RAM and NVS are empty.
@@ -506,8 +534,7 @@ inline void usbCmdClear() {
 }
 
 inline void usbHandleLine() {
-  gUsbLine[gUsbLineLen] = 0;
-  char *line = gUsbLine;
+  char *line = gUsbLineRd.buf;
   while (*line == ' ' || *line == '\t') {
     line++;
   }
@@ -528,6 +555,14 @@ inline void usbHandleLine() {
   }
   if (strcmp(line, "HUECLR") == 0) {
     usbCmdClear();
+    return;
+  }
+  if (strcmp(line, "HUEPUB") == 0) {
+    usbCmdPub();
+    return;
+  }
+  if (strcmp(line, "HUENET") == 0 || strncmp(line, "HUENET ", 7) == 0) {
+    usbCmdNet(line + 6);
     return;
   }
   if (strcmp(line, "HUESET") == 0) {
@@ -620,17 +655,12 @@ inline void usbOnByte(uint8_t b) {
     return;
   }
   if (gUsbParse == USB_LINE) {
-    if (b == '\n') {
+    const UsbLineEvent ev = gUsbLineRd.feed(b);
+    if (ev == USB_LINE_READY) {
       usbHandleLine();
-      usbResetParse();
-      return;
-    }
-    if (b == '\r') {
-      return;
-    }
-    if (gUsbLineLen + 1 < sizeof(gUsbLine)) {
-      gUsbLine[gUsbLineLen++] = (char)b;
-    } else {
+      usbResetParse();  // wipes the line (a HUENET password)
+    } else if (ev == USB_LINE_LONG) {
+      usbReply("HUEERR long");
       usbResetParse();
     }
     return;
@@ -645,10 +675,8 @@ inline void usbOnByte(uint8_t b) {
     return;
   }
   gUsbParse = USB_LINE;
-  gUsbLineLen = 0;
-  if (gUsbLineLen + 1 < sizeof(gUsbLine)) {
-    gUsbLine[gUsbLineLen++] = (char)b;
-  }
+  gUsbLineRd.reset();
+  gUsbLineRd.feed(b);
 }
 
 inline void usbPoll() {

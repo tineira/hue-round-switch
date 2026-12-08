@@ -11,6 +11,7 @@
 #include "recipes.h"
 #include "hue_job.h"
 #include "snapshot.h"
+#include "wifi_net.h"
 
 // The version lives only in hue-round-switch.ino, defined before this header is included.
 #ifndef FIRMWARE_VERSION
@@ -307,6 +308,9 @@ inline bool consoleRegister() {
   payload += rooms;
   payload += ",\"scenes\":";
   payload += scenes;
+  // Home Wi-Fi: wifi_pk and wifi_list on every register (no passwords).
+  uint32_t wifiSeq = 0;
+  wifiNetAppendRegister(payload, &wifiSeq);
   payload += '}';
 
   String body;
@@ -317,6 +321,14 @@ inline bool consoleRegister() {
     return false;
   }
   gConsoleRegistered = true;
+  // A console that could not take wifi_pk or wifi_list says so in the 200 (and ignores them):
+  // then it does not know a USB change yet, and `networks` stays held (wifi_net.h).
+  const bool wifiRefused = strstr(body.c_str(), "wifi_pk_error") || strstr(body.c_str(), "wifi_list_error");
+  if (wifiRefused) {
+    LOGLN(body);
+  } else {
+    wifiNetRegistered(wifiSeq);
+  }
   LOG("console registered mac=%s\n", deviceMacHex().c_str());
   return true;
 }
@@ -337,6 +349,7 @@ inline void consoleFetchConfigHttp() {
     path += revBuf;
   }
   otaAppendQuery(path);
+  wifiNetAppendQuery(path);
   String body;
   uint32_t pollSec = 0;
   const int code = consoleHttp("GET", path, nullptr, &body, &pollSec);
@@ -344,6 +357,7 @@ inline void consoleFetchConfigHttp() {
   if (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT) {
     gConsolePollSec = pollSec;
     otaPollAccepted();
+    wifiNetPollAccepted();
   } else if (code == HTTP_CODE_UNAUTHORIZED) {
     gConsolePollSec = kPollSecMax;
   }
@@ -363,6 +377,8 @@ inline void consoleFetchConfigHttp() {
   }
   // Whatever the rev: while an update is offered the console answers 200 with an unchanged rev.
   otaParseOffer(body.c_str());
+  // Likewise a `networks` list (applied here, in the console task: opening it is crypto work).
+  wifiNetApplyFromBody(body.c_str());
   if (epoch != gConsoleEpoch || !gConsoleConfigQ) {
     return;
   }
@@ -521,8 +537,8 @@ inline void consolePollTick(unsigned long now) {
     gConsoleRegistered = false;
     doRegister = true;
     due = true;
-  } else if (gConsoleConfirmPoll) {
-    // Config only. The job reads gRecipeRev, already the rev just applied.
+  } else if (gConsoleConfirmPoll || gNetConfirmPoll.exchange(false)) {
+    // Config only. The job reads gRecipeRev (and nrev), already the revs just applied.
     due = true;
   } else {
     // The console paces polls (X-Poll-Sec); an older console leaves the old constants.

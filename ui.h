@@ -476,12 +476,42 @@ inline void uiIdleWake(unsigned long now) {
 
 inline void uiIdleNoteTouch(unsigned long now) { gIdleLastMs = now; }
 
+// Quiet boot: the chip restarted after an hour without a network (wifi_net.h), maybe at night.
+// The screen stays dark on every screen until a touch, or until the page is up (then the usual
+// asleep page: a touch wakes it).
+inline bool gScreenQuiet = false;
+
+inline void uiQuietBegin() {
+  gScreenQuiet = true;
+  gScreenIdle = true;
+  displayIdlePanel();
+  LOG("display dark (quiet boot)\n");
+}
+
+inline void uiQuietTick(unsigned long now) {
+  if (!gScreenQuiet) {
+    return;
+  }
+  if (gUi == UI_READY || gUi == UI_EMPTY || gUi == UI_UPDATING) {
+    gScreenQuiet = false;  // asleep like after the screen timeout; a touch wakes it there
+    return;
+  }
+  if (touchIrqPressed()) {
+    gScreenQuiet = false;
+    displayWakePanel();
+    gScreenIdle = false;
+    gIdleLastMs = now;
+    uiPaint();
+    LOG("display wake (quiet boot)\n");
+  }
+}
+
 inline void uiSet(UiScreen s) {
   if (s == UI_ERROR) {
     gUiErrorUntilMs = millis() + 2000;
   }
   // The Updating screen starts asleep when the screen was (ota-round spec §4.2).
-  if (gScreenIdle && s != UI_READY && s != UI_EMPTY && s != UI_UPDATING) {
+  if (gScreenIdle && !gScreenQuiet && s != UI_READY && s != UI_EMPTY && s != UI_UPDATING) {
     displayWakePanel();
     gScreenIdle = false;
     gIdleWakeHold = false;
