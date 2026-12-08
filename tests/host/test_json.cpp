@@ -638,6 +638,63 @@ static void testNvsLongestNames() {
   CHECK_STR(recipesToJson().c_str(), recipes.c_str());
 }
 
+// pages[].face (console issue #99): "fill" or classic (missing, null or unknown). A switch
+// with any Fill page swipes horizontally, whatever pageSwipeAxis says.
+static void testPageFace() {
+  uint32_t rev = 0;
+  gPageCount = 0;
+  gPageIndex = 0;
+  CHECK(recipesParseConfig("{\"rev\":10,\"pageSwipeAxis\":\"vertical\",\"pages\":["
+                           "{\"id\":\"p1\",\"face\":\"fill\"},{\"id\":\"p2\",\"face\":\"classic\"},"
+                           "{\"id\":\"p3\",\"face\":\"round\"},{\"id\":\"p4\"},{\"id\":\"p5\",\"face\":null},"
+                           "{\"id\":\"p6\",\"face\":\"FILL\"}],\"recipes\":[]}",
+                           &rev));
+  CHECK(gPageCount == 6);
+  CHECK(gPages[0].face == PAGE_FACE_FILL);
+  CHECK(gPages[1].face == PAGE_FACE_CLASSIC);
+  CHECK(gPages[2].face == PAGE_FACE_CLASSIC);  // unknown value
+  CHECK(gPages[3].face == PAGE_FACE_CLASSIC);  // missing
+  CHECK(gPages[4].face == PAGE_FACE_CLASSIC);  // null
+  CHECK(gPages[5].face == PAGE_FACE_CLASSIC);  // values are lower case
+  CHECK(gPageSwipeAxis == PAGE_SWIPE_VERTICAL);  // kept as sent
+  CHECK(pagesAnyFill());
+  CHECK(pagesSwipeAxis() == PAGE_SWIPE_HORIZONTAL);  // the Fill rule wins
+  gPageIndex = 0;
+  CHECK(pagesActiveIsFill());
+  gPageIndex = 1;
+  CHECK(!pagesActiveIsFill());
+
+  // NVS keeps the face; only Fill is written, so classic pages store what they stored before.
+  const String pages = pagesToJson();
+  CHECK(strstr(pages.c_str(), "\"face\":\"fill\"") != nullptr);
+  CHECK(strstr(pages.c_str(), "classic") == nullptr);
+  CHECK(pagesSave());
+  gPageCount = 0;
+  pagesLoad();
+  CHECK(gPageCount == 6);
+  CHECK(gPages[0].face == PAGE_FACE_FILL);
+  CHECK(gPages[3].face == PAGE_FACE_CLASSIC);
+  CHECK(gPageSwipeAxis == PAGE_SWIPE_VERTICAL);
+  CHECK(pagesSwipeAxis() == PAGE_SWIPE_HORIZONTAL);
+  CHECK_STR(pagesToJson().c_str(), pages.c_str());
+
+  // NVS written by 0.7.0 (no face): classic, and the stored axis applies.
+  static const char *kOld = "[{\"id\":\"p1\",\"name\":\"Old\",\"theme\":\"ember\"}]";
+  {
+    Preferences prefs;
+    prefs.begin("pages", false);
+    prefs.putString("json", kOld);
+    prefs.putString("axis", "vertical");
+    prefs.end();
+  }
+  pagesLoad();
+  CHECK(gPageCount == 1);
+  CHECK(gPages[0].face == PAGE_FACE_CLASSIC);
+  CHECK(!pagesAnyFill());
+  CHECK(pagesSwipeAxis() == PAGE_SWIPE_VERTICAL);
+  CHECK_STR(pagesToJson().c_str(), kOld);
+}
+
 int main() {
   testGetString();
   testObjectString();
@@ -659,6 +716,7 @@ int main() {
   testConfigPollRejects();
   testNvsRoundTrip();
   testNvsLongestNames();
+  testPageFace();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);
     return 1;

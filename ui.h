@@ -86,6 +86,13 @@ static const int16_t kRimThinOuter = 117;
 static const int16_t kRimThinInner = 116;
 static const int16_t kRimThinHaloOuter = 118;
 static const int16_t kRimThinHaloInner = 115;
+// Fill face (TIN-1507): the light fills the glass from the bottom up to its level.
+static const int16_t kFillNameY = 104;
+static const int16_t kFillSceneY = 126;
+static const int16_t kFillNumY = 154;
+static const uint8_t kFillNumSize = 4;
+static const int16_t kFillTextR = 116;     // text budget: the chord at this radius
+static const int16_t kFillDimStartPx = 10;  // vertical travel before a Fill drag dims
 // What the rim restore repaints: a band one pixel wider than the halo on each side.
 static const int16_t kRimRestoreOuter = kRimHaloOuter + 1;
 static const int16_t kRimRestoreInner = kRimHaloInner - 1;
@@ -134,6 +141,19 @@ struct UiFbSnap {
 };
 inline UiFbSnap gFbSnap{};
 inline UiFbSnap gDragSnap{};  // taken when a dim drag starts
+// What the Fill face shows on the canvas; uiFillDraw repaints only what differs.
+struct UiFillShown {
+  bool valid;
+  bool lit;
+  int16_t top;   // first filled row; kScreenH = no fill
+  int16_t line;  // the 1 px level line while off; -1 = none
+  bool drag;
+  int num;       // level number while dragging; -1 = none
+  bool token;
+  char scene[49];
+};
+inline UiFillShown gFillShown{};
+inline int gFillDragStartPct = 0;
 inline bool gRefreshAt = false;
 inline unsigned long gRefreshAtMs = 0;
 inline unsigned long gTouchLastPtMs = 0;
@@ -177,6 +197,9 @@ inline const PageTheme *uiTheme() {
   }
   return themeEmber();
 }
+
+// The active page draws the Fill face (Ready only; status screens keep the classic layout).
+inline bool uiFillFace() { return gUi == UI_READY && pagesActiveIsFill(); }
 
 inline uint16_t uiFillCol(const PageTheme *t) { return uiLightLit() ? t->fillOn : t->fillOff; }
 
@@ -282,7 +305,13 @@ inline float uiLevelAngle(int pct) {
   return kLevelStartDeg + (kLevelSpanDeg * (float)uiClampPct(pct)) / 100.0f;
 }
 
+inline void uiFillDraw();
+
 inline void uiDrawLevel() {
+  if (gDisplayOk && !gScreenIdle && uiFillFace()) {
+    uiFillDraw();  // on Fill the level is the fill height
+    return;
+  }
   if (!gDisplayOk || gUi != UI_READY || !uiHasDim()) {
     return;
   }
@@ -397,7 +426,7 @@ inline uint16_t uiRingColor(UiScreen s, unsigned long now) {
 }
 
 inline void uiDrawRings(unsigned long now) {
-  if (!gDisplayOk) {
+  if (!gDisplayOk || uiFillFace()) {  // Fill has no button ring
     return;
   }
   PERF_SCOPE("rings");
@@ -563,7 +592,13 @@ inline void uiLevelArcInWin(float a, float b, float s, float e, uint16_t color) 
 
 // Puts back what the face shows in the rim band over [s, e), from the face state (never
 // from saved pixels): background, then the level arc or the outer ring, then the token mark.
+inline void uiFillRimRestore(float s, float e);
+
 inline void uiRimRestore(float s, float e) {
+  if (uiFillFace()) {
+    uiFillRimRestore(s, e);
+    return;
+  }
   const PageTheme *t = uiTheme();
   uiArcWin(kRimRestoreOuter, kRimRestoreInner, s, e, t->bg);
   if (uiHasDim()) {
@@ -750,7 +785,7 @@ inline void uiRimTick(unsigned long now) {
   gRimDirty = false;
 }
 
-inline void uiDrawPageDots(const PageTheme *t) {
+inline void uiDrawPageDotsCols(uint16_t on, uint16_t idle) {
   if (!gDisplayOk || gPageCount < 2) {
     return;
   }
@@ -770,21 +805,328 @@ inline void uiDrawPageDots(const PageTheme *t) {
   if (width() > budget || budget < 8) {
     char buf[8];
     snprintf(buf, sizeof(buf), "%u/%u", gPageIndex + 1, n);
-    displayTextCenter(buf, y, 1, uiDotIdleCol(t));
+    displayTextCenter(buf, y, 1, idle);
     return;
   }
   const int total = width();
   const int16_t x0 = kScreenCx - (int16_t)total / 2 + d / 2;
-  const uint16_t idle = uiDotIdleCol(t);
-  const uint16_t on = t->ink;
   for (uint8_t i = 0; i < n; i++) {
     const int16_t x = x0 + (int16_t)i * (int16_t)(d + gap);
     dispFillCircle(x, y, d / 2, i == gPageIndex ? on : idle);
   }
 }
 
+inline void uiDrawPageDots(const PageTheme *t) { uiDrawPageDotsCols(t->ink, uiDotIdleCol(t)); }
+
+// ---------------------------------------------------------------- Fill face (TIN-1507)
+
+inline void uiFillWant(UiFillShown *w) {
+  w->valid = true;
+  w->lit = uiLightLit();
+  const bool dim = uiHasDim();
+  // Without a dimmer the fill is full when on. With one, an unknown level shows full too.
+  int pct = 100;
+  if (dim && gBriKnown) {
+    pct = uiClampPct(gBriPct);
+  }
+  const int16_t h = (int16_t)((pct * kScreenH + 50) / 100);
+  w->top = w->lit ? (int16_t)(kScreenH - h) : kScreenH;
+  w->line = -1;
+  if (!w->lit && dim && gBriKnown) {
+    const int16_t y = (int16_t)(kScreenH - h);
+    w->line = y < 0 ? 0 : (y >= kScreenH ? (int16_t)(kScreenH - 1) : y);
+  }
+  w->drag = gDimDragging;
+  w->num = w->drag ? uiClampPct(gBriPct) : -1;
+  w->token = gConsoleAuthRejected;
+  if (!w->lit) {
+    pageCopyField(w->scene, sizeof(w->scene), "Off");
+  } else if (gSceneHave && gSceneName[0]) {
+    pageCopyField(w->scene, sizeof(w->scene), gSceneName);
+  } else {
+    w->scene[0] = 0;
+  }
+}
+
+inline uint16_t uiFillRowCol(const PageTheme *t, const UiFillShown &w, int16_t y) {
+  if (w.lit && y >= w.top) {
+    return t->fillOn;
+  }
+  return y == w.line ? t->ringTrack : t->bg;
+}
+
+// Text whose glyphs take one colour over the background and another over the fill. When the
+// fill edge crosses the text, it is drawn in the fill colour and then again, clipped above the
+// edge, in the background colour.
+inline void uiFillText(const char *s, int16_t cy, uint8_t size, uint16_t overBg, uint16_t overFill,
+                       const UiFillShown &w, uint8_t minChars) {
+  const int16_t budget = uiDiscChord(cy, kFillTextR) - 24;
+  const int16_t half = (int16_t)(4 * size + 2);
+  if (!w.lit || w.top > cy + half) {
+    displayTextEllipsis(s, cy, size, overBg, budget, minChars);
+    return;
+  }
+  displayTextEllipsis(s, cy, size, overFill, budget, minChars);
+  if (w.top > cy - half) {
+    dispTextClipBottom(w.top - 1);
+    displayTextEllipsis(s, cy, size, overBg, budget, minChars);
+    dispTextClipReset();
+  }
+}
+
+struct UiFillElem {
+  int16_t y0, y1;
+};
+
+// Row ranges the Fill elements can touch (generous: the text is centred on its y).
+static const UiFillElem kFillElemName = {kFillNameY - 10, kFillNameY + 10};
+static const UiFillElem kFillElemScene = {kFillSceneY - 6, kFillSceneY + 6};
+static const UiFillElem kFillElemNum = {kFillNumY - 18, kFillNumY + 18};
+static const UiFillElem kFillElemDots = {kDotsY - 6, kDotsY + 6};
+static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
+
+// Draws the Fill face, repainting only the rows that changed since the last draw: the band
+// between the old and new fill edge, plus every text, the dots or the token mark that overlaps
+// a repainted row (whole element height, so nothing is left half drawn). A full paint after
+// uiPaint, a page change or an on/off change.
+inline void uiFillDraw() {
+  if (!gDisplayOk || gScreenIdle) {
+    return;
+  }
+  PERF_SCOPE("fill face");
+  const PageTheme *t = uiTheme();
+  static UiFillShown w;
+  uiFillWant(&w);
+  const UiFillShown &o = gFillShown;
+  static bool rows[kScreenH];
+  memset(rows, 0, sizeof(rows));
+  auto mark = [&](int a, int b) {
+    if (a < 0) {
+      a = 0;
+    }
+    if (b >= kScreenH) {
+      b = kScreenH - 1;
+    }
+    for (int y = a; y <= b; y++) {
+      rows[y] = true;
+    }
+  };
+  auto marked = [&](const UiFillElem &e) {
+    for (int y = e.y0 < 0 ? 0 : e.y0; y <= e.y1 && y < kScreenH; y++) {
+      if (rows[y]) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!o.valid || o.lit != w.lit) {
+    mark(0, kScreenH - 1);
+  } else {
+    if (o.top != w.top) {
+      mark(o.top < w.top ? o.top : w.top, (o.top > w.top ? o.top : w.top) - 1);
+    }
+    if (o.line != w.line) {
+      if (o.line >= 0) {
+        mark(o.line, o.line);
+      }
+      if (w.line >= 0) {
+        mark(w.line, w.line);
+      }
+    }
+    if (o.drag != w.drag) {
+      mark(kFillElemName.y0, kFillElemName.y1);
+      mark(kFillElemScene.y0, kFillElemScene.y1);
+      mark(kFillElemNum.y0, kFillElemNum.y1);
+    } else if (o.num != w.num) {
+      mark(kFillElemNum.y0, kFillElemNum.y1);
+    }
+    if (strcmp(o.scene, w.scene) != 0) {
+      mark(kFillElemScene.y0, kFillElemScene.y1);
+    }
+    if (o.token != w.token) {
+      mark(kFillElemToken.y0, kFillElemToken.y1);
+    }
+  }
+  // An element touched anywhere is repainted whole (the ranges do not overlap: one pass).
+  const UiFillElem *elems[] = {&kFillElemName, &kFillElemScene, &kFillElemNum, &kFillElemDots, &kFillElemToken};
+  bool draw[5];
+  for (int i = 0; i < 5; i++) {
+    draw[i] = marked(*elems[i]);
+    if (draw[i]) {
+      mark(elems[i]->y0, elems[i]->y1);
+    }
+  }
+  bool any = false;
+  for (int y = 0; y < kScreenH;) {
+    if (!rows[y]) {
+      y++;
+      continue;
+    }
+    int y1 = y;
+    while (y1 + 1 < kScreenH && rows[y1 + 1]) {
+      y1++;
+    }
+    any = true;
+    // The run in up to three pieces: background, the level line, the fill.
+    const int split = w.lit ? (w.top < y ? y : (w.top > y1 + 1 ? y1 + 1 : w.top)) : y1 + 1;
+    if (split > y) {
+      dispFillRect(0, y, kScreenW, split - y, t->bg);
+    }
+    if (split <= y1) {
+      dispFillRect(0, split, kScreenW, y1 - split + 1, t->fillOn);
+    }
+    if (w.line >= y && w.line <= y1 && !(w.lit && w.line >= w.top)) {
+      dispHLine(0, w.line, kScreenW, t->ringTrack);
+    }
+    y = y1 + 1;
+  }
+  gFillShown = w;
+  if (!any) {
+    return;
+  }
+  gRimDirty = true;
+  if (draw[0]) {
+    const Page *p = pagesActive();
+    const char *name = p && p->name[0] ? p->name : "Page";
+    const uint16_t overBg = w.drag ? colorMix565(t->ink, t->bg, 45) : t->ink;
+    const uint16_t overFill = w.drag ? colorMix565(t->ink, t->fillOn, 45) : t->ink;
+    uiFillText(name, kFillNameY, 2, overBg, overFill, w, 1);
+  }
+  if (draw[1] && !w.drag && w.scene[0]) {
+    uiFillText(w.scene, kFillSceneY, 1, t->mute, t->ink, w, 3);
+  }
+  if (draw[2] && w.drag && w.num >= 0) {
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%d", w.num);
+    uiFillText(buf, kFillNumY, kFillNumSize, t->ink, t->ink, w, 1);
+  }
+  if (draw[3]) {
+    const uint16_t under = uiFillRowCol(t, w, kDotsY);
+    uiDrawPageDotsCols(t->ink, colorMix565(t->ink, under, 42));
+  }
+  if (draw[4] && w.token) {
+    dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
+  }
+}
+
+// Rim restore on Fill: every pixel of the rim band inside [s, e) gets its row's colour (fill,
+// background or the level line); the token mark goes back on top.
+inline void uiFillRimRestore(float s, float e) {
+  const PageTheme *t = uiTheme();
+  const UiFillShown &w = gFillShown;
+  const bool full = e - s >= 359.9f;
+  const float ws = uiNormDeg(s);
+  const float len = e - s;
+  const int32_t rIn = kRimRestoreInner - 1;
+  const int32_t rOut = kRimRestoreOuter;
+  const int32_t ir2 = rIn * rIn + rIn;
+  const int32_t or2 = rOut * rOut + rOut;
+  for (int16_t y = (int16_t)(kScreenCy - rOut); y <= kScreenCy + rOut; y++) {
+    if (y < 0 || y >= kScreenH) {
+      continue;
+    }
+    const int32_t dy = y - kScreenCy;
+    const uint16_t col = uiFillRowCol(t, w, y);
+    // Inside the inner circle nothing is in the band: skip that stretch of the row.
+    const int32_t inner2 = ir2 - dy * dy;
+    const int16_t skip = inner2 > 4 ? (int16_t)sqrtf((float)inner2) - 1 : 0;
+    int16_t runX = -1;
+    for (int16_t x = 0; x <= kScreenW; x++) {
+      if (skip > 0 && x == kScreenCx - skip + 1) {
+        if (runX >= 0) {
+          dispHLine(runX, y, x - runX, col);
+          runX = -1;
+        }
+        x = (int16_t)(kScreenCx + skip - 1);
+        continue;
+      }
+      bool in = false;
+      if (x < kScreenW) {
+        const int32_t dx = x - kScreenCx;
+        const int32_t d2 = dx * dx + dy * dy;
+        if (d2 >= ir2 && d2 < or2) {
+          if (full) {
+            in = true;
+          } else {
+            const float a = atan2f((float)dy, (float)dx) * (180.0f / 3.14159265f);
+            in = uiNormDeg(a - ws) <= len;
+          }
+        }
+      }
+      if (in && runX < 0) {
+        runX = x;
+      } else if (!in && runX >= 0) {
+        dispHLine(runX, y, x - runX, col);
+        runX = -1;
+      }
+    }
+  }
+  if (w.token) {
+    dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
+  }
+}
+
+inline void uiFillDimFromPoint(int16_t y) {
+  uiIdleNoteTouch(millis());
+  const int pct = uiClampPct(gFillDragStartPct + (int)lroundf((float)(gTouchStartY - y) * 100.0f / (float)kScreenH));
+  gBriPct = pct;
+  gBriKnown = true;
+  gDimHavePct = true;
+  if (!uiLightLit()) {  // dragging from off turns the light on
+    gLightOn = true;
+    gLightOnKnown = true;
+    if (uiSplitTwoLights()) {
+      gTapOn = true;
+      gTapOnKnown = true;
+      gDblOn = true;
+      gDblOnKnown = true;
+    }
+  }
+  uiFillDraw();
+}
+
+inline bool uiTrySwipe(int16_t x, int16_t y);
+inline bool uiFireEvent(const char *event);
+
+// A finger moving on a Fill page: vertical = dim (relative to where it started), horizontal =
+// page swipe. Without a dimmer a vertical drag does nothing (and is not a tap).
+inline void uiFillMove(int16_t x, int16_t y) {
+  if (gSwipeDone) {
+    return;
+  }
+  const int16_t dx = (int16_t)(x - gTouchStartX);
+  const int16_t dy = (int16_t)(y - gTouchStartY);
+  if (abs(dy) >= kFillDimStartPx && abs(dy) > abs(dx)) {
+    if (!uiHasDim()) {
+      gSwipeDone = true;  // ends the gesture: no tap on lift, no page change
+      gSecondTap = false;
+      return;
+    }
+    if (gSecondTap) {
+      // The first tap of a double tap was waiting: it was a tap after all.
+      gSecondTap = false;
+      gTapWaitDouble = false;
+      uiFireEvent("short");
+    }
+    PERF_INPUT("fill drag");
+    uiFbTake(&gDragSnap);
+    gFillDragStartPct = uiLightLit() ? (gBriKnown ? uiClampPct(gBriPct) : 100) : 0;
+    gTouchMode = TOUCH_RING;  // a dim drag: the lift sends the level, never a tap
+    gUiPressed = false;
+    gDimDragging = true;
+    gDimHavePct = false;
+    uiFillDimFromPoint(y);
+    return;
+  }
+  uiTrySwipe(x, y);
+}
+
 inline void uiDrawReadyFace() {
   if (!gDisplayOk || gScreenIdle) {
+    return;
+  }
+  if (uiFillFace()) {
+    uiFillDraw();
     return;
   }
   PERF_SCOPE("face");
@@ -850,6 +1192,7 @@ inline void uiPaint() {
   }
   gRimDrawn = false;  // the canvas no longer holds the rim overlay
   gRimDirty = true;
+  gFillShown.valid = false;
 
   if (gUi == UI_UPDATING) {
     otaPaintScreen();
@@ -1390,7 +1733,7 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
   }
   const int16_t dx = (int16_t)(x - gTouchStartX);
   const int16_t dy = (int16_t)(y - gTouchStartY);
-  if (gPageSwipeAxis == PAGE_SWIPE_VERTICAL) {
+  if (pagesSwipeAxis() == PAGE_SWIPE_VERTICAL) {
     if (abs(dy) < kSwipeMinPx) {
       return false;
     }
@@ -1558,7 +1901,8 @@ inline void uiPollTouch(unsigned long now) {
     }
     // With a dimmer the ring starts right outside the button; without one the button
     // takes the whole face. No dead band either way.
-    const bool hasDim = uiHasDim();
+    // On Fill the whole glass is the button; a vertical drag turns into a dim (uiFillMove).
+    const bool hasDim = uiHasDim() && !uiFillFace();
     const bool inBtn = touchHitButton(x, y, hasDim ? kBtnRadius : kRingOuter + 8);
     const bool inRing = hasDim && !inBtn && touchHitRing(x, y, kBtnRadius, kRingOuter + 8);
     if (gUi != UI_READY && gUi != UI_EMPTY) {
@@ -1609,10 +1953,19 @@ inline void uiPollTouch(unsigned long now) {
     gTouchX = x;
     gTouchY = y;
     if (gDimDragging) {
-      PERF_INPUT("ring drag");
-      uiDimFromPoint(x, y);
+      if (uiFillFace()) {
+        PERF_INPUT("fill drag");
+        uiFillDimFromPoint(y);
+      } else {
+        PERF_INPUT("ring drag");
+        uiDimFromPoint(x, y);
+      }
     } else if (gTouchMode == TOUCH_CENTER) {
-      uiTrySwipe(x, y);
+      if (uiFillFace()) {
+        uiFillMove(x, y);
+      } else {
+        uiTrySwipe(x, y);
+      }
     }
   } else if (irq) {
     gTouchLastPtMs = now;
