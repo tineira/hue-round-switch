@@ -1,0 +1,603 @@
+// Host tests for the join state machine (wifi_join.h), driven by a stub clock and a simulated
+// radio: ranking, hidden SSIDs, the backup delay, leaving the backup with backoff, idle-only
+// scans, roaming, the driver and chip restarts. Plain C++, see run.sh.
+
+#include <stdio.h>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "wifi_join.h"
+
+static int gFailures = 0;
+static int gChecks = 0;
+
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    gChecks++;                                                                 \
+    if (!(cond)) {                                                             \
+      gFailures++;                                                             \
+      fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+    }                                                                          \
+  } while (0)
+
+#define CHECK_EQ(got, want)                                                                         \
+  do {                                                                                              \
+    gChecks++;                                                                                      \
+    const long g_ = (long)(got);                                                                    \
+    const long w_ = (long)(want);                                                                   \
+    if (g_ != w_) {                                                                                 \
+      gFailures++;                                                                                  \
+      fprintf(stderr, "%s:%d: %s\n  got:  %ld\n  want: %ld\n", __FILE__, __LINE__, #got, g_, w_); \
+    }                                                                                               \
+  } while (0)
+
+#define CHECK_STR(got, want)                                                                    \
+  do {                                                                                          \
+    gChecks++;                                                                                  \
+    const std::string g_ = (got);                                                               \
+    const std::string w_ = (want);                                                              \
+    if (g_ != w_) {                                                                             \
+      gFailures++;                                                                              \
+      fprintf(stderr, "%s:%d: %s\n  got:  \"%s\"\n  want: \"%s\"\n", __FILE__, __LINE__, #got, \
+              g_.c_str(), w_.c_str());                                                          \
+    }                                                                                           \
+  } while (0)
+
+static const uint32_t kSec = 1000;
+static const uint32_t kMin = 60 * kSec;
+
+static JoinCred jc(const char *id, uint8_t role, bool next, const char *ssid, bool dropped = false) {
+  JoinCred c;
+  memset(&c, 0, sizeof(c));
+  wifiCopyStr(c.id, sizeof(c.id), id);
+  c.role = role;
+  c.next = next;
+  c.dropped = dropped;
+  wifiCopyStr(c.ssid, sizeof(c.ssid), ssid);
+  return c;
+}
+
+static JoinSeen js(const char *ssid, int8_t rssi, uint8_t ap = 1) {
+  JoinSeen s;
+  memset(&s, 0, sizeof(s));
+  wifiCopyStr(s.ssid, sizeof(s.ssid), ssid);
+  s.rssi = rssi;
+  s.bssid[5] = ap;
+  s.channel = 6;
+  return s;
+}
+
+// A simulated radio. A join to an id in `avail` connects 2 s later; any other join never does
+// (the state machine's own timeout ends it). A scan reports `visible` on the next tick.
+struct Sim {
+  WifiJoin j;
+  uint32_t now = 0;
+  std::vector<JoinCred> creds;
+  uint32_t nrev = 1;
+  std::set<std::string> avail;
+  uint32_t joinDelay = 2 * kSec;  // how long an available network takes to connect
+  std::vector<JoinSeen> visible;
+  bool connected = false;
+  std::string on;
+  int8_t rssi = -60;
+  uint8_t ap = 1;
+  std::string joining;
+  uint32_t joinAt = 0;
+  bool scanPending = false;
+  uint32_t lastInput = 0;
+  bool edge = false;
+  bool busy = false;
+  bool otaPending = false;
+  std::vector<std::pair<uint32_t, std::string>> joins;
+  std::vector<JoinAction> joinActs;
+  std::vector<uint32_t> driverRestarts;
+  std::vector<uint32_t> chipRestarts;
+  int scans = 0;
+  int connScans = 0;
+  int scanStops = 0;
+
+  void begin(bool restartedInOutage = false) {
+    j.begin(now, restartedInOutage);
+    j.setCreds(creds.data(), static_cast<uint8_t>(creds.size()), nrev);
+  }
+  void setCreds(uint32_t rev) {
+    nrev = rev;
+    j.setCreds(creds.data(), static_cast<uint8_t>(creds.size()), nrev);
+  }
+  void drop() {
+    connected = false;
+    on.clear();
+  }
+
+  JoinAction step(uint32_t dt = 500) {
+    now += dt;
+    if (scanPending) {
+      j.onScan(visible.data(), static_cast<uint8_t>(visible.size()));
+      scanPending = false;
+    }
+    if (!joining.empty() && !connected && avail.count(joining) && now - joinAt >= joinDelay) {
+      connected = true;
+      on = joining;
+      ap = 1;
+      for (const JoinAction &a : joinActs) {
+        if (joining == a.id && a.hasBssid) {
+          ap = a.bssid[5];
+        }
+      }
+    }
+    JoinIn in;
+    memset(&in, 0, sizeof(in));
+    in.now = now;
+    in.connected = connected;
+    in.rssi = rssi;
+    in.bssid[5] = ap;
+    in.lastInputMs = lastInput;
+    in.inputEdge = edge;
+    edge = false;
+    in.busy = busy;
+    in.otaPending = otaPending;
+    const JoinAction a = j.tick(in);
+    switch (a.kind) {
+      case JOIN_SCAN:
+        scans++;
+        connScans += a.whileConnected ? 1 : 0;
+        scanPending = true;
+        break;
+      case JOIN_SCAN_STOP:
+        scanStops++;
+        scanPending = false;
+        break;
+      case JOIN_CONNECT:
+        drop();
+        joining = a.id;
+        joinAt = now;
+        joins.push_back({now, a.id});
+        joinActs.push_back(a);
+        break;
+      case JOIN_RESTART_DRIVER:
+        driverRestarts.push_back(now);
+        drop();
+        joining.clear();
+        break;
+      case JOIN_RESTART_CHIP:
+        chipRestarts.push_back(now);
+        break;
+      default:
+        break;
+    }
+    return a;
+  }
+
+  // Steps until `id` is connected or `limit` ms pass. true: connected.
+  bool runUntilOn(const char *id, uint32_t limit) {
+    const uint32_t end = now + limit;
+    while (now < end) {
+      step();
+      if (connected && on == id && j.connected()) {
+        return true;
+      }
+    }
+    return false;
+  }
+  void runFor(uint32_t ms) {
+    const uint32_t end = now + ms;
+    while (now < end) {
+      step();
+    }
+  }
+  std::string plan() {
+    const char *ids[8];
+    const uint8_t n = j.planIds(ids, 8);
+    std::string s;
+    for (uint8_t i = 0; i < n; i++) {
+      s += (i ? "," : "");
+      s += ids[i];
+    }
+    return s;
+  }
+  // Starts a round: the scan, its results, the plan.
+  std::string firstPlan() {
+    step();  // scan
+    step();  // results -> plan
+    return plan();
+  }
+  int joinsTo(const char *id, uint32_t from = 0) const {
+    int n = 0;
+    for (const auto &p : joins) {
+      n += (p.second == id && p.first >= from) ? 1 : 0;
+    }
+    return n;
+  }
+  uint32_t firstJoinTo(const char *id, uint32_t from = 0) const {
+    for (const auto &p : joins) {
+      if (p.second == id && p.first >= from) {
+        return p.first;
+      }
+    }
+    return 0;
+  }
+};
+
+static void testRanking() {
+  {
+    // Ties within 5 dB keep primary before secondary; current before next.
+    Sim s;
+    s.creds = {jc("s1", WIFI_SECONDARY, false, "Ofi"), jc("c4", WIFI_PRIMARY, true, "Casa"), jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.visible = {js("Casa", -70), js("Ofi", -66)};
+    s.begin();
+    CHECK_STR(s.firstPlan(), "u1,c4,s1");
+  }
+  {
+    // More than 5 dB: the stronger network first, whatever its role.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("c4", WIFI_PRIMARY, true, "Casa"), jc("s1", WIFI_SECONDARY, false, "Ofi")};
+    s.visible = {js("Casa", -70), js("Ofi", -64)};
+    s.begin();
+    CHECK_STR(s.firstPlan(), "s1,u1,c4");
+    // The join goes to the access point the scan saw.
+    const JoinAction a = s.step();
+    CHECK_EQ(a.kind, JOIN_CONNECT);
+    CHECK_STR(a.id, "s1");
+    CHECK(a.hasBssid);
+    CHECK_EQ(a.rssi, -64);
+  }
+  {
+    // A mesh: the strongest access point of the SSID.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.visible = {js("Casa", -80, 1), js("Casa", -55, 2), js("Casa", -70, 3)};
+    s.begin();
+    s.firstPlan();
+    const JoinAction a = s.step();
+    CHECK_EQ(a.bssid[5], 2);
+    CHECK_EQ(a.rssi, -55);
+  }
+  {
+    // Scan only ranks: a home network the scan does not see (hidden) is tried directly, after
+    // the visible ones; kept (dropped) credentials come after every listed one.
+    Sim s;
+    s.creds = {jc("u0", WIFI_PRIMARY, false, "Casa", true), jc("c4", WIFI_PRIMARY, false, "Hidden"),
+               jc("s1", WIFI_SECONDARY, false, "Ofi")};
+    s.visible = {js("Ofi", -80), js("Casa", -40)};
+    s.begin();
+    CHECK_STR(s.firstPlan(), "s1,c4,u0");
+    s.step();  // s1
+    s.runFor(16 * kSec);
+    const JoinAction &hidden = s.joinActs[1];
+    CHECK_STR(hidden.id, "c4");
+    CHECK(!hidden.hasBssid);
+  }
+  {
+    // A power cut mid-apply can leave a role with only its `next`: it is still joined.
+    Sim s;
+    s.creds = {jc("c4", WIFI_PRIMARY, true, "Casa")};
+    s.avail = {"c4"};
+    s.visible = {js("Casa", -60)};
+    s.begin();
+    CHECK(s.runUntilOn("c4", 30 * kSec));
+    char id[9];
+    CHECK(s.j.takeJoined(id, sizeof(id)));
+    CHECK_STR(id, "c4");
+  }
+}
+
+static void testBackupDelay() {
+  {
+    // Router off, hotspot on: the backup only after every home network failed for 3 minutes.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.avail = {"u2"};
+    s.visible = {js("Phone", -50)};
+    s.begin();
+    CHECK(s.runUntilOn("u2", 5 * kMin));
+    const uint32_t t = s.firstJoinTo("u2");
+    CHECK(t >= kWifiBackupAfterMs);
+    CHECK(t <= kWifiBackupAfterMs + 40 * kSec);
+    CHECK(s.j.onBackup());
+  }
+  {
+    // A router restart under 3 minutes with the hotspot on: the switch never joins it.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.avail = {"u2"};
+    s.visible = {js("Phone", -50)};
+    s.begin();
+    s.runFor(100 * kSec);
+    s.avail.insert("u1");
+    s.visible.push_back(js("Casa", -60));
+    CHECK(s.runUntilOn("u1", 80 * kSec));
+    CHECK_EQ(s.joinsTo("u2"), 0);
+  }
+  {
+    // Hotspot on while the home network works: never joined.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.avail = {"u1", "u2"};
+    s.visible = {js("Casa", -60), js("Phone", -30)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 30 * kSec));
+    s.runFor(30 * kMin);
+    CHECK_EQ(s.joinsTo("u2"), 0);
+  }
+  {
+    // Only a backup stored: no home network to wait for.
+    Sim s;
+    s.creds = {jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.avail = {"u2"};
+    s.visible = {js("Phone", -50)};
+    s.begin();
+    CHECK(s.runUntilOn("u2", 30 * kSec));
+  }
+}
+
+static void testLeaveBackup() {
+  {
+    // On the backup: a scan every 60 s; a home network shows up and works: join it.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.avail = {"u2"};
+    s.visible = {js("Phone", -50)};
+    s.begin(true);  // the chip restarted in an outage: the backup is allowed at once
+    CHECK(s.runUntilOn("u2", 60 * kSec));
+    s.avail.insert("u1");
+    s.visible.push_back(js("Casa", -70));
+    const uint32_t t0 = s.now;
+    CHECK(s.runUntilOn("u1", 2 * kMin));
+    CHECK(s.now - t0 <= kWifiBackupScanMs + 10 * kSec);  // "within about a minute"
+    CHECK(s.connScans >= 1);
+  }
+  {
+    // The home network is visible but its join fails: back to the backup at once, then retry
+    // that SSID with backoff 10, 20, 40, 60 min, until the list revision changes.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.avail = {"u2"};
+    s.visible = {js("Phone", -50), js("Casa", -60)};
+    s.begin(true);
+    CHECK(s.runUntilOn("u2", 60 * kSec));
+    const uint32_t onBackupAt = s.now;  // (the round before it tried u1 once, as a round does)
+    s.runFor(3 * kMin);
+    const uint32_t t1 = s.firstJoinTo("u1", onBackupAt);
+    CHECK(t1 > 0);
+    // Rejoined the backup right after the failed attempt.
+    bool back = false;
+    for (const auto &p : s.joins) {
+      back = back || (p.second == "u2" && p.first > t1 && p.first <= t1 + kWifiJoinTimeoutMs + kSec);
+    }
+    CHECK(back);
+    CHECK(s.j.inBackoff("Casa", s.now));
+    s.runFor(150 * kMin);
+    std::vector<uint32_t> tries;
+    for (const auto &p : s.joins) {
+      if (p.second == "u1" && p.first > onBackupAt) {
+        tries.push_back(p.first);
+      }
+    }
+    CHECK(tries.size() >= 4);
+    if (tries.size() >= 4) {
+      // Gaps: 10, 20, 40 min after each failure (15 s), plus up to one scan period.
+      const uint32_t want[3] = {10 * kMin, 20 * kMin, 40 * kMin};
+      for (int i = 0; i < 3; i++) {
+        const uint32_t gap = tries[i + 1] - tries[i];
+        CHECK(gap >= want[i] + kWifiJoinTimeoutMs);
+        CHECK(gap <= want[i] + kWifiJoinTimeoutMs + kWifiBackupScanMs + 5 * kSec);
+      }
+    }
+    // A new list revision: the SSID is retried at the next scan.
+    s.setCreds(2);
+    CHECK(!s.j.inBackoff("Casa", s.now));
+    const uint32_t t2 = s.now;
+    s.runFor(kWifiBackupScanMs + 5 * kSec);
+    CHECK(s.firstJoinTo("u1", t2) > 0);
+  }
+  {
+    // A home network the scan cannot see (hidden SSID) is tried directly when leaving too.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Hidden"), jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.avail = {"u2"};
+    s.visible = {js("Phone", -50)};
+    s.begin(true);
+    CHECK(s.runUntilOn("u2", 60 * kSec));
+    s.avail.insert("u1");  // the hidden network comes back; the scan still cannot see it
+    CHECK(s.runUntilOn("u1", 2 * kMin));
+    CHECK(!s.joinActs.back().hasBssid);
+  }
+}
+
+static void testIdleScans() {
+  // Connected to a weak home network: the 15-minute scan waits for 30 s without input.
+  Sim s;
+  s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+  s.avail = {"u1"};
+  s.visible = {js("Casa", -80)};
+  s.begin();
+  CHECK(s.runUntilOn("u1", 30 * kSec));
+  s.rssi = -80;
+  // Someone uses the switch for 20 minutes: no scan while connected.
+  for (uint32_t end = s.now + 20 * kMin; s.now < end;) {
+    s.lastInput = s.now;
+    s.edge = true;
+    s.step(2 * kSec);
+  }
+  CHECK_EQ(s.connScans, 0);
+  // Then 30 s without input: the scan starts, not before.
+  const uint32_t quietFrom = s.lastInput;
+  while (s.connScans == 0 && s.now < quietFrom + kMin) {
+    s.step();
+  }
+  CHECK_EQ(s.connScans, 1);
+  CHECK(s.now - quietFrom >= kWifiScanIdleMs);
+  // An input edge while it runs stops it (its results never arrive).
+  s.scanPending = false;
+  s.lastInput = s.now;
+  s.edge = true;
+  const JoinAction a = s.step();
+  CHECK_EQ(a.kind, JOIN_SCAN_STOP);
+  // It is tried again once the switch is idle again.
+  s.runFor(kWifiScanIdleMs + 2 * kSec);
+  CHECK_EQ(s.connScans, 2);
+  // Busy (an update, a console or Hue call) blocks a scan too.
+  s.busy = true;
+  s.runFor(40 * kMin);
+  CHECK_EQ(s.connScans, 2);
+  CHECK(s.connected && s.on == "u1");
+}
+
+static void testRoaming() {
+  {
+    // Below -75 dBm: a scan every 15 min; a home network 10 dB stronger: move.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("s1", WIFI_SECONDARY, false, "Ofi")};
+    s.avail = {"u1", "s1"};
+    s.visible = {js("Casa", -80)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 30 * kSec));
+    s.rssi = -80;
+    s.visible = {js("Casa", -80), js("Ofi", -72, 2)};  // 8 dB: not enough
+    s.runFor(kWifiRoamScanMs + 5 * kSec);
+    CHECK_EQ(s.connScans, 1);
+    CHECK_EQ(s.joinsTo("s1"), 0);
+    s.visible = {js("Casa", -80), js("Ofi", -70, 2)};  // 10 dB
+    s.runFor(kWifiRoamScanMs + 5 * kSec);
+    CHECK_EQ(s.connScans, 2);
+    CHECK(s.connected && s.on == "s1");
+  }
+  {
+    // Good signal: no scan at all.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("s1", WIFI_SECONDARY, false, "Ofi")};
+    s.avail = {"u1"};
+    s.visible = {js("Casa", -70)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 30 * kSec));
+    s.rssi = -70;
+    s.runFor(45 * kMin);
+    CHECK_EQ(s.connScans, 0);
+  }
+  {
+    // A mesh: another access point of the same SSID, 10 dB stronger.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.visible = {js("Casa", -80, 1)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 30 * kSec));
+    s.rssi = -80;
+    s.visible = {js("Casa", -80, 1), js("Casa", -62, 4)};
+    s.runFor(kWifiRoamScanMs + 5 * kSec);
+    CHECK_EQ(s.joinActs.back().bssid[5], 4);
+    CHECK_EQ(s.ap, 4);
+  }
+}
+
+static void testRestarts() {
+  {
+    // No network at all: driver restart at 30 min, one chip restart at 60 min.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.begin();
+    s.runFor(150 * kMin);
+    CHECK(!s.driverRestarts.empty());
+    CHECK(s.driverRestarts[0] >= kWifiDriverRestartMs && s.driverRestarts[0] < kWifiDriverRestartMs + kMin);
+    CHECK_EQ(s.chipRestarts.size(), 1);
+    CHECK(s.chipRestarts[0] >= kWifiChipRestartMs && s.chipRestarts[0] < kWifiChipRestartMs + kMin);
+    // After it, the driver restarts keep their 30-minute rhythm (never give up).
+    CHECK(s.driverRestarts.size() >= 3);
+    // A round keeps going between them.
+    CHECK(s.joinsTo("u1", 100 * kMin) > 10);
+  }
+  {
+    // Not while an update waits for its confirmation.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.otaPending = true;
+    s.begin();
+    s.runFor(150 * kMin);
+    CHECK_EQ(s.chipRestarts.size(), 0);
+    CHECK(s.driverRestarts.size() >= 4);
+  }
+  {
+    // The boot after the chip restart: no second one in the same outage.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.begin(true);
+    s.runFor(150 * kMin);
+    CHECK_EQ(s.chipRestarts.size(), 0);
+  }
+  {
+    // A new outage after a network was joined may restart the chip again.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.begin(true);
+    s.runFor(10 * kMin);
+    s.avail = {"u1"};
+    s.visible = {js("Casa", -60)};
+    CHECK(s.runUntilOn("u1", 60 * kSec));
+    s.avail.clear();
+    s.visible.clear();
+    s.drop();
+    s.runFor(70 * kMin);
+    CHECK_EQ(s.chipRestarts.size(), 1);
+  }
+  {
+    // Never give up: two hours without a network, then only the hotspot: joined within a minute.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.otaPending = true;  // (no chip restart in this run, to keep the clock simple)
+    s.begin();
+    s.runFor(120 * kMin);
+    s.avail = {"u2"};
+    s.visible = {js("Phone", -50)};
+    const uint32_t t0 = s.now;
+    CHECK(s.runUntilOn("u2", 2 * kMin));
+    CHECK(s.now - t0 <= kMin);
+  }
+}
+
+// The contract's starting values (hue-switch-console#101), pinned as literals.
+static void testContractValues() {
+  CHECK_EQ(kWifiPoorRssi, -75);
+  CHECK_EQ(kWifiRoamMarginDb, 10);
+  CHECK_EQ(kWifiTieDb, 5);
+  CHECK_EQ(kWifiRoamScanMs, 15UL * 60 * 1000);
+  CHECK_EQ(kWifiBackupAfterMs, 3UL * 60 * 1000);
+  CHECK_EQ(kWifiBackupScanMs, 60UL * 1000);
+  CHECK_EQ(kWifiScanIdleMs, 30UL * 1000);
+  CHECK_EQ(kWifiDriverRestartMs, 30UL * 60 * 1000);
+  CHECK_EQ(kWifiChipRestartMs, 60UL * 60 * 1000);
+  CHECK_EQ(kWifiLeaveBackoffMinMs, 10UL * 60 * 1000);
+  CHECK_EQ(kWifiLeaveBackoffMaxMs, 60UL * 60 * 1000);
+}
+
+// A join that connects after the 15 s give-up, before the next attempt starts, is kept.
+static void testLateJoin() {
+  Sim s;
+  s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+  s.avail = {"u1"};
+  s.joinDelay = kWifiJoinTimeoutMs + kSec;  // 16 s: after the give-up, inside the 2 s gap
+  s.visible = {js("Casa", -60)};
+  s.begin();
+  CHECK(s.runUntilOn("u1", 30 * kSec));
+  CHECK_EQ(s.joinsTo("u1"), 1);  // adopted, not killed by a second attempt
+  char id[9];
+  CHECK(s.j.takeJoined(id, sizeof(id)));
+  CHECK_STR(id, "u1");
+}
+
+int main() {
+  testContractValues();
+  testLateJoin();
+  testRanking();
+  testBackupDelay();
+  testLeaveBackup();
+  testIdleScans();
+  testRoaming();
+  testRestarts();
+  if (gFailures) {
+    fprintf(stderr, "test_wifi_join: %d of %d checks failed\n", gFailures, gChecks);
+    return 1;
+  }
+  printf("test_wifi_join: %d checks ok\n", gChecks);
+  return 0;
+}

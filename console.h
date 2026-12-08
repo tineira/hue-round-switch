@@ -11,6 +11,7 @@
 #include "recipes.h"
 #include "hue_job.h"
 #include "snapshot.h"
+#include "wifi_net.h"
 
 // The version lives only in hue-round-switch.ino, defined before this header is included.
 #ifndef FIRMWARE_VERSION
@@ -197,8 +198,9 @@ inline uint32_t consoleParsePollSec(const String &h) {
 }
 
 // pollSec (optional): X-Poll-Sec of a 200 or 204, parsed by consoleParsePollSec.
+// truncated (optional): the body is shorter than its Content-Length.
 inline int consoleHttp(const char *method, const String &path, const char *body, String *response,
-                       uint32_t *pollSec = nullptr) {
+                       uint32_t *pollSec = nullptr, bool *truncated = nullptr) {
   char tokLocal[kConsoleTokMax];
   portENTER_CRITICAL(&gConsoleMux);
   strlcpy(tokLocal, gConsoleTokNvs, sizeof(tokLocal));
@@ -241,8 +243,15 @@ inline int consoleHttp(const char *method, const String &path, const char *body,
     *pollSec = consoleParsePollSec(http.header("X-Poll-Sec"));
   }
   // 204 has no body; reading one without Content-Length would wait for the socket to close.
+  if (truncated) {
+    *truncated = false;
+  }
   if (response && code != HTTP_CODE_NO_CONTENT) {
+    const int size = http.getSize();
     *response = http.getString();
+    if (truncated && size >= 0 && static_cast<int>(response->length()) != size) {
+      *truncated = true;
+    }
   }
   http.end();
   consoleNoteHttp(code);
@@ -307,6 +316,9 @@ inline bool consoleRegister() {
   payload += rooms;
   payload += ",\"scenes\":";
   payload += scenes;
+  // Home Wi-Fi: wifi_pk and wifi_list on every register (no passwords).
+  uint32_t wifiSeq = 0;
+  wifiNetAppendRegister(payload, &wifiSeq);
   payload += '}';
 
   String body;
@@ -317,6 +329,14 @@ inline bool consoleRegister() {
     return false;
   }
   gConsoleRegistered = true;
+  // A console that could not take wifi_pk or wifi_list says so in the 200 (and ignores them):
+  // then it does not know a USB change yet, and `networks` stays held (wifi_net.h).
+  const bool wifiRefused = strstr(body.c_str(), "wifi_pk_error") || strstr(body.c_str(), "wifi_list_error");
+  if (wifiRefused) {
+    LOGLN(body);
+  } else {
+    wifiNetRegistered(wifiSeq);
+  }
   LOG("console registered mac=%s\n", deviceMacHex().c_str());
   return true;
 }
@@ -337,13 +357,16 @@ inline void consoleFetchConfigHttp() {
     path += revBuf;
   }
   otaAppendQuery(path);
+  wifiNetAppendQuery(path);
   String body;
   uint32_t pollSec = 0;
-  const int code = consoleHttp("GET", path, nullptr, &body, &pollSec);
+  bool truncated = false;
+  const int code = consoleHttp("GET", path, nullptr, &body, &pollSec, &truncated);
   LOG("console GET config %d poll %us\n", code, static_cast<unsigned>(pollSec));
   if (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT) {
     gConsolePollSec = pollSec;
     otaPollAccepted();
+    wifiNetPollAccepted();
   } else if (code == HTTP_CODE_UNAUTHORIZED) {
     gConsolePollSec = kPollSecMax;
   }
@@ -361,8 +384,18 @@ inline void consoleFetchConfigHttp() {
     }
     return;
   }
+  // A cut body (short of its Content-Length, or a JSON object that never closes) is no body:
+  // nothing applied (no offer, no `networks`, no config), nothing reported; the next poll brings
+  // it again.
+  const bool complete = !truncated && wifiJsonComplete(body.c_str());
+  if (!complete) {
+    LOG("console config body cut (%u bytes), ignored\n", body.length());
+    return;
+  }
   // Whatever the rev: while an update is offered the console answers 200 with an unchanged rev.
   otaParseOffer(body.c_str());
+  // Likewise a `networks` list (applied here, in the console task: opening it is crypto work).
+  wifiNetApplyFromBody(body.c_str(), complete, strncmp(consoleUrl(), "https://", 8) == 0);
   if (epoch != gConsoleEpoch || !gConsoleConfigQ) {
     return;
   }
@@ -521,8 +554,8 @@ inline void consolePollTick(unsigned long now) {
     gConsoleRegistered = false;
     doRegister = true;
     due = true;
-  } else if (gConsoleConfirmPoll) {
-    // Config only. The job reads gRecipeRev, already the rev just applied.
+  } else if (gConsoleConfirmPoll || gNetConfirmPoll.exchange(false)) {
+    // Config only. The job reads gRecipeRev (and nrev), already the revs just applied.
     due = true;
   } else {
     // The console paces polls (X-Poll-Sec); an older console leaves the old constants.

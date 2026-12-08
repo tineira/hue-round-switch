@@ -409,10 +409,11 @@ inline void dispFillArc(int16_t cx, int16_t cy, int16_t rOuter, int16_t rInner, 
 
 // ---------------------------------------------------------------- lifecycle
 
-inline bool displayBegin() {
+// lit = false: the backlight stays off (the chip restart after an hour without a network).
+inline bool displayBegin(bool lit = true) {
   pinMode(kPinSdCs, OUTPUT);
   digitalWrite(kPinSdCs, HIGH);
-  displayBl(true);
+  displayBl(lit);
 
   if (!gLcdBus) {
     gLcdBus = new Arduino_ESP32SPI(kPinLcdDc, kPinLcdCs, SCK, MOSI, GFX_NOT_DEFINED, FSPI);  // write-only: half duplex
