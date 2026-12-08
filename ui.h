@@ -183,6 +183,9 @@ struct UiFillShown {
   char scene[49];
 };
 inline UiFillShown gFillShown{};
+// The face uiPaint last drew on Ready (true = Fill). A poll that changes the recipes can flip
+// the same page between Fill and the split face (uiFaceFlipTick).
+inline bool gFacePaintedFill = false;
 inline int gFillDragStartPct = 0;
 inline int16_t gFillDragAnchorY = 0;  // where the dim drag began: the level moves from here
 inline bool gRefreshAt = false;
@@ -285,8 +288,10 @@ inline const PageTheme *uiTheme() {
   return themeEmber();
 }
 
-// The active page draws the Fill face (Ready only; status screens keep the classic layout).
-inline bool uiFillFace() { return gUi == UI_READY && pagesActiveIsFill(); }
+// The active page DRAWS the Fill face (Ready only; status screens keep the classic layout).
+// A Fill page with two lights (rule 24) draws the split face instead: drawing, partial updates
+// and gestures all follow this. The swipe axis follows the stored face (pagesSwipeAxis).
+inline bool uiFillFace() { return gUi == UI_READY && recipesActiveDrawsFill(); }
 
 inline uint16_t uiFillCol(const PageTheme *t) { return uiLightLit() ? t->fillOn : t->fillOff; }
 
@@ -1361,6 +1366,7 @@ inline void uiPaint() {
   gRimDrawn = false;  // the canvas no longer holds the rim overlay
   gRimDirty = true;
   gFillShown.valid = false;
+  gFacePaintedFill = uiFillFace();
 
   if (gUi == UI_UPDATING) {
     otaPaintScreen();
@@ -2059,6 +2065,33 @@ inline void uiTouchEndStuck(unsigned long now) {
   gTapWaitDouble = false;
   uiTouchEnd(now);
   gTouchStuck = true;
+}
+
+// A poll changed the active page's recipes so it now draws the other face (Fill <-> split,
+// rule 24). The whole screen is repainted this pass: no mix of faces, no stale fill level or
+// ring. A dim drag started on the old face is dropped without sending and its level put back;
+// the rest of that touch does nothing (no tap, no level on lift). Any other touch carries on
+// and fires on the new face, as a waiting first tap does.
+inline void uiFaceFlipTick() {
+  if (gUi != UI_READY || gUiPainted != UI_READY) {
+    return;
+  }
+  const bool fill = uiFillFace();
+  if (fill == gFacePaintedFill) {
+    return;
+  }
+  gFacePaintedFill = fill;  // asleep too: the wake paint draws the new face
+  LOG("face now %s (recipes changed)\n", fill ? "fill" : "split");
+  gFillDimArm = 0;
+  if (gDimDragging) {
+    uiFbRestore(gDragSnap);
+    gDimDragging = false;
+    gDimHavePct = false;
+    gTouchMode = TOUCH_IDLE;
+    gSwipeDone = true;
+    gTouchGesture = "dim (dropped: face changed)";
+  }
+  gNeedFullPaint = true;
 }
 
 inline void uiPollTouch(unsigned long now) {

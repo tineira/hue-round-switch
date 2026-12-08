@@ -696,6 +696,60 @@ static void testPageFace() {
   CHECK_STR(pagesToJson().c_str(), kOld);
 }
 
+// Round pages rule 24 (TIN-1510): a Fill page whose tap and double tap are two different child
+// lights draws the classic split face; any other layout draws Fill. The stored face, and so the
+// swipe axis, never change.
+static bool faceConfig(const char *pageFace, const char *dblRecipe) {
+  uint32_t rev = 0;
+  std::string body = "{\"rev\":20,\"pageSwipeAxis\":\"vertical\",\"pages\":[{\"id\":\"p1\"";
+  body += pageFace;
+  body += "}],\"recipes\":[{\"pageId\":\"p1\",\"event\":\"short\",\"action\":\"toggle\","
+          "\"target\":{\"rtype\":\"light\",\"rid\":\"la\"}}";
+  if (dblRecipe[0]) {
+    body += ",";
+    body += dblRecipe;
+  }
+  body += "]}";
+  gPageCount = 0;
+  gPageIndex = 0;
+  return recipesParseConfig(body.c_str(), &rev);
+}
+
+static void testFaceDrawn() {
+  static const char *kFill = ",\"face\":\"fill\"";
+  static const char *kDblB = "{\"pageId\":\"p1\",\"event\":\"double_click\",\"action\":\"toggle\","
+                             "\"target\":{\"rtype\":\"light\",\"rid\":\"lb\"}}";
+  // Two lights on a Fill page: the split face, the stored face and the swipe rule unchanged.
+  CHECK(faceConfig(kFill, kDblB));
+  CHECK(pagesActiveIsFill());
+  CHECK(recipesTwoChildLights("p1", nullptr, nullptr));
+  CHECK(!recipesActiveDrawsFill());
+  CHECK(pagesAnyFill());
+  CHECK(pagesSwipeAxis() == PAGE_SWIPE_HORIZONTAL);
+  CHECK(strstr(pagesToJson().c_str(), "\"face\":\"fill\"") != nullptr);  // nothing rewritten
+
+  // Double tap changed to anything else: Fill again.
+  CHECK(faceConfig(kFill, ""));  // no double tap
+  CHECK(recipesActiveDrawsFill());
+  CHECK(faceConfig(kFill, "{\"pageId\":\"p1\",\"event\":\"double_click\",\"action\":\"toggle\","
+                          "\"target\":{\"rtype\":\"light\",\"rid\":\"la\"}}"));  // the same light
+  CHECK(recipesActiveDrawsFill());
+  CHECK(faceConfig(kFill, "{\"pageId\":\"p1\",\"event\":\"double_click\",\"action\":\"recall_scene\","
+                          "\"targets\":[{\"rtype\":\"scene\",\"rid\":\"s1\",\"name\":\"Read\"}]}"));  // a scene
+  CHECK(recipesActiveDrawsFill());
+  CHECK(faceConfig(kFill, "{\"pageId\":\"p1\",\"event\":\"double_click\",\"action\":\"toggle\","
+                          "\"target\":{\"rtype\":\"grouped_light\",\"rid\":\"gl\"}}"));  // a group
+  CHECK(recipesActiveDrawsFill());
+
+  // Classic pages draw classic whatever the recipes.
+  CHECK(faceConfig("", kDblB));
+  CHECK(!pagesActiveIsFill());
+  CHECK(!recipesActiveDrawsFill());
+  CHECK(pagesSwipeAxis() == PAGE_SWIPE_VERTICAL);
+  CHECK(faceConfig("", ""));
+  CHECK(!recipesActiveDrawsFill());
+}
+
 // The pages schema marker: missing on NVS from older firmware (setup then fetches the whole
 // config once), written after a config is applied, kept by later saves, gone after HUECLR.
 static void testPagesSchema() {
@@ -738,6 +792,7 @@ int main() {
   testNvsRoundTrip();
   testNvsLongestNames();
   testPageFace();
+  testFaceDrawn();
   testPagesSchema();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);

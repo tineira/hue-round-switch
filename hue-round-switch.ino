@@ -284,6 +284,8 @@ void loop() {
   } else {
     consoleApplyConfigIfReady();
   }
+  // Right after a config can land, before touch and drawing use the face.
+  uiFaceFlipTick();
   CRUMB(CRUMB_PAGES_FLUSH);
   pagesFlushLazy(false);
   CRUMB(CRUMB_OTA);

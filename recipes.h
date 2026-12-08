@@ -365,6 +365,14 @@ inline bool recipesTwoChildLights(const char *pageId, const HueRecipe **tap, con
   return true;
 }
 
+// The face the active page DRAWS (console round-pages rule 24): a Fill page whose tap and
+// double tap are two different child lights draws the classic split face while its recipes say
+// so, and Fill again once they change. Drawing and gestures follow this (uiFillFace). The
+// STORED face (pagesActiveIsFill, pagesAnyFill, hence the swipe axis) stays what the console sent.
+inline bool recipesActiveDrawsFill() {
+  return pagesActiveIsFill() && !recipesTwoChildLights(pagesActiveId(), nullptr, nullptr);
+}
+
 inline const HueRecipe *recipesFindScene(const char *pageId) {
   const HueRecipe *r = recipesFind(pageId, "short");
   if (r && strcmp(r->action, "recall_scene") == 0 && r->sceneCount > 0) {

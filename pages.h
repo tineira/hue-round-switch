@@ -274,6 +274,8 @@ inline bool pagesHasDim() {
   return false;
 }
 
+// The STORED face (what the console sent). The face the page draws can differ: see
+// recipesActiveDrawsFill (recipes.h) and uiFillFace (ui.h).
 inline bool pagesActiveIsFill() {
   const Page *p = pagesActive();
   return p && p->face == PAGE_FACE_FILL;
@@ -290,7 +292,9 @@ inline bool pagesAnyFill() {
 
 // The axis the swipe uses. On a Fill page a vertical drag dims, so a switch with any Fill
 // page swipes horizontally whatever pageSwipeAxis says (console issue #99). gPageSwipeAxis
-// keeps the value the console sent.
+// keeps the value the console sent. This reads the stored face, never the drawn one: a Fill page
+// that draws the split face (two lights, rule 24) still makes the switch swipe horizontally, so
+// the swipe direction does not change when a page's recipes change.
 inline PageSwipeAxis pagesSwipeAxis() { return pagesAnyFill() ? PAGE_SWIPE_HORIZONTAL : gPageSwipeAxis; }
 
 inline const char *pagesLastSceneRid() {
