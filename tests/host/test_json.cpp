@@ -585,6 +585,7 @@ static void testNvsLongestNames() {
     snprintf(p.id, sizeof(p.id), "page-%u-abcdefgh", i);
     circleFoldClip(p.name, sizeof(p.name), "ÑÑÑÑÑÑÑÑÑÑÑÑ", kPageNameMax);
     pageCopyField(p.theme, sizeof(p.theme), "ember");
+    p.face = PAGE_FACE_FILL;  // the longest page entry
     pageCopyField(p.group.rtype, sizeof(p.group.rtype), "room");
     pageCopyField(p.group.rid, sizeof(p.group.rid), kRid);
     pageCopyField(p.group.groupedLightRid, sizeof(p.group.groupedLightRid), kRid);
@@ -695,6 +696,26 @@ static void testPageFace() {
   CHECK_STR(pagesToJson().c_str(), kOld);
 }
 
+// The pages schema marker: missing on NVS from older firmware (setup then fetches the whole
+// config once), written after a config is applied, kept by later saves, gone after HUECLR.
+static void testPagesSchema() {
+  Preferences::store()["pages"].clear();
+  pagesLoad();
+  CHECK(pagesSchemaOld());
+  pagesSaveSchema();
+  CHECK(!pagesSchemaOld());
+  CHECK(Preferences::store()["pages"].count("fv") == 1);
+  pagesLoad();
+  CHECK(!pagesSchemaOld());
+  CHECK(pagesSave());
+  pagesLoad();
+  CHECK(!pagesSchemaOld());  // a normal save keeps it
+  pagesForgetSaved();
+  CHECK(pagesSchemaOld());
+  pagesLoad();
+  CHECK(pagesSchemaOld());
+}
+
 int main() {
   testGetString();
   testObjectString();
@@ -717,6 +738,7 @@ int main() {
   testNvsRoundTrip();
   testNvsLongestNames();
   testPageFace();
+  testPagesSchema();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);
     return 1;

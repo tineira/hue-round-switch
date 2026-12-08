@@ -427,6 +427,9 @@ inline void consoleApplyConfig(const char *body) {
   gRecipeRev = rev;
   // Recipes and pages first, the rev only after both (recipesSaveRev).
   const bool saved = recipesSaveData() && pagesSave() && recipesSaveRev();
+  if (saved) {
+    pagesSaveSchema();
+  }
   gNeedHueState = true;
   gNeedFullPaint = true;
   // Poll once more right away so the console sees the new rev (answered with 204). After a

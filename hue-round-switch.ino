@@ -84,6 +84,13 @@ void setup() {
   otaBootCheck();
   recipesLoad();
   pagesLoad();
+  // Updated from firmware that stored the config without a page field this one reads (face):
+  // ask for the whole config once, as after a Bridge change, even at an equal rev. The marker
+  // is written only after that config is applied and saved, so a failed fetch retries.
+  if (pagesSchemaOld() && gRecipeRev > 0) {
+    gRecipesBidReset = true;
+    LOGLN("pages stored by older firmware: full config fetch");
+  }
   hueLoadStore();
   bootBegin();
   usbPoll();
