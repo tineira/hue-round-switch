@@ -116,6 +116,13 @@ static const unsigned long kPagesFlushMs = 5000;
 inline bool gNeedHueState = false;
 inline bool gNeedFullPaint = false;
 
+// What this firmware reads from the console's pages config, kept in the firmware's own NVS
+// (namespace "pages", key "fv"; the console never writes it). 2 = pages carry `face`. A board
+// updated from firmware that stored the config without a field this one reads fetches the
+// whole config once (see setup), even when the console's rev did not change.
+static const uint8_t kPagesSchema = 2;
+inline uint8_t gPagesSchemaSaved = 0;
+
 static const uint16_t kScreenTimeoutDefault = 30;
 static const uint16_t kScreenTimeoutMin = 10;
 static const uint16_t kScreenTimeoutMax = 600;
@@ -569,6 +576,23 @@ inline void pagesClear() {
   pagesSave();
 }
 
+inline bool pagesSchemaOld() { return gPagesSchemaSaved < kPagesSchema; }
+
+// After a full config was applied and saved: the stored pages are current.
+inline void pagesSaveSchema() {
+  if (!pagesSchemaOld()) {
+    return;
+  }
+  Preferences prefs;
+  if (!prefs.begin("pages", false)) {
+    return;
+  }
+  if (prefs.putUChar("fv", kPagesSchema) > 0) {
+    gPagesSchemaSaved = kPagesSchema;
+  }
+  prefs.end();
+}
+
 // HUECLR: empty namespace. The default page lives only in RAM.
 inline void pagesForgetSaved() {
   Preferences prefs;
@@ -581,6 +605,7 @@ inline void pagesForgetSaved() {
   gPageSwipeAxis = PAGE_SWIPE_HORIZONTAL;
   gPageBridgeId = "";
   gScreenTimeoutSec = kScreenTimeoutDefault;
+  gPagesSchemaSaved = 0;
   pagesClearLastScenes();
   pagesEnsureDefault();
   pagesMarkSaved();
@@ -594,6 +619,7 @@ inline void pagesLoad() {
   const String axis = prefs.getString("axis", "horizontal");
   gScreenTimeoutSec = pagesClampTimeout((int)prefs.getUShort("sto", kScreenTimeoutDefault));
   gPageIndex = prefs.getUChar("idx", 0);
+  gPagesSchemaSaved = prefs.getUChar("fv", 0);
   for (uint8_t i = 0; i < kMaxPages; i++) {
     char key[4] = {'s', static_cast<char>('0' + i), 0, 0};
     const String s = prefs.getString(key, "");

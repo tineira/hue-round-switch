@@ -97,6 +97,8 @@ static const int16_t kFillTextR = 116;     // text budget: the chord at this rad
 // double tap needs much more, so a double tap is never read as a drag.
 static const int16_t kFillDimStartPx = 18;
 static const int16_t kFillDimStartSecondPx = 40;
+// Without a dimmer a vertical move this long ends the gesture (no tap); shorter stays a tap.
+static const int16_t kFillNoDimCancelPx = 40;
 // What the rim restore repaints: a band one pixel wider than the halo on each side.
 static const int16_t kRimRestoreOuter = kRimHaloOuter + 1;
 static const int16_t kRimRestoreInner = kRimHaloInner - 1;
@@ -665,6 +667,9 @@ inline void uiDrawRimRing(uint16_t core, uint16_t halo, bool thin) {
 // A failed command: the rim turns red for kFailRimMs. Ready stays and keeps taking touches;
 // the next tap simply retries.
 inline void uiFlashError() {
+  // The failure is the newest news: an older command still waiting must not bring the comet
+  // back over the red rim.
+  gFbPending = false;
   if (gRimMode != RIM_FAIL && gRimMode != RIM_NONE) {
     uiRimClear();
   }
@@ -1002,7 +1007,7 @@ inline void uiFillDraw() {
   }
   if (draw[2] && w.drag && w.num >= 0) {
     char buf[12];
-    snprintf(buf, sizeof(buf), "%d", w.num);
+    snprintf(buf, sizeof(buf), "%d%%", w.num);
     uiFillText(buf, kFillNumY, kFillNumSize, t->ink, t->ink, w, 1);
   }
   if (draw[3]) {
@@ -1015,48 +1020,59 @@ inline void uiFillDraw() {
 }
 
 // Rim restore on Fill: every pixel of the rim band inside [s, e) gets its row's colour (fill,
-// background or the level line); the token mark goes back on top.
-inline void uiFillRimRestore(float s, float e) {
+// background or the level line); the token mark goes back on top. Only the bounding box of the
+// window is scanned, and a pixel is tested against the two window edges with cross products
+// (no trigonometry per pixel). Windows of 180 degrees or more are split in halves.
+inline void uiFillRimRestoreSector(float s, float len, bool full) {
   const PageTheme *t = uiTheme();
   const UiFillShown &w = gFillShown;
-  const bool full = e - s >= 359.9f;
-  const float ws = uiNormDeg(s);
-  const float len = e - s;
   const int32_t rIn = kRimRestoreInner - 1;
   const int32_t rOut = kRimRestoreOuter;
   const int32_t ir2 = rIn * rIn + rIn;
   const int32_t or2 = rOut * rOut + rOut;
-  for (int16_t y = (int16_t)(kScreenCy - rOut); y <= kScreenCy + rOut; y++) {
-    if (y < 0 || y >= kScreenH) {
-      continue;
+  const float k = 3.14159265f / 180.0f;
+  const float c0 = cosf(s * k), s0 = sinf(s * k);
+  const float c1 = cosf((s + len) * k), s1 = sinf((s + len) * k);
+  int16_t x0 = 0, x1 = kScreenW - 1, y0 = (int16_t)(kScreenCy - rOut), y1 = (int16_t)(kScreenCy + rOut);
+  if (!full) {
+    // Bounding box: both edges at both radii, plus the outer rim where the window crosses an axis.
+    float bx0 = 1e6f, bx1 = -1e6f, by0 = 1e6f, by1 = -1e6f;
+    auto add = [&](float px, float py) {
+      bx0 = px < bx0 ? px : bx0;
+      bx1 = px > bx1 ? px : bx1;
+      by0 = py < by0 ? py : by0;
+      by1 = py > by1 ? py : by1;
+    };
+    add(c0 * rIn, s0 * rIn);
+    add(c0 * rOut, s0 * rOut);
+    add(c1 * rIn, s1 * rIn);
+    add(c1 * rOut, s1 * rOut);
+    for (int a = 0; a < 360; a += 90) {
+      if (uiNormDeg((float)a - s) <= len) {
+        add(cosf(a * k) * rOut, sinf(a * k) * rOut);
+      }
     }
+    x0 = (int16_t)(kScreenCx + floorf(bx0) - 1);
+    x1 = (int16_t)(kScreenCx + ceilf(bx1) + 1);
+    y0 = (int16_t)(kScreenCy + floorf(by0) - 1);
+    y1 = (int16_t)(kScreenCy + ceilf(by1) + 1);
+  }
+  x0 = x0 < 0 ? 0 : x0;
+  x1 = x1 >= kScreenW ? (int16_t)(kScreenW - 1) : x1;
+  y0 = y0 < 0 ? 0 : y0;
+  y1 = y1 >= kScreenH ? (int16_t)(kScreenH - 1) : y1;
+  for (int16_t y = y0; y <= y1; y++) {
     const int32_t dy = y - kScreenCy;
     const uint16_t col = uiFillRowCol(t, w, y);
-    // Inside the inner circle nothing is in the band: skip that stretch of the row.
-    const int32_t inner2 = ir2 - dy * dy;
-    const int16_t skip = inner2 > 4 ? (int16_t)sqrtf((float)inner2) - 1 : 0;
     int16_t runX = -1;
-    for (int16_t x = 0; x <= kScreenW; x++) {
-      if (skip > 0 && x == kScreenCx - skip + 1) {
-        if (runX >= 0) {
-          dispHLine(runX, y, x - runX, col);
-          runX = -1;
-        }
-        x = (int16_t)(kScreenCx + skip - 1);
-        continue;
-      }
+    for (int16_t x = x0; x <= x1 + 1; x++) {
       bool in = false;
-      if (x < kScreenW) {
+      if (x <= x1) {
         const int32_t dx = x - kScreenCx;
         const int32_t d2 = dx * dx + dy * dy;
-        if (d2 >= ir2 && d2 < or2) {
-          if (full) {
-            in = true;
-          } else {
-            const float a = atan2f((float)dy, (float)dx) * (180.0f / 3.14159265f);
-            in = uiNormDeg(a - ws) <= len;
-          }
-        }
+        // Inside the sector: angle(p) - s and (s + len) - angle(p) both in [0, 180].
+        in = d2 >= ir2 && d2 < or2 &&
+             (full || ((float)dy * c0 - (float)dx * s0 >= -0.5f && (float)dx * s1 - (float)dy * c1 >= -0.5f));
       }
       if (in && runX < 0) {
         runX = x;
@@ -1066,8 +1082,20 @@ inline void uiFillRimRestore(float s, float e) {
       }
     }
   }
-  if (w.token) {
-    dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
+}
+
+inline void uiFillRimRestore(float s, float e) {
+  const float len = e - s;
+  if (len >= 359.9f) {
+    uiFillRimRestoreSector(0, 360.0f, true);
+  } else if (len >= 179.0f) {
+    uiFillRimRestoreSector(s, len / 2, false);
+    uiFillRimRestoreSector(s + len / 2, len - len / 2, false);
+  } else if (len > 0) {
+    uiFillRimRestoreSector(s, len, false);
+  }
+  if (gFillShown.token) {
+    dispFillCircle(kScreenCx, kTokenMarkY, 4, uiTheme()->error);
   }
 }
 
@@ -1102,13 +1130,19 @@ inline void uiFillMove(int16_t x, int16_t y) {
   }
   const int16_t dx = (int16_t)(x - gTouchStartX);
   const int16_t dy = (int16_t)(y - gTouchStartY);
-  const int16_t need = gSecondTap ? kFillDimStartSecondPx : kFillDimStartPx;
-  if (abs(dy) >= need && abs(dy) > abs(dx)) {
-    if (!uiHasDim()) {
+  const int16_t ax = (int16_t)abs(dx);
+  const int16_t ay = (int16_t)abs(dy);
+  // Axis lock with a margin: one axis must lead the other by 1.5x, so a wobbly swipe does not
+  // turn into a dim and a slanted drag does not turn into a swipe.
+  const bool vertical = 2 * ay > 3 * ax;
+  const bool horizontal = 2 * ax > 3 * ay;
+  if (!uiHasDim()) {
+    if (vertical && ay >= kFillNoDimCancelPx) {
       gSwipeDone = true;  // ends the gesture: no tap on lift, no page change
       gSecondTap = false;
       return;
     }
+  } else if (vertical && ay >= (gSecondTap ? kFillDimStartSecondPx : kFillDimStartPx)) {
     // A pending first tap is dropped, never fired: the person wanted to dim, not toggle.
     gSecondTap = false;
     gTapWaitDouble = false;
@@ -1123,7 +1157,9 @@ inline void uiFillMove(int16_t x, int16_t y) {
     uiFillDimFromPoint(y);
     return;
   }
-  uiTrySwipe(x, y);
+  if (horizontal) {
+    uiTrySwipe(x, y);  // still needs kSwipeMinPx along x
+  }
 }
 
 inline void uiDrawReadyFace() {
@@ -1687,10 +1723,16 @@ inline bool uiDimPut(int pct) {
     return false;
   }
   pct = uiClampPct(pct);
-  if (pct == gBriLastSent) {
+  // The same level again is skipped only when the light was already on: from off the PUT is
+  // what turns it on, even at the level the Bridge last had.
+  const bool wasOn = gDragSnap.lightKnown && gDragSnap.lightOn;
+  if (pct == gBriLastSent && wasOn) {
     return true;
   }
   if (!hueJobArmDim(p->id, pct)) {
+    // Nothing was sent: put back what the face showed before the drag.
+    uiFbRestore(gDragSnap);
+    uiSyncFace();
     uiFlashError();
     return false;
   }
