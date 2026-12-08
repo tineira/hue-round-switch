@@ -18,23 +18,26 @@
 
 // Timing lines never wait for the USB host: a line that does not fit in the free TX buffer is
 // dropped and counted (reported in the [loop] line). With a host that stops reading, a blocking
-// print waits up to the TX timeout (100 ms) per line and the loop crawls.
-static const int kPerfMinTxFree = 160;
+// print waits up to 20 x the TX timeout per line and the loop crawls. Same gate as LOG (log.h).
 inline uint32_t gPerfDropped = 0;
 
+inline void perfPrintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 inline void perfPrintf(const char *fmt, ...) {
-  if (Serial.availableForWrite() < kPerfMinTxFree) {
-    gPerfDropped++;
-    return;
-  }
-  char buf[kPerfMinTxFree];
+  char buf[192];
   va_list ap;
   va_start(ap, fmt);
   const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  if (n > 0) {
-    Serial.write((const uint8_t *)buf, n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1);
+  if (n <= 0) {
+    return;
   }
+  const size_t len = n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+  const int room = Serial.availableForWrite();
+  if (room < 0 || (size_t)room < len) {
+    gPerfDropped++;
+    return;
+  }
+  Serial.write((const uint8_t *)buf, len);
 }
 
 inline uint8_t gPerfDepth = 0;
@@ -182,7 +185,8 @@ inline void perfLoopEnd(uint32_t startUs) {
                (unsigned long)(gPerfLoopCount ? gPerfLoopSumUs / gPerfLoopCount : 0),
                (unsigned long)(gPerfLoopMaxUs / 1000), (unsigned long)((gPerfLoopMaxUs % 1000) / 10),
                (unsigned long)(gPerfDrawSumUs / 1000), (unsigned long)((gPerfDrawSumUs % 1000) / 10),
-               (unsigned long)gPerfDropped);
+               (unsigned long)(gPerfDropped + gLogDropped));
+    gLogDropped = 0;
     gPerfDropped = 0;
   }
   // Internal heap: the lowest point since boot, printed when it moved (same caps as ota.h).

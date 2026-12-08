@@ -52,10 +52,24 @@ static const unsigned long kDoubleTapMs = 400;
 // point. A fast double tap is then two touches, not one long press.
 static const unsigned long kTouchLiftMs = 30;
 static const unsigned long kTouchRearmMs = 15;
-// A touch that starts this soon after a double tap fired is the same finger (the chip let INT
-// go high for a moment), not a third tap: it is ignored until a real lift. Without this, the
-// split touch became a tap whose toggle followed the double tap's scene and turned it off.
-static const unsigned long kTouchAfterDoubleMs = 120;
+// A touch that starts this soon after a double tap fired (measured after its paint) is the
+// same finger (the chip let INT go high for a moment), not a third tap: it is ignored until a
+// real lift. Without this, the split touch became a tap whose toggle followed the double tap's
+// scene and turned it off.
+static const unsigned long kTouchAfterDoubleMs = 150;
+// The CHSC6X's first report after a new touch-down can still carry the previous touch's point
+// (seen on the board: the end of the last dim drag). The touch starts from the point read
+// kTouchSettleMs after INT went low, not from the first report.
+static const unsigned long kTouchSettleMs = 30;
+// A report that jumps farther than this from the last accepted point is held, not used: it is
+// accepted only when the next different report lands near it (a real fast move), or when it
+// stays put with INT low for kTouchJumpHoldMs. A lone stale or garbage point around the lift
+// never moves the level or starts a gesture.
+static const int16_t kTouchJumpPx = 48;
+static const int16_t kTouchResyncPx = 12;
+static const unsigned long kTouchJumpHoldMs = 40;
+// A Fill dim drag that ends this fast, barely moved and at its starting level was a tap.
+static const unsigned long kFillDimTapMs = 250;
 // A touch that stays down with no movement this long is taken as a stuck report (INT
 // held low, the chip repeating its last point), not a finger. No gesture here needs a
 // still finger for more than a few seconds: tap and double tap fire on lift, a swipe
@@ -174,8 +188,41 @@ inline unsigned long gTouchIrqLowMs = 0;
 inline bool gTouchIrqHigh = false;
 inline unsigned long gTouchIrqHighMs = 0;
 inline uint8_t gTouchNoPtPasses = 0;  // loop passes in a row without a point
-inline unsigned long gTouchAfterDoubleUntil = 0;
-inline unsigned long gTouchIgnoreUntil = 0;
+// Wrap-safe timers: a stamp plus a window, compared as now - stamp < window.
+inline bool gTouchAfterDoubleArmed = false;
+inline unsigned long gTouchAfterDoubleAt = 0;
+inline bool gTouchWaitLift = false;  // ignore the glass until INT is high for kTouchLiftMs
+inline unsigned long gTouchRearmAt = 0;
+inline unsigned long gTouchRearmFor = 0;
+// Touch start while the first point settles.
+inline bool gTouchPend = false;
+inline unsigned long gTouchPendMs = 0;
+inline int16_t gTouchPendX = 0;
+inline int16_t gTouchPendY = 0;
+inline unsigned long gTouchDownMs = 0;
+inline int16_t gTouchFirstX = -1;  // the first report (may be stale), for the log
+inline int16_t gTouchFirstY = -1;
+// The jump filter.
+inline bool gTouchCandHave = false;
+inline int16_t gTouchCandX = 0;
+inline int16_t gTouchCandY = 0;
+inline unsigned long gTouchCandMs = 0;
+inline int16_t gTouchPrevRawX = -1;  // last report read, to tell a new report from a repeat
+inline int16_t gTouchPrevRawY = -1;
+inline uint16_t gTouchRejected = 0;
+inline int16_t gTouchMaxJump = 0;
+inline const char *gTouchGesture = "none";
+// Fill dim start: two accepted reports past the threshold, moving the same way.
+inline uint8_t gFillDimArm = 0;
+inline int8_t gFillDimArmSign = 0;
+inline bool gFillDragStartLit = false;
+inline bool gFillDragHadSecond = false;
+inline bool gFillDragHadWait = false;
+
+inline void uiTouchRearm(unsigned long now, unsigned long ms) {
+  gTouchRearmAt = now;
+  gTouchRearmFor = ms;
+}
 inline unsigned long gTouchStillSinceMs = 0;  // Last touch start or movement
 inline bool gTouchStuck = false;  // Ended by kTouchStuckMs; ignore touch until INT goes high
 inline int16_t gTouchX = -1;
@@ -1156,20 +1203,35 @@ inline void uiFillMove(int16_t x, int16_t y) {
   // turn into a dim and a slanted drag does not turn into a swipe.
   const bool vertical = 2 * ay > 3 * ax;
   const bool horizontal = 2 * ax > 3 * ay;
-  if (!uiHasDim()) {
+  const bool dim = uiHasDim();
+  if (!dim) {
     if (vertical && ay >= kFillNoDimCancelPx) {
       // Ends the gesture: no tap on lift, no page change, and a waiting first tap is dropped.
       gSwipeDone = true;
       gSecondTap = false;
       gTapWaitDouble = false;
+      gTouchGesture = "none (vertical, no dimmer)";
       return;
     }
   } else if (vertical && ay >= (gSecondTap ? kFillDimStartSecondPx : kFillDimStartPx)) {
-    // A pending first tap is dropped, never fired: the person wanted to dim, not toggle.
+    // Sustained movement only: two accepted reports in a row past the threshold, same way.
+    const int8_t sign = dy < 0 ? -1 : 1;
+    if (gFillDimArm == 0 || gFillDimArmSign != sign) {
+      gFillDimArm = 1;
+      gFillDimArmSign = sign;
+      return;
+    }
+    gFillDimArm = 0;
+    // A pending first tap is dropped, never fired: the person wanted to dim, not toggle. Kept
+    // aside in case the drag turns out to be a tap (uiTouchEnd).
+    gFillDragHadSecond = gSecondTap;
+    gFillDragHadWait = gTapWaitDouble;
     gSecondTap = false;
     gTapWaitDouble = false;
     PERF_INPUT("fill drag");
+    gTouchGesture = "dim";
     uiFbTake(&gDragSnap);
+    gFillDragStartLit = uiLightLit();
     gFillDragStartPct = uiLightLit() ? (gBriKnown ? uiClampPct(gBriPct) : 100) : 0;
     gTouchMode = TOUCH_RING;  // a dim drag: the lift sends the level, never a tap
     gUiPressed = false;
@@ -1179,16 +1241,22 @@ inline void uiFillMove(int16_t x, int16_t y) {
     uiFillDimFromPoint(y);
     return;
   }
+  if (!vertical) {
+    gFillDimArm = 0;
+  }
   if (horizontal) {
     uiTrySwipe(x, y);  // still needs kSwipeMinPx along x
     return;
   }
   // A slanted drag that locks neither axis and goes far is not a tap either: end the gesture
-  // without a tap, and drop a waiting first tap.
-  if (!vertical && (ax >= kSwipeMinPx || ay >= kSwipeMinPx)) {
+  // without a tap, and drop a waiting first tap. With a dimmer the vertical axis can still win
+  // as the finger straightens, so only a much longer slanted drag ends it there.
+  const int16_t far = dim ? (int16_t)(2 * kSwipeMinPx) : kSwipeMinPx;
+  if (!vertical && (ax >= far || ay >= far)) {
     gSwipeDone = true;
     gSecondTap = false;
     gTapWaitDouble = false;
+    gTouchGesture = "none (slanted)";
   }
 }
 
@@ -1808,11 +1876,22 @@ inline void uiDimFromPoint(int16_t x, int16_t y) {
 }
 
 inline bool uiTrySwipe(int16_t x, int16_t y) {
-  if (gScreenIdle || gIdleWakeHold || gSwipeDone || gPageCount <= 1 || gTouchMode != TOUCH_CENTER) {
+  if (gScreenIdle || gIdleWakeHold || gSwipeDone || gTouchMode != TOUCH_CENTER) {
     return false;
   }
   const int16_t dx = (int16_t)(x - gTouchStartX);
   const int16_t dy = (int16_t)(y - gTouchStartY);
+  if (gPageCount <= 1) {
+    // One page: a swipe-length drag along the axis changes nothing, and is not a tap either.
+    const int16_t along = pagesSwipeAxis() == PAGE_SWIPE_VERTICAL ? dy : dx;
+    if (abs(along) >= kSwipeMinPx) {
+      gSwipeDone = true;
+      gTapWaitDouble = false;
+      gSecondTap = false;
+      gTouchGesture = "swipe (one page)";
+    }
+    return false;
+  }
   if (pagesSwipeAxis() == PAGE_SWIPE_VERTICAL) {
     if (abs(dy) < kSwipeMinPx) {
       return false;
@@ -1839,12 +1918,24 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
     }
   }
   PERF_INPUT("swipe");
+  gTouchGesture = "swipe";
   uiOnPageChanged();
   return true;
 }
 
+// One line per touch for the board tests: where it started (after settling), the first report,
+// where it ended, how long, the largest jump between reports, how many reports the jump filter
+// held back, and what it became. Non-blocking like every log line.
+inline void uiTouchLog(unsigned long now) {
+  LOG("touch %s: start %d,%d first %d,%d end %d,%d %lums jump %d rejected %u\n", gTouchGesture, gTouchStartX,
+      gTouchStartY, gTouchFirstX, gTouchFirstY, gTouchX, gTouchY, now - gTouchDownMs, gTouchMaxJump,
+      (unsigned)gTouchRejected);
+}
+
 inline void uiTouchEnd(unsigned long now) {
   gTouchNoPtPasses = 0;
+  gTouchCandHave = false;
+  gFillDimArm = 0;
   PERF_REARM_EDGE();
   PERF_INPUT("lift");
   uiIdleNoteTouch(now);
@@ -1858,14 +1949,31 @@ inline void uiTouchEnd(unsigned long now) {
     gDimHavePct = false;
     gSecondTap = false;
     gTapWaitDouble = false;
-    gTouchIgnoreUntil = now + kTouchRearmMs;
+    uiTouchRearm(now, kTouchRearmMs);
+    gTouchGesture = "wake";
+    uiTouchLog(now);
     return;
+  }
+  // A Fill dim that ended fast, barely moved and at its starting level was a tap: nothing is
+  // sent, and a double tap whose second touch it was still fires.
+  if (gDimDragging && uiFillFace() && gFillDragStartLit && (now - gTouchDownMs) < kFillDimTapMs &&
+      abs(gTouchY - gTouchStartY) < kFillDimStartPx && abs(gTouchX - gTouchStartX) < kFillDimStartPx &&
+      uiClampPct(gBriPct) == gFillDragStartPct) {
+    gDimDragging = false;
+    gDimHavePct = false;
+    gTouchMode = TOUCH_CENTER;
+    gSecondTap = gFillDragHadSecond;
+    gTapWaitDouble = gFillDragHadWait;
+    LOG("fill dim taken back as a tap\n");
   }
   if (gDimDragging) {
     if (gBriKnown) {
       uiDimPut(gBriPct);
     }
     LOG("dim %d%%\n", gBriPct);
+    if (gTouchMode == TOUCH_RING && !uiFillFace()) {
+      gTouchGesture = "ring dim";
+    }
     gDimDragging = false;
     gDimHavePct = false;
   }
@@ -1876,7 +1984,7 @@ inline void uiTouchEnd(unsigned long now) {
   gUiPressed = false;
   gTouchMode = TOUCH_IDLE;
   gSwipeDone = false;
-  gTouchIgnoreUntil = now + kTouchRearmMs;
+  uiTouchRearm(now, kTouchRearmMs);
 
   bool fired = false;
   if (wasCenter && !swiped && (gUi == UI_READY || gUi == UI_EMPTY)) {
@@ -1885,13 +1993,18 @@ inline void uiTouchEnd(unsigned long now) {
       gTapWaitDouble = false;
       uiFireEvent("double_click");
       fired = true;
-      gTouchAfterDoubleUntil = now + kTouchAfterDoubleMs;
+      gTouchGesture = "double";
+      // Stamped after the fire and its paint, so slow drawing cannot eat the window.
+      gTouchAfterDoubleArmed = true;
+      gTouchAfterDoubleAt = millis();
     } else if (uiPageHasDouble()) {
       gTapWaitDouble = true;
       gTapWaitMs = now;
+      gTouchGesture = "tap (waits for a double)";
     } else {
       uiFireEvent("short");
       fired = true;
+      gTouchGesture = "tap";
     }
   } else {
     gSecondTap = false;
@@ -1903,6 +2016,7 @@ inline void uiTouchEnd(unsigned long now) {
       uiDrawLevel();
     }
   }
+  uiTouchLog(now);
 }
 
 // End a touch that has been still for kTouchStuckMs. Nothing fires for the circle (a
@@ -1928,6 +2042,16 @@ inline void uiPollTouch(unsigned long now) {
     gTouchIrqHigh = true;
     gTouchIrqHighMs = now;
   }
+  if (gTouchAfterDoubleArmed && millis() - gTouchAfterDoubleAt >= kTouchAfterDoubleMs) {
+    gTouchAfterDoubleArmed = false;
+  }
+  if (gTouchWaitLift) {
+    // The same finger as the double tap: wait for a real lift (INT high for kTouchLiftMs).
+    if (irq || !gTouchIrqHigh || (now - gTouchIrqHighMs) < kTouchLiftMs) {
+      return;
+    }
+    gTouchWaitLift = false;
+  }
   if (gTouchStuck) {
     // After a stuck touch, only a real lift (INT high) re-arms the glass. Otherwise
     // the same stuck report would start a new touch, or wake the idle screen, at once.
@@ -1938,8 +2062,14 @@ inline void uiPollTouch(unsigned long now) {
   }
   int16_t x = 0, y = 0;
   bool hasPt = false;
-  if (irq || gTouchDown) {
+  if (irq || gTouchDown || gTouchPend) {
     hasPt = touchReadXY(&x, &y);
+  }
+  // A new report, not the chip repeating the last one to a faster read.
+  const bool fresh = hasPt && (x != gTouchPrevRawX || y != gTouchPrevRawY);
+  if (hasPt) {
+    gTouchPrevRawX = x;
+    gTouchPrevRawY = y;
   }
   const bool moved = hasPt && (abs(x - gTouchX) + abs(y - gTouchY) >= 2);
 
@@ -1949,6 +2079,10 @@ inline void uiPollTouch(unsigned long now) {
     }
     uiIdleWake(now);
     gTouchDown = true;
+    gTouchPend = false;
+    gTouchDownMs = now;
+    gTouchFirstX = hasPt ? x : -1;
+    gTouchFirstY = hasPt ? y : -1;
     gIdleWakeHold = true;
     gTouchLastPtMs = now;
     gTouchStillSinceMs = now;
@@ -1983,14 +2117,46 @@ inline void uiPollTouch(unsigned long now) {
   }
 
   if (!gTouchDown) {
-    if (!irq || !hasPt || now < gTouchIgnoreUntil) {
-      return;
+    if (gTouchPend && !irq) {
+      // Lifted before the point settled: a short tap at the latest point.
+      x = gTouchPendX;
+      y = gTouchPendY;
+    } else {
+      if (!irq || (now - gTouchRearmAt) < gTouchRearmFor) {
+        gTouchPend = false;
+        return;
+      }
+      if (!hasPt) {
+        return;  // a read without a point keeps a pending start
+      }
+      if (!gTouchPend) {
+        if (gTouchAfterDoubleArmed && (millis() - gTouchAfterDoubleAt) < kTouchAfterDoubleMs) {
+          gTouchAfterDoubleArmed = false;
+          gTouchWaitLift = true;
+          LOGLN("touch right after a double tap: same finger, ignored until lift");
+          return;
+        }
+        gTouchPend = true;
+        gTouchPendMs = now;
+        gTouchFirstX = x;
+        gTouchFirstY = y;
+        gTouchPendX = x;
+        gTouchPendY = y;
+        return;
+      }
+      gTouchPendX = x;
+      gTouchPendY = y;
+      if (now - gTouchPendMs < kTouchSettleMs) {
+        return;
+      }
     }
-    if ((long)(gTouchAfterDoubleUntil - now) > 0) {
-      LOGLN("touch right after a double tap: ignored until lift");
-      gTouchStuck = true;  // re-armed by the next INT high, like a stuck report
-      return;
-    }
+    gTouchPend = false;
+    gTouchDownMs = gTouchPendMs;
+    gTouchCandHave = false;
+    gTouchRejected = 0;
+    gTouchMaxJump = 0;
+    gFillDimArm = 0;
+    gTouchGesture = "none";
     // With a dimmer the ring starts right outside the button; without one the button
     // takes the whole face. No dead band either way.
     // On Fill the whole glass is the button; a vertical drag turns into a dim (uiFillMove).
@@ -2042,6 +2208,44 @@ inline void uiPollTouch(unsigned long now) {
   if (moved) {
     gTouchLastPtMs = now;
     gTouchStillSinceMs = now;
+    // Jump filter: a report far from the last accepted point is held until the next different
+    // report confirms it, or it stays put with INT low; a lone bogus point is never used.
+    const int16_t jx = (int16_t)abs(x - gTouchX);
+    const int16_t jy = (int16_t)abs(y - gTouchY);
+    const int16_t jump = jx > jy ? jx : jy;
+    if (jump > kTouchJumpPx) {
+      bool confirm = false;
+      if (gTouchCandHave) {
+        const int16_t cx = (int16_t)abs(x - gTouchCandX);
+        const int16_t cy = (int16_t)abs(y - gTouchCandY);
+        if (fresh && (cx > cy ? cx : cy) <= kTouchResyncPx && (x != gTouchCandX || y != gTouchCandY)) {
+          confirm = true;  // the next report agrees: a real fast move
+        } else if (x == gTouchCandX && y == gTouchCandY && irq && (now - gTouchCandMs) >= kTouchJumpHoldMs) {
+          confirm = true;  // the finger really is there
+        } else if (!(x == gTouchCandX && y == gTouchCandY)) {
+          gTouchCandX = x;  // a different far report: hold this one instead
+          gTouchCandY = y;
+          gTouchCandMs = now;
+          gTouchRejected++;
+        }
+        if (!irq) {
+          gTouchCandMs = now;  // the hold counts only while INT is low
+        }
+      } else {
+        gTouchCandHave = true;
+        gTouchCandX = x;
+        gTouchCandY = y;
+        gTouchCandMs = now;
+        gTouchRejected++;
+      }
+      if (!confirm) {
+        return;
+      }
+    }
+    gTouchCandHave = false;
+    if (jump > gTouchMaxJump) {
+      gTouchMaxJump = jump;
+    }
     gTouchX = x;
     gTouchY = y;
     if (gDimDragging) {
