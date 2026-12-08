@@ -380,6 +380,11 @@ inline void dispHLine(int16_t x, int16_t y, int16_t w, uint16_t color) {
     gCanvas->drawFastHLine(x, y, w, color);
   }
 }
+inline void dispFillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+  if (gCanvas) {
+    gCanvas->fillRect(x, y, w, h, color);
+  }
+}
 inline void dispFillCircle(int16_t cx, int16_t cy, int16_t r, uint16_t color) {
   if (gCanvas) {
     gCanvas->fillCircle(cx, cy, r, color);
@@ -509,6 +514,20 @@ inline void displayTextCenter(const char *s, int16_t cy, uint8_t size, uint16_t 
   char buf[kDisplayTextMax];
   circleToCp437(buf, sizeof(buf), s);
   displayTextCenterCp437(buf, cy, size, color);
+}
+
+// Text drawn after this keeps to rows 0..yMax (at text sizes above 1 a glyph block that crosses
+// yMax is skipped whole). Horizontal limits stay the screen's.
+inline void dispTextClipBottom(int16_t yMax) {
+  if (gCanvas) {
+    gCanvas->setTextBound(0, 0, kScreenW, yMax < 0 ? 1 : yMax + 1);
+  }
+}
+
+inline void dispTextClipReset() {
+  if (gCanvas) {
+    gCanvas->setTextBound(0, 0, kScreenW, kScreenH);
+  }
 }
 
 // UTF-8 in. Truncates with '.' at the end, one character per byte after the CP437

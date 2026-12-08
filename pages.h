@@ -14,6 +14,9 @@ enum PageSwipeAxis { PAGE_SWIPE_HORIZONTAL = 0, PAGE_SWIPE_VERTICAL = 1 };
 
 enum PageDimMode { PAGE_DIM_NONE = 0, PAGE_DIM_GROUP = 1, PAGE_DIM_LIGHTS = 2 };
 
+// pages[].face (console issue #99): "fill", or classic when missing or unknown.
+enum PageFace : uint8_t { PAGE_FACE_CLASSIC = 0, PAGE_FACE_FILL = 1 };
+
 static const uint8_t kMaxDimLights = 2;
 
 struct PageGroup {
@@ -26,6 +29,7 @@ struct Page {
   char id[16];
   char name[25];  // UTF-8, up to 12 characters (circle set: 2 bytes each)
   char theme[16];
+  PageFace face;
   PageGroup group;
   PageDimMode dimMode;
   char dimGroupRid[40];
@@ -263,6 +267,25 @@ inline bool pagesHasDim() {
   return false;
 }
 
+inline bool pagesActiveIsFill() {
+  const Page *p = pagesActive();
+  return p && p->face == PAGE_FACE_FILL;
+}
+
+inline bool pagesAnyFill() {
+  for (uint8_t i = 0; i < gPageCount; i++) {
+    if (gPages[i].face == PAGE_FACE_FILL) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The axis the swipe uses. On a Fill page a vertical drag dims, so a switch with any Fill
+// page swipes horizontally whatever pageSwipeAxis says (console issue #99). gPageSwipeAxis
+// keeps the value the console sent.
+inline PageSwipeAxis pagesSwipeAxis() { return pagesAnyFill() ? PAGE_SWIPE_HORIZONTAL : gPageSwipeAxis; }
+
 inline const char *pagesLastSceneRid() {
   if (gPageIndex >= kMaxPages) {
     return "";
@@ -357,6 +380,11 @@ inline String pagesToJson() {
     jsonAppendEscaped(s, gPages[i].name);
     s += ",\"theme\":";
     jsonAppendEscaped(s, gPages[i].theme);
+    // Only Fill is written: a classic page stores what it stored before 0.8, and NVS written
+    // by older firmware (no face) loads as classic.
+    if (gPages[i].face == PAGE_FACE_FILL) {
+      s += ",\"face\":\"fill\"";
+    }
     if (gPages[i].group.rid[0] || gPages[i].group.groupedLightRid[0]) {
       s += ",\"group\":{\"rtype\":";
       jsonAppendEscaped(s, gPages[i].group.rtype[0] ? gPages[i].group.rtype : "room");
@@ -457,6 +485,10 @@ inline bool pageFromObject(const char *obj, Page *out) {
   theme[0] = 0;
   jsonGetString(obj, "theme", theme, sizeof(theme));
   pageCopyField(out->theme, sizeof(out->theme), theme[0] ? theme : "ember");
+  char face[16];
+  face[0] = 0;
+  jsonGetString(obj, "face", face, sizeof(face));
+  out->face = strcmp(face, "fill") == 0 ? PAGE_FACE_FILL : PAGE_FACE_CLASSIC;
   char gtype[16];
   char grid[40];
   char glrid[40];
