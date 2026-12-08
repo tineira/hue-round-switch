@@ -378,23 +378,13 @@ inline bool hueGetLightState(const char *rtype, const char *rid, bool *on, int *
   return parsed;
 }
 
-// Brightness PUT. turnOn adds on.on=true (light set all off). 404 is skipped.
+// Brightness PUT. turnOn adds on.on=true (the light, light set or group is all off). 404 is skipped.
 inline bool huePutDimming(const char *rtype, const char *rid, int pct, bool turnOn) {
   if (!hueRamReady() || !rtype || !rid || !rid[0]) {
     return false;
   }
-  if (pct < 1) {
-    pct = 1;
-  }
-  if (pct > 100) {
-    pct = 100;
-  }
   char payload[80];
-  if (turnOn) {
-    snprintf(payload, sizeof(payload), "{\"on\":{\"on\":true},\"dimming\":{\"brightness\":%d}}", pct);
-  } else {
-    snprintf(payload, sizeof(payload), "{\"dimming\":{\"brightness\":%d}}", pct);
-  }
+  hueDimPayload(payload, sizeof(payload), pct, turnOn);
   String body;
   const int code = hueHttp(hueResourceUrl(rtype, rid), "PUT", payload, &body, 4000);
   if (code != HTTP_CODE_OK) {

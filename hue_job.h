@@ -405,7 +405,11 @@ inline int hueJobClampPct(int pct) {
 inline bool hueJobRunDim(const HueJob &job) {
   const int pct = hueJobClampPct(job.dimPct);
   if (job.dimMode == PAGE_DIM_GROUP && job.dimGroupRid[0]) {
-    return huePutDimming("grouped_light", job.dimGroupRid, pct, false);
+    // A brightness alone does not turn an off group on: read its state first, as the light
+    // set below does.
+    bool groupOn = false;
+    const bool got = hueGetLightState("grouped_light", job.dimGroupRid, &groupOn, nullptr);
+    return huePutDimming("grouped_light", job.dimGroupRid, pct, hueDimGroupTurnsOn(got, groupOn));
   }
   if (job.dimMode != PAGE_DIM_LIGHTS || job.dimLightCount == 0) {
     return false;
