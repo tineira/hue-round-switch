@@ -212,10 +212,11 @@ inline bool jsonHueSceneActive(const char *json, bool *active) {
   return true;
 }
 
-// The circle set: characters the circle's 5×7 font (GFX Library built-in font, IBM code
-// page 437) has a glyph for, beyond ASCII. Code point (all in Latin-1) → CP437 byte.
+// The circle set: characters the circle can draw beyond ASCII. Code point (all in Latin-1) →
+// font byte. The bytes are the IBM code page 437 codes of the built-in font this set came from;
+// the Figtree atlases (font_figtree.h, scripts/gen-font.py reads this table) are indexed by them.
 // Must match ROUND_CIRCLE_CHARS in the console (lib/round-themes.ts) and the table in its
-// docs/archive/specs/round-accented-names.md §2. Changes only if the font changes.
+// docs/archive/specs/round-accented-names.md §2. After a change here, regenerate the atlases.
 struct CircleGlyph {
   uint8_t cp;
   uint8_t cp437;

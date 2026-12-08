@@ -4,6 +4,11 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.9.0 — 2026-12-08
+
+- All text on the screen uses a new, smoother typeface: page names, scenes, the brightness number while you dim, and the screens shown while the switch connects, updates or reports a problem. On the Fill look, page names are larger.
+- A Fill page whose tap and double tap turn two different lights on and off now shows the split circle, each half lit by its own light. If you change those actions in the console, the page goes back to the Fill look by itself.
+
 ### 0.8.0 — 2026-12-08
 
 - A page can now use the new Fill look, chosen in the console: the whole circle is the switch. Tap anywhere to turn the page on or off, double tap for the second action (for example the next scene), slide up or down anywhere to dim, and swipe left or right to change page. The light fills the circle up to its brightness, with the page and scene names on top.

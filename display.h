@@ -8,6 +8,7 @@
 #include "json_util.h"
 #include "perf.h"
 #include "crumb.h"
+#include "font.h"
 
 // Round Display for XIAO: GC9A01 240×240. Seeed pins (no global User_Setup).
 //
@@ -87,10 +88,10 @@ inline bool dispClipSpan(int16_t &a, int16_t &len, int16_t max) {
 }
 
 // Arduino_Canvas with damage: every shape the UI uses ends in one of these four leaves
-// (fillScreen/fillRect, drawCircle/pixels, fillCircle/fillArc/hlines, built-in font). The bitmap
+// (fillScreen/fillRect, drawCircle/pixels, fillCircle/fillArc/hlines, text glyphs as pixels). The bitmap
 // calls (draw16bitRGBBitmap, drawIndexedBitmap, ...) write the framebuffer without marking:
 // do not use them through disp*.
-class DispCanvas : public Arduino_Canvas {
+class DispCanvas final : public Arduino_Canvas {
  public:
   DispCanvas() : Arduino_Canvas(kScreenW, kScreenH, nullptr) {}
 
@@ -490,79 +491,98 @@ inline void displayWakePanel() {
 }
 
 
-// Text arrives as UTF-8 (names keep ñ, é, ...). The built-in font draws one CP437 byte per
-// glyph, so every string goes through circleToCp437 before it is measured or printed.
+// ---------------------------------------------------------------- text (TIN-1509)
+
+// Text arrives as UTF-8 (names keep ñ, é, ...). The atlases (font.h) are indexed by font byte,
+// so every string goes through circleToCp437 before it is measured or drawn. Glyphs are blended
+// over what the canvas already holds and written through the canvas leaf, which marks damage.
 static const size_t kDisplayTextMax = 64;
 
-// s is already in font bytes (CP437).
-inline void displayTextCenterCp437(const char *s, int16_t cy, uint8_t size, uint16_t color) {
+inline int16_t gDispTextY0 = 0;               // rows text may draw on: [gDispTextY0, gDispTextY1]
+inline int16_t gDispTextY1 = kScreenH - 1;
+
+// s in font bytes; the pen starts at x on baseline y. Clipped to the screen and the text rows.
+inline void dispTextDraw(const DispFont &f, const char *s, int16_t x, int16_t baseline, uint16_t color) {
+  uint16_t *fb = gCanvas->getFramebuffer();
+  const int16_t yLo = gDispTextY0 < 0 ? 0 : gDispTextY0;
+  const int16_t yHi = gDispTextY1 >= kScreenH ? (int16_t)(kScreenH - 1) : gDispTextY1;
+  int16_t pen = x;
+  for (const uint8_t *p = reinterpret_cast<const uint8_t *>(s); *p; p++) {
+    const DispGlyph *g = fontGlyph(f, *p);
+    if (!g) {
+      continue;
+    }
+    const int16_t gx = (int16_t)(pen + g->dx);
+    const int16_t gy = (int16_t)(baseline + g->dy);
+    pen = (int16_t)(pen + g->adv);
+    if (!g->w || gx >= kScreenW || gx + g->w <= 0 || gy > yHi || gy + g->h <= yLo) {
+      continue;
+    }
+    const uint8_t *bits = f.bits + g->off;
+    const int16_t c0 = gx < 0 ? (int16_t)-gx : 0;
+    const int16_t c1 = gx + g->w > kScreenW ? (int16_t)(kScreenW - gx) : (int16_t)g->w;
+    const int16_t r0 = gy < yLo ? (int16_t)(yLo - gy) : 0;
+    const int16_t r1 = gy + g->h - 1 > yHi ? (int16_t)(yHi - gy + 1) : (int16_t)g->h;
+    for (int16_t r = r0; r < r1; r++) {
+      const int16_t y = (int16_t)(gy + r);
+      uint32_t i = (uint32_t)r * g->w + c0;
+      const uint16_t *row = fb + y * kScreenW;
+      for (int16_t c = c0; c < c1; c++, i++) {
+        const uint8_t a = (bits[i >> 1] >> ((i & 1) ? 0 : 4)) & 0x0F;
+        if (!a) {
+          continue;
+        }
+        const int16_t px = (int16_t)(gx + c);
+        const uint16_t out = a == 15 ? color : fontBlend565(color, row[px], kFontAlpha32[a]);
+        gCanvas->writePixelPreclipped(px, y, out);
+      }
+    }
+  }
+}
+
+// s is already in font bytes. Centred on x = kScreenCx by its ink, on cy by its capitals.
+inline void displayTextCenterCp437(const char *s, int16_t cy, const DispFont &f, uint16_t color) {
   if (!gDisplayOk || !gCanvas || !s) {
     return;
   }
-  gCanvas->setTextSize(size);
-  gCanvas->setTextColor(color);
-  int16_t x1 = 0, y1 = 0;
-  uint16_t w = 0, h = 0;
-  gCanvas->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
-  const int16_t x = kScreenCx - (int16_t)w / 2 - x1;
-  const int16_t y = cy - (int16_t)h / 2 - y1;
-  gCanvas->setCursor(x, y);
-  gCanvas->print(s);
+  int16_t l = 0, r = 0;
+  fontMeasure(f, s, &l, &r);
+  dispTextDraw(f, s, (int16_t)(kScreenCx - (l + r) / 2), fontBaseline(f, cy), color);
 }
 
-inline void displayTextCenter(const char *s, int16_t cy, uint8_t size, uint16_t color) {
+inline void displayTextCenter(const char *s, int16_t cy, const DispFont &f, uint16_t color) {
   if (!gDisplayOk || !gCanvas || !s) {
     return;
   }
   char buf[kDisplayTextMax];
   circleToCp437(buf, sizeof(buf), s);
-  displayTextCenterCp437(buf, cy, size, color);
+  displayTextCenterCp437(buf, cy, f, color);
 }
 
-// Text drawn after this keeps to rows 0..yMax (at text sizes above 1 a glyph block that crosses
-// yMax is skipped whole). Horizontal limits stay the screen's.
-inline void dispTextClipBottom(int16_t yMax) {
-  if (gCanvas) {
-    gCanvas->setTextBound(0, 0, kScreenW, yMax < 0 ? 1 : yMax + 1);
-  }
+// Text drawn after this keeps to rows y0..y1 (each pixel row is clipped on its own, so text cut
+// by the Fill edge is split exactly). Horizontal limits stay the screen's.
+inline void dispTextClipRows(int16_t y0, int16_t y1) {
+  gDispTextY0 = y0;
+  gDispTextY1 = y1;
 }
 
 inline void dispTextClipReset() {
-  if (gCanvas) {
-    gCanvas->setTextBound(0, 0, kScreenW, kScreenH);
-  }
+  gDispTextY0 = 0;
+  gDispTextY1 = kScreenH - 1;
 }
 
-// UTF-8 in. Truncates with '.' at the end, one character per byte after the CP437
-// conversion. Returns false if not even minChars characters fit (skip the scene).
-inline bool displayTextEllipsis(const char *s, int16_t cy, uint8_t size, uint16_t color, int16_t maxW,
+// UTF-8 in. Cut to maxW of ink with the ellipsis rule (font.h fontFitEllipsis). Returns false
+// if not even minChars average letters fit (skip the scene).
+inline bool displayTextEllipsis(const char *s, int16_t cy, const DispFont &f, uint16_t color, int16_t maxW,
                                uint8_t minChars = 1) {
   if (!gDisplayOk || !gCanvas || !s || !s[0] || maxW < 6) {
     return false;
   }
   char buf[kDisplayTextMax];
   circleToCp437(buf, sizeof(buf), s);
-  if (!buf[0]) {
+  if (!buf[0] || !fontFitEllipsis(f, buf, maxW, minChars)) {
     return false;
   }
-  gCanvas->setTextSize(size);
-  int16_t x1 = 0, y1 = 0;
-  uint16_t w = 0, h = 0;
-  gCanvas->getTextBounds(buf, 0, 0, &x1, &y1, &w, &h);
-  if (minChars > 1 && maxW < (int16_t)minChars * 6 * (int16_t)size) {
-    return false;
-  }
-  while (w > (uint16_t)maxW && strlen(buf) > 1) {
-    const size_t n = strlen(buf);
-    buf[n - 1] = 0;
-    if (n >= 2) {
-      buf[n - 2] = '.';
-    }
-    gCanvas->getTextBounds(buf, 0, 0, &x1, &y1, &w, &h);
-  }
-  if (w > (uint16_t)maxW) {
-    return false;
-  }
-  displayTextCenterCp437(buf, cy, size, color);
+  displayTextCenterCp437(buf, cy, f, color);
   return true;
 }

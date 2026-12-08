@@ -6,6 +6,7 @@
 #include "hue_job.h"
 #include "pages.h"
 #include "recipes.h"
+#include "text_style.h"
 #include "touch.h"
 
 // English copy. Ready does not teach gestures.
@@ -41,8 +42,6 @@ static const int16_t kRingOuter = 118;
 static const int16_t kRingInner = 104;
 static const float kLevelStartDeg = 135.0f;
 static const float kLevelSpanDeg = 270.0f;
-static const int16_t kNameY = 92;
-static const int16_t kSceneY = 114;
 static const int16_t kDotsY = 197;
 // Counted from the detected lift. The lift is now seen ~30 ms after the finger leaves
 // (was 80-400 ms), so the window grew to keep slow double taps reaching it.
@@ -111,10 +110,6 @@ static const int16_t kRimThinInner = 116;
 static const int16_t kRimThinHaloOuter = 118;
 static const int16_t kRimThinHaloInner = 115;
 // Fill face (TIN-1507): the light fills the glass from the bottom up to its level.
-static const int16_t kFillNameY = 104;
-static const int16_t kFillSceneY = 126;
-static const int16_t kFillNumY = 154;
-static const uint8_t kFillNumSize = 4;
 static const int16_t kFillTextR = 116;     // text budget: the chord at this radius
 // Vertical travel before a Fill touch becomes a dim drag. The CHSC6X steps ~1.9 px, so a
 // still finger jitters several pixels: below this a touch stays a tap. The second touch of a
@@ -183,6 +178,9 @@ struct UiFillShown {
   char scene[49];
 };
 inline UiFillShown gFillShown{};
+// The face uiPaint last drew on Ready (true = Fill). A poll that changes the recipes can flip
+// the same page between Fill and the split face (uiFaceFlipTick).
+inline bool gFacePaintedFill = false;
 inline int gFillDragStartPct = 0;
 inline int16_t gFillDragAnchorY = 0;  // where the dim drag began: the level moves from here
 inline bool gRefreshAt = false;
@@ -222,6 +220,9 @@ inline unsigned long gTouchCandMs = 0;
 inline int16_t gTouchPrevRawX = -1;  // last report read, to tell a new report from a repeat
 inline int16_t gTouchPrevRawY = -1;
 inline uint16_t gTouchRejected = 0;
+// New reports read with INT high while the touch was down (their positions are not used). A
+// few near the lift are normal; many mid-drag would mean the chip pulses INT during a touch.
+inline uint16_t gTouchHighPts = 0;
 inline int16_t gTouchMaxJump = 0;
 inline const char *gTouchGesture = "none";
 // Fill dim start: two accepted reports past the threshold, moving the same way.
@@ -285,8 +286,10 @@ inline const PageTheme *uiTheme() {
   return themeEmber();
 }
 
-// The active page draws the Fill face (Ready only; status screens keep the classic layout).
-inline bool uiFillFace() { return gUi == UI_READY && pagesActiveIsFill(); }
+// The active page DRAWS the Fill face (Ready only; status screens keep the classic layout).
+// A Fill page with two lights (rule 24) draws the split face instead: drawing, partial updates
+// and gestures all follow this. The swipe axis follows the stored face (pagesSwipeAxis).
+inline bool uiFillFace() { return gUi == UI_READY && recipesActiveDrawsFill(); }
 
 inline uint16_t uiFillCol(const PageTheme *t) { return uiLightLit() ? t->fillOn : t->fillOff; }
 
@@ -899,7 +902,7 @@ inline void uiDrawPageDotsCols(uint16_t on, uint16_t idle) {
   if (width() > budget || budget < 8) {
     char buf[8];
     snprintf(buf, sizeof(buf), "%u/%u", gPageIndex + 1, n);
-    displayTextCenter(buf, y, 1, idle);
+    displayTextCenter(buf, y, kFontStatus, idle);
     return;
   }
   const int total = width();
@@ -950,33 +953,41 @@ inline uint16_t uiFillRowCol(const PageTheme *t, const UiFillShown &w, int16_t y
 }
 
 // Text whose glyphs take one colour over the background and another over the fill. When the
-// fill edge crosses the text, it is drawn in the fill colour and then again, clipped above the
-// edge, in the background colour.
-inline void uiFillText(const char *s, int16_t cy, uint8_t size, uint16_t overBg, uint16_t overFill,
+// fill edge crosses the text, the rows from the edge down are drawn in the fill colour and the
+// rows above it in the background colour; each glyph pixel is blended over what is under it.
+inline void uiFillText(const char *s, int16_t cy, const DispFont &f, uint16_t overBg, uint16_t overFill,
                        const UiFillShown &w, uint8_t minChars) {
   const int16_t budget = uiDiscChord(cy, kFillTextR) - 24;
-  const int16_t half = (int16_t)(4 * size + 2);
-  if (!w.lit || w.top > cy + half) {
-    displayTextEllipsis(s, cy, size, overBg, budget, minChars);
+  if (!w.lit || w.top > fontInkBottom(f, cy)) {
+    displayTextEllipsis(s, cy, f, overBg, budget, minChars);
     return;
   }
-  displayTextEllipsis(s, cy, size, overFill, budget, minChars);
-  if (w.top > cy - half) {
-    dispTextClipBottom(w.top - 1);
-    displayTextEllipsis(s, cy, size, overBg, budget, minChars);
-    dispTextClipReset();
+  if (w.top <= fontInkTop(f, cy)) {
+    displayTextEllipsis(s, cy, f, overFill, budget, minChars);
+    return;
   }
+  dispTextClipRows(w.top, kScreenH - 1);
+  displayTextEllipsis(s, cy, f, overFill, budget, minChars);
+  dispTextClipRows(0, (int16_t)(w.top - 1));
+  displayTextEllipsis(s, cy, f, overBg, budget, minChars);
+  dispTextClipReset();
 }
 
 struct UiFillElem {
   int16_t y0, y1;
 };
 
-// Row ranges the Fill elements can touch (generous: the text is centred on its y).
-static const UiFillElem kFillElemName = {kFillNameY - 10, kFillNameY + 10};
-static const UiFillElem kFillElemScene = {kFillSceneY - 6, kFillSceneY + 6};
-static const UiFillElem kFillElemNum = {kFillNumY - 18, kFillNumY + 18};
-static const UiFillElem kFillElemDots = {kDotsY - 6, kDotsY + 6};
+// Row ranges the Fill elements can touch: a text's from its font's tallest and deepest glyph.
+inline constexpr UiFillElem uiFillTextElem(const DispFont &f, int16_t cy) {
+  return {fontInkTop(f, cy), fontInkBottom(f, cy)};
+}
+static const UiFillElem kFillElemName = uiFillTextElem(kFontNameFill, kFillNameY);
+static const UiFillElem kFillElemScene = uiFillTextElem(kFontSceneFill, kFillSceneY);
+static const UiFillElem kFillElemNum = uiFillTextElem(kFontLevelFill, kFillNumY);
+// The dots, or the "2/5" text that replaces them when they do not fit.
+static const UiFillElem kFillElemDots = {
+    fontInkTop(kFontStatus, kDotsY) < kDotsY - 6 ? fontInkTop(kFontStatus, kDotsY) : (int16_t)(kDotsY - 6),
+    fontInkBottom(kFontStatus, kDotsY) > kDotsY + 6 ? fontInkBottom(kFontStatus, kDotsY) : (int16_t)(kDotsY + 6)};
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
 
 // Draws the Fill face, repainting only the rows that changed since the last draw: the band
@@ -1042,13 +1053,18 @@ inline void uiFillDraw() {
       mark(kFillElemToken.y0, kFillElemToken.y1);
     }
   }
-  // An element touched anywhere is repainted whole (the ranges do not overlap: one pass).
+  // An element touched anywhere is repainted whole. Ranges may overlap (the scene and the
+  // level number do; text sizes are tuned in text_style.h), so repeat until nothing new is hit.
   const UiFillElem *elems[] = {&kFillElemName, &kFillElemScene, &kFillElemNum, &kFillElemDots, &kFillElemToken};
-  bool draw[5];
-  for (int i = 0; i < 5; i++) {
-    draw[i] = marked(*elems[i]);
-    if (draw[i]) {
-      mark(elems[i]->y0, elems[i]->y1);
+  bool draw[5] = {false, false, false, false, false};
+  for (bool grew = true; grew;) {
+    grew = false;
+    for (int i = 0; i < 5; i++) {
+      if (!draw[i] && marked(*elems[i])) {
+        draw[i] = true;
+        mark(elems[i]->y0, elems[i]->y1);
+        grew = true;
+      }
     }
   }
   bool any = false;
@@ -1087,15 +1103,15 @@ inline void uiFillDraw() {
     const char *name = p && p->name[0] ? p->name : "Page";
     const uint16_t overBg = w.drag ? colorMix565(t->ink, t->bg, 45) : t->ink;
     const uint16_t overFill = w.drag ? colorMix565(t->ink, t->fillOn, 45) : t->ink;
-    uiFillText(name, kFillNameY, 2, overBg, overFill, w, 1);
+    uiFillText(name, kFillNameY, kFontNameFill, overBg, overFill, w, 1);
   }
   if (draw[1] && !w.drag && w.scene[0]) {
-    uiFillText(w.scene, kFillSceneY, 1, t->mute, t->ink, w, 3);
+    uiFillText(w.scene, kFillSceneY, kFontSceneFill, t->mute, t->ink, w, 3);
   }
   if (draw[2] && w.drag && w.num >= 0) {
     char buf[12];
     snprintf(buf, sizeof(buf), "%d%%", w.num);
-    uiFillText(buf, kFillNumY, kFillNumSize, t->ink, t->ink, w, 1);
+    uiFillText(buf, kFillNumY, kFontLevelFill, t->ink, t->ink, w, 1);
   }
   if (draw[3]) {
     CRUMB_STEP(STEP_FILL_DOTS);
@@ -1328,11 +1344,11 @@ inline void uiDrawReadyFace() {
   const Page *p = pagesActive();
   const char *name = p && p->name[0] ? p->name : "Page";
   const int16_t nameBudget = uiDiscChord(kNameY, kBtnRadius) - 16;
-  displayTextEllipsis(name, kNameY, 2, uiInkCol(t), nameBudget, 1);
+  displayTextEllipsis(name, kNameY, kFontNameClassic, uiInkCol(t), nameBudget, 1);
 
   if (!split && gSceneHave && gSceneName[0] && lit) {
     const int16_t sceneBudget = uiDiscChord(kSceneY, kBtnRadius) - 16;
-    displayTextEllipsis(gSceneName, kSceneY, 1, uiSceneCol(t), sceneBudget, 8);
+    displayTextEllipsis(gSceneName, kSceneY, kFontSceneClassic, uiSceneCol(t), sceneBudget, 8);
   }
   uiDrawPageDots(t);
   // Console token rejected: a quiet marker; the switch keeps working from NVS.
@@ -1361,6 +1377,7 @@ inline void uiPaint() {
   gRimDrawn = false;  // the canvas no longer holds the rim overlay
   gRimDirty = true;
   gFillShown.valid = false;
+  gFacePaintedFill = uiFillFace();
 
   if (gUi == UI_UPDATING) {
     otaPaintScreen();
@@ -1417,25 +1434,27 @@ inline void uiPaint() {
 #ifndef FIRMWARE_VERSION
 #define FIRMWARE_VERSION "?"
 #endif
-    displayTextCenter("Round", 92, 1, t->mute);
-    displayTextCenter(FIRMWARE_VERSION, 120, 2, t->ink);
+    displayTextCenter("Round", 92, kFontStatus, t->mute);
+    displayTextCenter(FIRMWARE_VERSION, 120, kFontStatusLarge, t->ink);
   } else if (gUi == UI_WIFI) {
-    displayTextCenter(line, 148, 1, t->ink);
-    displayTextCenter(FIRMWARE_VERSION, 176, 1, t->mute);
+    displayTextCenter(line, 148, kFontStatus, t->ink);
+    displayTextCenter(FIRMWARE_VERSION, 176, kFontStatus, t->mute);
   } else if (gUi != UI_READY && gUi != UI_EMPTY) {
-    displayTextCenter(line, 148, 1, t->ink);
+    // The token screen's second line is the widest: both lines sit 4 px higher so it clears
+    // the ring.
+    displayTextCenter(line, gUi == UI_TOKEN ? 144 : 148, kFontStatus, t->ink);
   }
 
   if (gUi == UI_WIFI_FAIL) {
-    displayTextCenter("Plug the antenna", 168, 1, t->mute);
+    displayTextCenter("Plug the antenna", 168, kFontStatus, t->mute);
   } else if (gUi == UI_LOADING) {
-    displayTextCenter("Connecting", 166, 1, t->mute);
+    displayTextCenter("Connecting", 166, kFontStatus, t->mute);
   } else if (gUi == UI_PAIRING) {
-    displayTextCenter("on the Hue Bridge", 166, 1, t->mute);
+    displayTextCenter("on the Hue Bridge", 166, kFontStatus, t->mute);
   } else if (gUi == UI_NO_BRIDGE) {
-    displayTextCenter("same LAN as Bridge", 166, 1, t->mute);
+    displayTextCenter("same LAN as Bridge", 166, kFontStatus, t->mute);
   } else if (gUi == UI_TOKEN) {
-    displayTextCenter("Set a new one in Setup", 166, 1, t->mute);
+    displayTextCenter("Set a new one in Setup", 162, kFontStatus, t->mute);
   }
 
   if (gUi == UI_READY) {
@@ -1952,11 +1971,12 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
 
 // One line per touch for the board tests: where it started (after settling), the first report,
 // where it ended, how long, the largest jump between reports, how many reports the jump filter
-// held back, and what it became. Non-blocking like every log line.
+// held back, how many new reports came with INT high (not used), and what it became.
+// Non-blocking like every log line.
 inline void uiTouchLog(unsigned long now) {
-  LOG("touch %s: start %d,%d first %d,%d end %d,%d %lums jump %d rejected %u\n", gTouchGesture, gTouchStartX,
-      gTouchStartY, gTouchFirstX, gTouchFirstY, gTouchX, gTouchY, now - gTouchDownMs, gTouchMaxJump,
-      (unsigned)gTouchRejected);
+  LOG("touch %s: start %d,%d first %d,%d end %d,%d %lums jump %d rejected %u inthigh %u\n", gTouchGesture,
+      gTouchStartX, gTouchStartY, gTouchFirstX, gTouchFirstY, gTouchX, gTouchY, now - gTouchDownMs,
+      gTouchMaxJump, (unsigned)gTouchRejected, (unsigned)gTouchHighPts);
 }
 
 inline void uiTouchEnd(unsigned long now) {
@@ -1982,7 +2002,10 @@ inline void uiTouchEnd(unsigned long now) {
     return;
   }
   // A Fill dim that ended fast, barely moved and at its starting level was a tap: nothing is
-  // sent, and a double tap whose second touch it was still fires.
+  // sent, and a double tap whose second touch it was still fires. A dim started as the second
+  // touch of a double tap never qualifies: it only starts after kFillDimStartSecondPx of
+  // vertical travel (a real drag), and the level moves from where the dim started, so ending
+  // back near the touch start always changes the level.
   if (gDimDragging && uiFillFace() && gFillDragStartLit && (now - gTouchDownMs) < kFillDimTapMs &&
       gFillDragMaxDy < 2 * kFillDimStartPx && abs(gTouchY - gTouchStartY) < kFillDimStartPx &&
       abs(gTouchX - gTouchStartX) < kFillDimStartPx && uiClampPct(gBriPct) == gFillDragStartPct) {
@@ -2061,6 +2084,33 @@ inline void uiTouchEndStuck(unsigned long now) {
   gTouchStuck = true;
 }
 
+// A poll changed the active page's recipes so it now draws the other face (Fill <-> split,
+// rule 24). The whole screen is repainted this pass: no mix of faces, no stale fill level or
+// ring. A dim drag started on the old face is dropped without sending and its level put back;
+// the rest of that touch does nothing (no tap, no level on lift). Any other touch carries on
+// and fires on the new face, as a waiting first tap does.
+inline void uiFaceFlipTick() {
+  if (gUi != UI_READY || gUiPainted != UI_READY) {
+    return;
+  }
+  const bool fill = uiFillFace();
+  if (fill == gFacePaintedFill) {
+    return;
+  }
+  gFacePaintedFill = fill;  // asleep too: the wake paint draws the new face
+  LOG("face now %s (recipes changed)\n", fill ? "fill" : "split");
+  gFillDimArm = 0;
+  if (gDimDragging) {
+    uiFbRestore(gDragSnap);
+    gDimDragging = false;
+    gDimHavePct = false;
+    gTouchMode = TOUCH_IDLE;
+    gSwipeDone = true;
+    gTouchGesture = "dim (dropped: face changed)";
+  }
+  gNeedFullPaint = true;
+}
+
 inline void uiPollTouch(unsigned long now) {
   const bool irq = touchIrqPressed();
   if (irq) {
@@ -2099,6 +2149,9 @@ inline void uiPollTouch(unsigned long now) {
     gTouchPrevRawX = x;
     gTouchPrevRawY = y;
   }
+  if (gTouchDown && fresh && !irq && gTouchHighPts < 65535) {
+    gTouchHighPts++;
+  }
   // Positions move only on reports read while INT is low: around the lift (INT high, lift not
   // confirmed yet) the chip's reports can be stale or garbage.
   const bool moved = hasPt && irq && (abs(x - gTouchX) + abs(y - gTouchY) >= 2);
@@ -2113,6 +2166,7 @@ inline void uiPollTouch(unsigned long now) {
     gTouchDownMs = now;
     gTouchFirstX = hasPt ? x : -1;
     gTouchFirstY = hasPt ? y : -1;
+    gTouchHighPts = 0;
     gIdleWakeHold = true;
     gTouchLastPtMs = now;
     gTouchStillSinceMs = now;
@@ -2203,6 +2257,7 @@ inline void uiPollTouch(unsigned long now) {
     gTouchAcceptMs = now;
     gTouchCandHave = false;
     gTouchRejected = 0;
+    gTouchHighPts = 0;
     gTouchMaxJump = 0;
     gFillDimArm = 0;
     gTouchGesture = "none";
@@ -2295,9 +2350,6 @@ inline void uiPollTouch(unsigned long now) {
           gTouchCandY = y;
           gTouchCandMs = now;
           gTouchRejected++;
-        }
-        if (!irq) {
-          gTouchCandMs = now;  // the hold counts only while INT is low
         }
       } else {
         gTouchCandHave = true;
