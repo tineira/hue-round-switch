@@ -87,6 +87,19 @@ static void testHueState() {
   CHECK(pct == 100);
   CHECK(!jsonHueBrightness("{\"on\":{\"on\":true}}", &pct));
 
+  // Dim PUT: a group that is off gets on + brightness, one that is on only the brightness.
+  char dim[80];
+  hueDimPayload(dim, sizeof(dim), 40, hueDimGroupTurnsOn(true, false));
+  CHECK_STR(dim, "{\"on\":{\"on\":true},\"dimming\":{\"brightness\":40}}");
+  hueDimPayload(dim, sizeof(dim), 40, hueDimGroupTurnsOn(true, true));
+  CHECK_STR(dim, "{\"dimming\":{\"brightness\":40}}");
+  hueDimPayload(dim, sizeof(dim), 40, hueDimGroupTurnsOn(false, false));  // state not read
+  CHECK_STR(dim, "{\"dimming\":{\"brightness\":40}}");
+  hueDimPayload(dim, sizeof(dim), 0, false);
+  CHECK_STR(dim, "{\"dimming\":{\"brightness\":1}}");
+  hueDimPayload(dim, sizeof(dim), 250, true);
+  CHECK_STR(dim, "{\"on\":{\"on\":true},\"dimming\":{\"brightness\":100}}");
+
   bool active = false;
   CHECK(jsonHueSceneActive("{\"status\":{\"active\":\"static\"}}", &active));
   CHECK(active);

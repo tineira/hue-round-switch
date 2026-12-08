@@ -23,6 +23,7 @@ static const int16_t kSceneY = 118;  // 26 px below the name, centre to centre
 inline constexpr const DispFont &kFontNameFill = kFigtreeSemiBold30;
 inline constexpr const DispFont &kFontSceneFill = kFigtreeMedium14;
 inline constexpr const DispFont &kFontLevelFill = kFigtreeSemiBold40Digits;  // "57%" while dragging
+inline constexpr const DispFont &kFontOffFill = kFigtreeSemiBold30;  // "Off" in its place (the off zone)
 static const int16_t kFillNameY = 104;
 static const int16_t kFillSceneY = 147;  // 43 px below the name, centre to centre
 static const int16_t kFillNumY = 154;

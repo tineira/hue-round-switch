@@ -3,6 +3,7 @@
 #include <math.h>
 #include "channels.h"
 #include "display.h"
+#include "fill_dim.h"
 #include "hue_job.h"
 #include "pages.h"
 #include "recipes.h"
@@ -111,11 +112,7 @@ static const int16_t kRimThinHaloOuter = 118;
 static const int16_t kRimThinHaloInner = 115;
 // Fill face (TIN-1507): the light fills the glass from the bottom up to its level.
 static const int16_t kFillTextR = 116;     // text budget: the chord at this radius
-// Vertical travel before a Fill touch becomes a dim drag. The CHSC6X steps ~1.9 px, so a
-// still finger jitters several pixels: below this a touch stays a tap. The second touch of a
-// double tap needs much more, so a double tap is never read as a drag.
-static const int16_t kFillDimStartPx = 18;
-static const int16_t kFillDimStartSecondPx = 40;
+// The dim drag's tunables (arming threshold, dead bands, travel speed) are in fill_dim.h.
 // Without a dimmer a vertical move this long ends the gesture (no tap); shorter stays a tap.
 static const int16_t kFillNoDimCancelPx = 40;
 // What the rim restore repaints: a band one pixel wider than the halo on each side.
@@ -173,16 +170,23 @@ struct UiFillShown {
   int16_t top;   // first filled row; kScreenH = no fill
   int16_t line;  // the 1 px level line while off; -1 = none
   bool drag;
-  int num;       // level number while dragging; -1 = none
+  int num;       // level number while dragging; -1 = none, kFillNumOff = "Off"
   bool token;
   char scene[49];
 };
 inline UiFillShown gFillShown{};
+static const int kFillNumOff = -2;  // UiFillShown::num: "Off" instead of the level (TIN-1518)
 // The face uiPaint last drew on Ready (true = Fill). A poll that changes the recipes can flip
 // the same page between Fill and the split face (uiFaceFlipTick).
 inline bool gFacePaintedFill = false;
 inline int gFillDragStartPct = 0;
-inline int16_t gFillDragAnchorY = 0;  // where the dim drag began: the level moves from here
+// A Fill dim drag (TIN-1519): the level under the finger (kFillDimOff in the off zone, TIN-1518),
+// the level the fill shows (it travels to the finger at kFillDimTravelPxPerS, then sticks to it;
+// 0 is empty), and when it last moved.
+inline int gFillDimTarget = 0;
+inline float gFillDimDrawn = 0;
+inline bool gFillDimStuck = false;
+inline uint32_t gFillDimStepUs = 0;
 inline bool gRefreshAt = false;
 inline unsigned long gRefreshAtMs = 0;
 inline unsigned long gTouchLastPtMs = 0;
@@ -926,15 +930,30 @@ inline void uiFillWant(UiFillShown *w) {
   if (dim && gBriKnown) {
     pct = uiClampPct(gBriPct);
   }
-  const int16_t h = (int16_t)((pct * kScreenH + 50) / 100);
+  int16_t h = (int16_t)((pct * kScreenH + 50) / 100);
+  // The off face's 1 px line marks the level the light comes back at.
+  bool lineKnown = dim && gBriKnown;
+  int16_t lineH = h;
+  w->drag = gDimDragging;
+  w->num = -1;
+  if (w->drag) {
+    // A Fill dim drag draws the level the fill has travelled to, not the finger's (TIN-1519); the
+    // large % follows it. Emptied in the off zone, it shows "Off" and the line at the level from
+    // before the drag, as the face will after the lift (TIN-1518).
+    h = (int16_t)lroundf(gFillDimDrawn * (float)kScreenH / 100.0f);
+    w->num = uiClampPct((int)lroundf(gFillDimDrawn));
+    if (gFillDimTarget == kFillDimOff && h <= 0) {
+      w->num = kFillNumOff;
+    }
+    lineKnown = dim && gFillDragSavedBriKnown;
+    lineH = (int16_t)((uiClampPct(gFillDragSavedBri) * kScreenH + 50) / 100);
+  }
   w->top = w->lit ? (int16_t)(kScreenH - h) : kScreenH;
   w->line = -1;
-  if (!w->lit && dim && gBriKnown) {
-    const int16_t y = (int16_t)(kScreenH - h);
+  if ((!w->lit || w->num == kFillNumOff) && lineKnown) {
+    const int16_t y = (int16_t)(kScreenH - lineH);
     w->line = y < 0 ? 0 : (y >= kScreenH ? (int16_t)(kScreenH - 1) : y);
   }
-  w->drag = gDimDragging;
-  w->num = w->drag ? uiClampPct(gBriPct) : -1;
   w->token = gConsoleAuthRejected;
   if (!w->lit) {
     pageCopyField(w->scene, sizeof(w->scene), "Off");
@@ -983,7 +1002,14 @@ inline constexpr UiFillElem uiFillTextElem(const DispFont &f, int16_t cy) {
 }
 static const UiFillElem kFillElemName = uiFillTextElem(kFontNameFill, kFillNameY);
 static const UiFillElem kFillElemScene = uiFillTextElem(kFontSceneFill, kFillSceneY);
-static const UiFillElem kFillElemNum = uiFillTextElem(kFontLevelFill, kFillNumY);
+// The level number, or "Off" in its place: the rows either can touch.
+static const UiFillElem kFillElemNum = {
+    uiFillTextElem(kFontLevelFill, kFillNumY).y0 < uiFillTextElem(kFontOffFill, kFillNumY).y0
+        ? uiFillTextElem(kFontLevelFill, kFillNumY).y0
+        : uiFillTextElem(kFontOffFill, kFillNumY).y0,
+    uiFillTextElem(kFontLevelFill, kFillNumY).y1 > uiFillTextElem(kFontOffFill, kFillNumY).y1
+        ? uiFillTextElem(kFontLevelFill, kFillNumY).y1
+        : uiFillTextElem(kFontOffFill, kFillNumY).y1};
 // The dots, or the "2/5" text that replaces them when they do not fit.
 static const UiFillElem kFillElemDots = {
     fontInkTop(kFontStatus, kDotsY) < kDotsY - 6 ? fontInkTop(kFontStatus, kDotsY) : (int16_t)(kDotsY - 6),
@@ -1112,6 +1138,8 @@ inline void uiFillDraw() {
     char buf[12];
     snprintf(buf, sizeof(buf), "%d%%", w.num);
     uiFillText(buf, kFillNumY, kFontLevelFill, t->ink, t->ink, w, 1);
+  } else if (draw[2] && w.drag && w.num == kFillNumOff) {
+    uiFillText("Off", kFillNumY, kFontOffFill, t->ink, t->ink, w, 1);
   }
   if (draw[3]) {
     CRUMB_STEP(STEP_FILL_DOTS);
@@ -1204,11 +1232,40 @@ inline void uiFillRimRestore(float s, float e) {
   }
 }
 
-inline void uiFillDimFromPoint(int16_t y) {
+// Moves the drawn fill toward the finger's level for the time since its last step, or keeps it
+// on the finger once it got there.
+inline void uiFillDimAdvance() {
+  const uint32_t nowUs = micros();
+  const uint32_t dtUs = nowUs - gFillDimStepUs;
+  gFillDimStepUs = nowUs;
+  if (gFillDimStuck) {
+    gFillDimDrawn = (float)gFillDimTarget;
+    return;
+  }
+#if DISPLAY_TIMING
+  const int16_t fromPx = (int16_t)lroundf(gFillDimDrawn * (float)kScreenH / 100.0f);
+#endif
+  gFillDimStuck = fillDimTravel(&gFillDimDrawn, gFillDimTarget, fillDimTravelLevels(dtUs, kScreenH));
+#if DISPLAY_TIMING
+  const int16_t toPx = (int16_t)lroundf(gFillDimDrawn * (float)kScreenH / 100.0f);
+  if (toPx != fromPx || gFillDimStuck) {
+    PERF_FILL_TRAVEL(dtUs, fromPx, toPx, (int16_t)((gFillDimTarget * kScreenH + 50) / 100), gFillDimStuck);
+  }
+#endif
+}
+
+// Where the finger is sets the level, or off (absolute, fill_dim.h); the drawn fill travels to it.
+inline void uiFillDimFromPoint(int16_t x, int16_t y) {
   uiIdleNoteTouch(millis());
-  const int pct =
-      uiClampPct(gFillDragStartPct + (int)lroundf((float)(gFillDragAnchorY - y) * 100.0f / (float)kScreenH));
-  gBriPct = pct;
+  gFillDimTarget = fillDimLevelAt(x, y, kScreenW, kScreenH);
+  uiFillDimAdvance();
+  if (gFillDimTarget == kFillDimOff) {
+    // The off zone: the lift turns the light off (uiFillDimOffRelease). Nothing else changes now,
+    // so the drag can still come back up.
+    uiFillDraw();
+    return;
+  }
+  gBriPct = gFillDimTarget;  // what the lift sends
   gBriKnown = true;
   gDimHavePct = true;
   if (!uiLightLit()) {  // dragging from off turns the light on
@@ -1227,8 +1284,8 @@ inline void uiFillDimFromPoint(int16_t y) {
 inline bool uiTrySwipe(int16_t x, int16_t y);
 inline bool uiFireEvent(const char *event);
 
-// A finger moving on a Fill page: vertical = dim (relative to where it started), horizontal =
-// page swipe. Without a dimmer a vertical drag does nothing (and is not a tap).
+// A finger moving on a Fill page: vertical = dim (the finger's height is the level, once armed),
+// horizontal = page swipe. Without a dimmer a vertical drag does nothing (and is not a tap).
 inline void uiFillMove(int16_t x, int16_t y) {
   CRUMB_STEP(STEP_FILL_MOVE);
   if (gSwipeDone) {
@@ -1279,12 +1336,16 @@ inline void uiFillMove(int16_t x, int16_t y) {
     uiFbTake(&gDragSnap);
     gFillDragStartLit = uiLightLit();
     gFillDragStartPct = uiLightLit() ? (gBriKnown ? uiClampPct(gBriPct) : 100) : 0;
+    // The fill starts where it is drawn now (empty when off) and travels to the finger.
+    gFillDimDrawn = (float)gFillDragStartPct;
+    gFillDimStuck = false;
+    gFillDimStepUs = micros();
+    PERF_FILL_TRAVEL_BEGIN();
     gTouchMode = TOUCH_RING;  // a dim drag: the lift sends the level, never a tap
     gUiPressed = false;
     gDimDragging = true;
     gDimHavePct = false;
-    gFillDragAnchorY = y;  // the level starts where it was: no jump by the threshold
-    uiFillDimFromPoint(y);
+    uiFillDimFromPoint(x, y);
     return;
   }
   if (horizontal) {
@@ -1789,9 +1850,20 @@ inline bool uiFireEvent(const char *event) {
   return true;
 }
 
+// While a Fill dim drag's fill is still travelling to the finger, it moves every loop pass, not
+// only when a touch report arrives (a still finger sends none).
+inline void uiFillDimTick() {
+  if (!gDimDragging || gFillDimStuck || !uiFillFace() || gScreenIdle) {
+    return;
+  }
+  uiFillDimAdvance();
+  uiFillDraw();
+}
+
 inline void uiTickMain(unsigned long now) {
   uiHueJobPoll();
   if (gDimDragging) {
+    uiFillDimTick();
     return;
   }
   if (gTapWaitDouble && !gTouchDown && !gTouchPend && !gSecondTap && (now - gTapWaitMs) >= kDoubleTapMs) {
@@ -1890,6 +1962,60 @@ inline bool uiDimPut(int pct) {
   gBriKnown = true;
   uiSetLightOn(true);
   return true;
+}
+
+// A Fill dim released in the off zone (TIN-1518). Started off: nothing is sent and the face goes
+// back to what it showed. Started on: only on: false goes to the page's dimmer set; the level
+// from before the drag stays, so the light comes back there (as after a tap off) and the off
+// face's line marks it. Like any command, a failure puts back the face from before the drag.
+inline void uiFillDimOffRelease() {
+  if (!gFillDragStartLit) {
+    gLightOn = gDragSnap.lightOn;
+    gLightOnKnown = gDragSnap.lightKnown;
+    gTapOn = gDragSnap.tapOn;
+    gTapOnKnown = gDragSnap.tapKnown;
+    gDblOn = gDragSnap.dblOn;
+    gDblOnKnown = gDragSnap.dblKnown;
+    gBriKnown = gDragSnap.briKnown;
+    gBriPct = gDragSnap.bri;
+    LOG("dim off: was off, nothing sent\n");
+    return;
+  }
+  gBriKnown = gFillDragSavedBriKnown;
+  gBriPct = gFillDragSavedBri;
+  if (gScreenIdle || gIdleWakeHold) {
+    return;
+  }
+  const Page *p = pagesActive();
+  if (!p || !uiHasDim()) {
+    return;
+  }
+  if (!hueJobArmDim(p->id, 0, true)) {
+    // Nothing was sent: put back what the face showed before the drag.
+    uiFbRestore(gDragSnap);
+    uiFlashError();
+    return;
+  }
+  uiFbArm(gDragSnap);
+  gRefreshAt = false;
+  // The face shows off at once; the touch end repaints it (as uiFireEvent does for a tap off).
+  const bool split = uiSplitTwoLights();
+  gLightOn = false;
+  gLightOnKnown = true;
+  gLightStateMs = millis();
+  if (split) {
+    gTapOn = false;
+    gTapOnKnown = true;
+    gTapStateMs = gLightStateMs;
+    gDblOn = false;
+    gDblOnKnown = true;
+    gDblStateMs = gLightStateMs;
+  } else {
+    pagesSetLastSceneRid("");  // as an off recipe does: no scene is on now
+  }
+  gSceneHave = false;
+  gSceneName[0] = 0;
+  LOG("dim off\n");
 }
 
 inline void uiDimFromPoint(int16_t x, int16_t y) {
@@ -2001,14 +2127,15 @@ inline void uiTouchEnd(unsigned long now) {
     uiTouchLog(now);
     return;
   }
-  // A Fill dim that ended fast, barely moved and at its starting level was a tap: nothing is
-  // sent, and a double tap whose second touch it was still fires. A dim started as the second
-  // touch of a double tap never qualifies: it only starts after kFillDimStartSecondPx of
-  // vertical travel (a real drag), and the level moves from where the dim started, so ending
-  // back near the touch start always changes the level.
+  // A Fill dim that ended fast and barely moved was a tap: nothing is sent, and a double tap
+  // whose second touch it was still fires. A dim started as the second touch of a double tap
+  // never qualifies: it only starts after kFillDimStartSecondPx of vertical travel (a real
+  // drag), past the 2 * kFillDimStartPx limit. The level is absolute (TIN-1519), so the level
+  // under the finger says nothing about a tap and is not checked: the jitter of a tap that armed
+  // a dim lands anywhere on the level scale.
   if (gDimDragging && uiFillFace() && gFillDragStartLit && (now - gTouchDownMs) < kFillDimTapMs &&
       gFillDragMaxDy < 2 * kFillDimStartPx && abs(gTouchY - gTouchStartY) < kFillDimStartPx &&
-      abs(gTouchX - gTouchStartX) < kFillDimStartPx && uiClampPct(gBriPct) == gFillDragStartPct) {
+      abs(gTouchX - gTouchStartX) < kFillDimStartPx) {
     gDimDragging = false;
     gDimHavePct = false;
     gBriKnown = gFillDragSavedBriKnown;  // exactly the level state before the drag
@@ -2019,10 +2146,20 @@ inline void uiTouchEnd(unsigned long now) {
     LOG("fill dim taken back as a tap\n");
   }
   if (gDimDragging) {
-    if (gBriKnown) {
-      uiDimPut(gBriPct);
+    if (uiFillFace() && !gFillDimStuck) {
+      // Lifted before the fill reached the finger: the finger's level is sent and the fill
+      // jumps to it (the repaint below no longer draws the travelling level).
+      PERF_FILL_TRAVEL_CUT();
+      gFillDimStuck = true;
     }
-    LOG("dim %d%%\n", gBriPct);
+    if (uiFillFace() && gFillDimTarget == kFillDimOff) {
+      uiFillDimOffRelease();
+    } else {
+      if (gBriKnown) {
+        uiDimPut(gBriPct);
+      }
+      LOG("dim %d%%\n", gBriPct);
+    }
     if (gTouchMode == TOUCH_RING && !uiFillFace()) {
       gTouchGesture = "ring dim";
     }
@@ -2376,7 +2513,7 @@ inline void uiPollTouch(unsigned long now) {
     if (gDimDragging) {
       if (uiFillFace()) {
         PERF_INPUT("fill drag");
-        uiFillDimFromPoint(y);
+        uiFillDimFromPoint(x, y);
       } else {
         PERF_INPUT("ring drag");
         uiDimFromPoint(x, y);

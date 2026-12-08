@@ -4,6 +4,12 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.10.0 — 2026-12-08
+
+- On the Fill look, the height of your finger is now the brightness: near the top is full brightness, near the bottom is the lowest, so one slide takes the light to 100% or 1% from wherever you start, also away from the middle of the circle. When you start to slide, the fill quickly catches up with your finger, then follows it.
+- On the Fill look, sliding all the way down to the bottom edge of the circle and letting go turns the light off; "Off" shows while your finger is there, and moving back up in the same slide brings the light back. Just above the edge, the light stays on at its lowest. A tap turns it back on at the brightness it had before.
+- On a page whose dimmer controls a whole room or zone, dimming while its lights are off now turns them on at the brightness you chose. Before, the brightness showed for a moment and then the page went back to off.
+
 ### 0.9.0 — 2026-12-08
 
 - All text on the screen uses a new, smoother typeface: page names, scenes, the brightness number while you dim, and the screens shown while the switch connects, updates or reports a problem. On the Fill look, page names are larger.

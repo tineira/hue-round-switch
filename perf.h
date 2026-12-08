@@ -215,6 +215,36 @@ inline void perfLoopEnd(uint32_t startUs) {
   gPerfDrawSumUs = 0;
 }
 
+// Fill dim travel (TIN-1519): on arming, the drawn fill moves to the finger's level at a fixed
+// speed. One line per frame that moved it (time since the last step, the step, where the fill
+// and the finger are, in pixels of fill height), then the frame count and total time when it
+// arrives, or when the lift cuts it short. The commit's flush line follows each step, so the
+// board log gives the frame rate and the step per frame.
+inline uint32_t gPerfTravelStartUs = 0;
+inline uint16_t gPerfTravelFrames = 0;
+
+inline void perfFillTravelBegin() {
+  gPerfTravelStartUs = micros();
+  gPerfTravelFrames = 0;
+}
+
+inline void perfFillTravel(uint32_t dtUs, int16_t fromPx, int16_t toPx, int16_t fingerPx, bool arrived) {
+  gPerfTravelFrames++;
+  perfPrintf("[disp] fill travel dt %lu.%02lu ms step %d px (%d -> %d, finger %d)\n", (unsigned long)(dtUs / 1000),
+             (unsigned long)((dtUs % 1000) / 10), (int)(toPx - fromPx), (int)fromPx, (int)toPx, (int)fingerPx);
+  if (arrived) {
+    const uint32_t us = micros() - gPerfTravelStartUs;
+    perfPrintf("[disp] fill travel arrived: %u frames in %lu.%02lu ms\n", (unsigned)gPerfTravelFrames,
+               (unsigned long)(us / 1000), (unsigned long)((us % 1000) / 10));
+  }
+}
+
+inline void perfFillTravelCut() {
+  const uint32_t us = micros() - gPerfTravelStartUs;
+  perfPrintf("[disp] fill travel cut by the lift: %u frames in %lu.%02lu ms\n", (unsigned)gPerfTravelFrames,
+             (unsigned long)(us / 1000), (unsigned long)((us % 1000) / 10));
+}
+
 #define PERF_CAT2(a, b) a##b
 #define PERF_CAT(a, b) PERF_CAT2(a, b)
 #define PERF_SCOPE(name) PerfScope PERF_CAT(perfScope_, __LINE__)(name)
@@ -228,6 +258,9 @@ inline void perfLoopEnd(uint32_t startUs) {
 #define PERF_LOOP_END() perfLoopEnd(perfLoopStartUs_)
 #define PERF_FLUSH(px, rects, tiles, us) perfFlush(px, rects, tiles, us)
 #define PERF_TOUCH_TIMER() PerfTouchTimer perfTouchTimer_
+#define PERF_FILL_TRAVEL_BEGIN() perfFillTravelBegin()
+#define PERF_FILL_TRAVEL(dtUs, fromPx, toPx, fingerPx, arrived) perfFillTravel(dtUs, fromPx, toPx, fingerPx, arrived)
+#define PERF_FILL_TRAVEL_CUT() perfFillTravelCut()
 #define PERF_TOUCH_READ(n, ok) (gPerfTouchReads++, gPerfTouchShort += (n) < 5, gPerfTouchBad += (n) >= 5 && !(ok))
 
 #else
@@ -243,6 +276,9 @@ inline void perfLoopEnd(uint32_t startUs) {
 #define PERF_LOOP_END() ((void)0)
 #define PERF_FLUSH(px, rects, tiles, us) ((void)0)
 #define PERF_TOUCH_READ(n, ok) ((void)0)
+#define PERF_FILL_TRAVEL_BEGIN() ((void)0)
+#define PERF_FILL_TRAVEL(dtUs, fromPx, toPx, fingerPx, arrived) ((void)0)
+#define PERF_FILL_TRAVEL_CUT() ((void)0)
 #define PERF_TOUCH_TIMER() ((void)0)
 
 #endif

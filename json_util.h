@@ -455,6 +455,30 @@ inline bool jsonHueBrightness(const char *json, int *pct) {
   return true;
 }
 
+// Body of a brightness PUT, level held to 1–100. turnOn adds on.on=true: the Bridge stores a
+// brightness sent to a light or group that is off, but leaves it off.
+inline void hueDimPayload(char *out, size_t outSz, int pct, bool turnOn) {
+  if (!out || outSz == 0) {
+    return;
+  }
+  if (pct < 1) {
+    pct = 1;
+  }
+  if (pct > 100) {
+    pct = 100;
+  }
+  if (turnOn) {
+    snprintf(out, outSz, "{\"on\":{\"on\":true},\"dimming\":{\"brightness\":%d}}", pct);
+  } else {
+    snprintf(out, outSz, "{\"dimming\":{\"brightness\":%d}}", pct);
+  }
+}
+
+// Whether a dim sent to a grouped_light must also turn it on. A group reads on while any of
+// its lights is on, and then the dim must leave the off ones off. If the state could not be
+// read, nothing is turned on.
+inline bool hueDimGroupTurnsOn(bool stateRead, bool groupOn) { return stateRead && !groupOn; }
+
 // Rid whose paired rtype matches (e.g. grouped_light in services[]).
 inline bool jsonFindRidByRtype(const char *json, const char *rtype, char *out, size_t outSz) {
   if (!json || !rtype || !out || outSz < 2) {
