@@ -6,6 +6,7 @@
 #include "hue_job.h"
 #include "pages.h"
 #include "recipes.h"
+#include "text_style.h"
 #include "touch.h"
 
 // English copy. Ready does not teach gestures.
@@ -41,8 +42,6 @@ static const int16_t kRingOuter = 118;
 static const int16_t kRingInner = 104;
 static const float kLevelStartDeg = 135.0f;
 static const float kLevelSpanDeg = 270.0f;
-static const int16_t kNameY = 92;
-static const int16_t kSceneY = 114;
 static const int16_t kDotsY = 197;
 // Counted from the detected lift. The lift is now seen ~30 ms after the finger leaves
 // (was 80-400 ms), so the window grew to keep slow double taps reaching it.
@@ -111,10 +110,6 @@ static const int16_t kRimThinInner = 116;
 static const int16_t kRimThinHaloOuter = 118;
 static const int16_t kRimThinHaloInner = 115;
 // Fill face (TIN-1507): the light fills the glass from the bottom up to its level.
-static const int16_t kFillNameY = 104;
-static const int16_t kFillSceneY = 126;
-static const int16_t kFillNumY = 154;
-static const uint8_t kFillNumSize = 4;
 static const int16_t kFillTextR = 116;     // text budget: the chord at this radius
 // Vertical travel before a Fill touch becomes a dim drag. The CHSC6X steps ~1.9 px, so a
 // still finger jitters several pixels: below this a touch stays a tap. The second touch of a
@@ -907,7 +902,7 @@ inline void uiDrawPageDotsCols(uint16_t on, uint16_t idle) {
   if (width() > budget || budget < 8) {
     char buf[8];
     snprintf(buf, sizeof(buf), "%u/%u", gPageIndex + 1, n);
-    displayTextCenter(buf, y, 1, idle);
+    displayTextCenter(buf, y, kFontStatus, idle);
     return;
   }
   const int total = width();
@@ -958,33 +953,41 @@ inline uint16_t uiFillRowCol(const PageTheme *t, const UiFillShown &w, int16_t y
 }
 
 // Text whose glyphs take one colour over the background and another over the fill. When the
-// fill edge crosses the text, it is drawn in the fill colour and then again, clipped above the
-// edge, in the background colour.
-inline void uiFillText(const char *s, int16_t cy, uint8_t size, uint16_t overBg, uint16_t overFill,
+// fill edge crosses the text, the rows from the edge down are drawn in the fill colour and the
+// rows above it in the background colour; each glyph pixel is blended over what is under it.
+inline void uiFillText(const char *s, int16_t cy, const DispFont &f, uint16_t overBg, uint16_t overFill,
                        const UiFillShown &w, uint8_t minChars) {
   const int16_t budget = uiDiscChord(cy, kFillTextR) - 24;
-  const int16_t half = (int16_t)(4 * size + 2);
-  if (!w.lit || w.top > cy + half) {
-    displayTextEllipsis(s, cy, size, overBg, budget, minChars);
+  if (!w.lit || w.top > fontInkBottom(f, cy)) {
+    displayTextEllipsis(s, cy, f, overBg, budget, minChars);
     return;
   }
-  displayTextEllipsis(s, cy, size, overFill, budget, minChars);
-  if (w.top > cy - half) {
-    dispTextClipBottom(w.top - 1);
-    displayTextEllipsis(s, cy, size, overBg, budget, minChars);
-    dispTextClipReset();
+  if (w.top <= fontInkTop(f, cy)) {
+    displayTextEllipsis(s, cy, f, overFill, budget, minChars);
+    return;
   }
+  dispTextClipRows(w.top, kScreenH - 1);
+  displayTextEllipsis(s, cy, f, overFill, budget, minChars);
+  dispTextClipRows(0, (int16_t)(w.top - 1));
+  displayTextEllipsis(s, cy, f, overBg, budget, minChars);
+  dispTextClipReset();
 }
 
 struct UiFillElem {
   int16_t y0, y1;
 };
 
-// Row ranges the Fill elements can touch (generous: the text is centred on its y).
-static const UiFillElem kFillElemName = {kFillNameY - 10, kFillNameY + 10};
-static const UiFillElem kFillElemScene = {kFillSceneY - 6, kFillSceneY + 6};
-static const UiFillElem kFillElemNum = {kFillNumY - 18, kFillNumY + 18};
-static const UiFillElem kFillElemDots = {kDotsY - 6, kDotsY + 6};
+// Row ranges the Fill elements can touch: a text's from its font's tallest and deepest glyph.
+inline constexpr UiFillElem uiFillTextElem(const DispFont &f, int16_t cy) {
+  return {fontInkTop(f, cy), fontInkBottom(f, cy)};
+}
+static const UiFillElem kFillElemName = uiFillTextElem(kFontNameFill, kFillNameY);
+static const UiFillElem kFillElemScene = uiFillTextElem(kFontSceneFill, kFillSceneY);
+static const UiFillElem kFillElemNum = uiFillTextElem(kFontLevelFill, kFillNumY);
+// The dots, or the "2/5" text that replaces them when they do not fit.
+static const UiFillElem kFillElemDots = {
+    fontInkTop(kFontStatus, kDotsY) < kDotsY - 6 ? fontInkTop(kFontStatus, kDotsY) : (int16_t)(kDotsY - 6),
+    fontInkBottom(kFontStatus, kDotsY) > kDotsY + 6 ? fontInkBottom(kFontStatus, kDotsY) : (int16_t)(kDotsY + 6)};
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
 
 // Draws the Fill face, repainting only the rows that changed since the last draw: the band
@@ -1050,13 +1053,18 @@ inline void uiFillDraw() {
       mark(kFillElemToken.y0, kFillElemToken.y1);
     }
   }
-  // An element touched anywhere is repainted whole (the ranges do not overlap: one pass).
+  // An element touched anywhere is repainted whole. Ranges may overlap (the scene and the
+  // level number do; text sizes are tuned in text_style.h), so repeat until nothing new is hit.
   const UiFillElem *elems[] = {&kFillElemName, &kFillElemScene, &kFillElemNum, &kFillElemDots, &kFillElemToken};
-  bool draw[5];
-  for (int i = 0; i < 5; i++) {
-    draw[i] = marked(*elems[i]);
-    if (draw[i]) {
-      mark(elems[i]->y0, elems[i]->y1);
+  bool draw[5] = {false, false, false, false, false};
+  for (bool grew = true; grew;) {
+    grew = false;
+    for (int i = 0; i < 5; i++) {
+      if (!draw[i] && marked(*elems[i])) {
+        draw[i] = true;
+        mark(elems[i]->y0, elems[i]->y1);
+        grew = true;
+      }
     }
   }
   bool any = false;
@@ -1095,15 +1103,15 @@ inline void uiFillDraw() {
     const char *name = p && p->name[0] ? p->name : "Page";
     const uint16_t overBg = w.drag ? colorMix565(t->ink, t->bg, 45) : t->ink;
     const uint16_t overFill = w.drag ? colorMix565(t->ink, t->fillOn, 45) : t->ink;
-    uiFillText(name, kFillNameY, 2, overBg, overFill, w, 1);
+    uiFillText(name, kFillNameY, kFontNameFill, overBg, overFill, w, 1);
   }
   if (draw[1] && !w.drag && w.scene[0]) {
-    uiFillText(w.scene, kFillSceneY, 1, t->mute, t->ink, w, 3);
+    uiFillText(w.scene, kFillSceneY, kFontSceneFill, t->mute, t->ink, w, 3);
   }
   if (draw[2] && w.drag && w.num >= 0) {
     char buf[12];
     snprintf(buf, sizeof(buf), "%d%%", w.num);
-    uiFillText(buf, kFillNumY, kFillNumSize, t->ink, t->ink, w, 1);
+    uiFillText(buf, kFillNumY, kFontLevelFill, t->ink, t->ink, w, 1);
   }
   if (draw[3]) {
     CRUMB_STEP(STEP_FILL_DOTS);
@@ -1336,11 +1344,11 @@ inline void uiDrawReadyFace() {
   const Page *p = pagesActive();
   const char *name = p && p->name[0] ? p->name : "Page";
   const int16_t nameBudget = uiDiscChord(kNameY, kBtnRadius) - 16;
-  displayTextEllipsis(name, kNameY, 2, uiInkCol(t), nameBudget, 1);
+  displayTextEllipsis(name, kNameY, kFontNameClassic, uiInkCol(t), nameBudget, 1);
 
   if (!split && gSceneHave && gSceneName[0] && lit) {
     const int16_t sceneBudget = uiDiscChord(kSceneY, kBtnRadius) - 16;
-    displayTextEllipsis(gSceneName, kSceneY, 1, uiSceneCol(t), sceneBudget, 8);
+    displayTextEllipsis(gSceneName, kSceneY, kFontSceneClassic, uiSceneCol(t), sceneBudget, 8);
   }
   uiDrawPageDots(t);
   // Console token rejected: a quiet marker; the switch keeps working from NVS.
@@ -1426,25 +1434,25 @@ inline void uiPaint() {
 #ifndef FIRMWARE_VERSION
 #define FIRMWARE_VERSION "?"
 #endif
-    displayTextCenter("Round", 92, 1, t->mute);
-    displayTextCenter(FIRMWARE_VERSION, 120, 2, t->ink);
+    displayTextCenter("Round", 92, kFontStatus, t->mute);
+    displayTextCenter(FIRMWARE_VERSION, 120, kFontStatusLarge, t->ink);
   } else if (gUi == UI_WIFI) {
-    displayTextCenter(line, 148, 1, t->ink);
-    displayTextCenter(FIRMWARE_VERSION, 176, 1, t->mute);
+    displayTextCenter(line, 148, kFontStatus, t->ink);
+    displayTextCenter(FIRMWARE_VERSION, 176, kFontStatus, t->mute);
   } else if (gUi != UI_READY && gUi != UI_EMPTY) {
-    displayTextCenter(line, 148, 1, t->ink);
+    displayTextCenter(line, 148, kFontStatus, t->ink);
   }
 
   if (gUi == UI_WIFI_FAIL) {
-    displayTextCenter("Plug the antenna", 168, 1, t->mute);
+    displayTextCenter("Plug the antenna", 168, kFontStatus, t->mute);
   } else if (gUi == UI_LOADING) {
-    displayTextCenter("Connecting", 166, 1, t->mute);
+    displayTextCenter("Connecting", 166, kFontStatus, t->mute);
   } else if (gUi == UI_PAIRING) {
-    displayTextCenter("on the Hue Bridge", 166, 1, t->mute);
+    displayTextCenter("on the Hue Bridge", 166, kFontStatus, t->mute);
   } else if (gUi == UI_NO_BRIDGE) {
-    displayTextCenter("same LAN as Bridge", 166, 1, t->mute);
+    displayTextCenter("same LAN as Bridge", 166, kFontStatus, t->mute);
   } else if (gUi == UI_TOKEN) {
-    displayTextCenter("Set a new one in Setup", 166, 1, t->mute);
+    displayTextCenter("Set a new one in Setup", 166, kFontStatus, t->mute);
   }
 
   if (gUi == UI_READY) {

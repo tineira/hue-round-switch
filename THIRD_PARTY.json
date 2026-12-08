@@ -16,5 +16,11 @@
     "version": "1.6.8",
     "license": "BSD-2-Clause",
     "url": "https://github.com/moononournation/Arduino_GFX/blob/v1.6.8/license.txt"
+  },
+  {
+    "name": "Figtree",
+    "version": "2.001",
+    "license": "OFL-1.1",
+    "url": "https://github.com/erikdkennedy/figtree/blob/032dfa7fe219ef3a02890d6d3add84eacc9aebfe/OFL.txt"
   }
 ]
