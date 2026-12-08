@@ -4,6 +4,12 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.7.0 — 2026-12-07
+
+- The screen responds much faster: changing page takes about a fifth of the time it took before, and the button and ring follow your finger right away.
+- Each change now appears all at once. The screen no longer flashes black and builds up piece by piece when you change page, tap or wake it.
+- When the screen wakes up, it lights up with the page already drawn instead of showing it being drawn.
+
 ### 0.6.5 — 2026-10-01
 
 - Page and scene names on the circle now keep ñ, accents, ü, ç, ¿ and ¡: "Niños" and "Canción" show as written instead of "Ninos" and "Cancion". Capital Á, Í, Ó and Ú still show as the plain capital ("Ángel" shows as "Angel"). Names saved before this update keep their plain letters until the next time you save the switch's pages in the console.
