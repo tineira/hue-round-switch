@@ -196,7 +196,7 @@ inline bool dispDmaSendRect(uint16_t *fb, int x, int y, int w, int h) {
     gDispDmaCrcChecks++;
     if (crcDma != dispCrcRectFromCanvas(0, fb, x, y, w, h)) {
       gDispDmaCrcBad++;
-      Serial.printf("[disp] dma crc mismatch on %dx%d at %d,%d\n", w, h, x, y);
+      perfPrintf("[disp] dma crc mismatch on %dx%d at %d,%d\n", w, h, x, y);
     }
   }
 #endif

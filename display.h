@@ -7,6 +7,7 @@
 #include "esp_memory_utils.h"
 #include "json_util.h"
 #include "perf.h"
+#include "crumb.h"
 
 // Round Display for XIAO: GC9A01 240×240. Seeed pins (no global User_Setup).
 //
@@ -272,6 +273,7 @@ inline void dispCommit() {
   for (int ty = 0; ty < kDispTiles; ty++) {
     uint32_t m = (force ? 0xFFFFFFFFu : gDispDirty[ty]) & gDispVisible[ty];
     uint32_t hashes[kDispTiles];
+    CRUMB_STEP(STEP_COMMIT_HASH);
     if (m) {
       dispHashTileRow(fb, ty, m, hashes);
     }
@@ -306,6 +308,7 @@ inline void dispCommit() {
     }
   }
   uint32_t px = 0, rects = 0;
+  CRUMB_STEP(STEP_COMMIT_SEND);
   gPanel->startWrite();
   int ty = 0;
   while (ty < kDispTiles && gDisplayOk) {  // gDisplayOk drops only if the SPI bus got stuck
@@ -359,7 +362,7 @@ inline void dispCommit() {
   PERF_FLUSH(px, rects, tilesChecked, micros() - t0);
 #if DISPLAY_TIMING && DISPLAY_DMA
   if (gDispDmaBufs) {
-    Serial.printf("[disp]   dma %lu buffers, cpu waited %lu us for the wire, crc checks %lu, bad %lu\n",
+    perfPrintf("[disp]   dma %lu buffers, cpu waited %lu us for the wire, crc checks %lu, bad %lu\n",
                   (unsigned long)gDispDmaBufs, (unsigned long)gDispDmaWaitUs, (unsigned long)gDispDmaCrcChecks,
                   (unsigned long)gDispDmaCrcBad);
   }

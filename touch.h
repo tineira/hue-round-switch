@@ -86,7 +86,8 @@ inline bool touchReadXY(int16_t *x, int16_t *y) {
   if (!x || !y) {
     return false;
   }
-  PERF_SCOPE("touch read (i2c)");
+  CRUMB_STEP(STEP_TOUCH_READ);
+  PERF_TOUCH_TIMER();  // summed in the 5 s [touch] line
   const uint8_t n = Wire.requestFrom((int)gTouchAddr, 5);
   if (n < 5) {
     PERF_TOUCH_READ(n, false);

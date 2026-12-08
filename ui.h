@@ -52,6 +52,10 @@ static const unsigned long kDoubleTapMs = 400;
 // point. A fast double tap is then two touches, not one long press.
 static const unsigned long kTouchLiftMs = 30;
 static const unsigned long kTouchRearmMs = 15;
+// A touch that starts this soon after a double tap fired is the same finger (the chip let INT
+// go high for a moment), not a third tap: it is ignored until a real lift. Without this, the
+// split touch became a tap whose toggle followed the double tap's scene and turned it off.
+static const unsigned long kTouchAfterDoubleMs = 120;
 // A touch that stays down with no movement this long is taken as a stuck report (INT
 // held low, the chip repeating its last point), not a finger. No gesture here needs a
 // still finger for more than a few seconds: tap and double tap fire on lift, a swipe
@@ -165,6 +169,12 @@ inline bool gRefreshAt = false;
 inline unsigned long gRefreshAtMs = 0;
 inline unsigned long gTouchLastPtMs = 0;
 inline unsigned long gTouchIrqLowMs = 0;
+// INT seen high since this time (first high sample after a low one). A lift needs INT high
+// over kTouchLiftMs between two samples, so one high sample after a slow loop pass is not a lift.
+inline bool gTouchIrqHigh = false;
+inline unsigned long gTouchIrqHighMs = 0;
+inline uint8_t gTouchNoPtPasses = 0;  // loop passes in a row without a point
+inline unsigned long gTouchAfterDoubleUntil = 0;
 inline unsigned long gTouchIgnoreUntil = 0;
 inline unsigned long gTouchStillSinceMs = 0;  // Last touch start or movement
 inline bool gTouchStuck = false;  // Ended by kTouchStuckMs; ignore touch until INT goes high
@@ -322,6 +332,7 @@ inline void uiDrawLevel() {
   if (!gDisplayOk || gUi != UI_READY || !uiHasDim()) {
     return;
   }
+  CRUMB_STEP(STEP_LEVEL);
   PERF_SCOPE("level");
   gRimDirty = true;
   const PageTheme *t = uiTheme();
@@ -602,6 +613,7 @@ inline void uiLevelArcInWin(float a, float b, float s, float e, uint16_t color) 
 inline void uiFillRimRestore(float s, float e);
 
 inline void uiRimRestore(float s, float e) {
+  CRUMB_STEP(STEP_RIM_RESTORE);
   if (uiFillFace()) {
     uiFillRimRestore(s, e);
     return;
@@ -643,6 +655,7 @@ inline float uiCometHead(unsigned long now) {
 // The comet with its head at `head`: halo first, then the core in five steps that fade
 // from the full colour at the head to mostly halo at the tail.
 inline void uiDrawComet(float head) {
+  CRUMB_STEP(STEP_COMET_DRAW);
   uint16_t core, halo;
   uiCometColors(uiTheme(), &core, &halo);
   const float tail = head - kCometSpanDeg;
@@ -731,6 +744,7 @@ inline void uiFbCancel() {
 // Once per loop pass, after everything else drew: start, move, redraw or end the overlay.
 // Redrawn whenever the face drew under it (gRimDirty), so it always ends up on top.
 inline void uiRimTick(unsigned long now) {
+  CRUMB_STEP(STEP_RIM_TICK);
   if (gFbPending && (now - gFbSinceMs) >= kCometMaxMs) {
     gFbPending = false;
     if (gRimMode == RIM_COMET) {
@@ -904,6 +918,7 @@ inline void uiFillDraw() {
     return;
   }
   PERF_SCOPE("fill face");
+  CRUMB_STEP(STEP_FILL_DRAW);
   const PageTheme *t = uiTheme();
   static UiFillShown w;
   uiFillWant(&w);
@@ -967,6 +982,7 @@ inline void uiFillDraw() {
     }
   }
   bool any = false;
+  CRUMB_STEP(STEP_FILL_ROWS);
   for (int y = 0; y < kScreenH;) {
     if (!rows[y]) {
       y++;
@@ -995,6 +1011,7 @@ inline void uiFillDraw() {
     return;
   }
   gRimDirty = true;
+  CRUMB_STEP(STEP_FILL_TEXT);
   if (draw[0]) {
     const Page *p = pagesActive();
     const char *name = p && p->name[0] ? p->name : "Page";
@@ -1011,6 +1028,7 @@ inline void uiFillDraw() {
     uiFillText(buf, kFillNumY, kFillNumSize, t->ink, t->ink, w, 1);
   }
   if (draw[3]) {
+    CRUMB_STEP(STEP_FILL_DOTS);
     const uint16_t under = uiFillRowCol(t, w, kDotsY);
     uiDrawPageDotsCols(t->ink, colorMix565(t->ink, under, 42));
   }
@@ -1085,6 +1103,7 @@ inline void uiFillRimRestoreSector(float s, float len, bool full) {
 }
 
 inline void uiFillRimRestore(float s, float e) {
+  CRUMB_STEP(STEP_FILL_RIM_RESTORE);
   const float len = e - s;
   if (len >= 359.9f) {
     uiFillRimRestoreSector(0, 360.0f, true);
@@ -1125,6 +1144,7 @@ inline bool uiFireEvent(const char *event);
 // A finger moving on a Fill page: vertical = dim (relative to where it started), horizontal =
 // page swipe. Without a dimmer a vertical drag does nothing (and is not a tap).
 inline void uiFillMove(int16_t x, int16_t y) {
+  CRUMB_STEP(STEP_FILL_MOVE);
   if (gSwipeDone) {
     return;
   }
@@ -1138,8 +1158,10 @@ inline void uiFillMove(int16_t x, int16_t y) {
   const bool horizontal = 2 * ax > 3 * ay;
   if (!uiHasDim()) {
     if (vertical && ay >= kFillNoDimCancelPx) {
-      gSwipeDone = true;  // ends the gesture: no tap on lift, no page change
+      // Ends the gesture: no tap on lift, no page change, and a waiting first tap is dropped.
+      gSwipeDone = true;
       gSecondTap = false;
+      gTapWaitDouble = false;
       return;
     }
   } else if (vertical && ay >= (gSecondTap ? kFillDimStartSecondPx : kFillDimStartPx)) {
@@ -1159,6 +1181,14 @@ inline void uiFillMove(int16_t x, int16_t y) {
   }
   if (horizontal) {
     uiTrySwipe(x, y);  // still needs kSwipeMinPx along x
+    return;
+  }
+  // A slanted drag that locks neither axis and goes far is not a tap either: end the gesture
+  // without a tap, and drop a waiting first tap.
+  if (!vertical && (ax >= kSwipeMinPx || ay >= kSwipeMinPx)) {
+    gSwipeDone = true;
+    gSecondTap = false;
+    gTapWaitDouble = false;
   }
 }
 
@@ -1170,6 +1200,7 @@ inline void uiDrawReadyFace() {
     uiFillDraw();
     return;
   }
+  CRUMB_STEP(STEP_FACE);
   PERF_SCOPE("face");
   gRimDirty = true;
   const PageTheme *t = uiTheme();
@@ -1224,6 +1255,7 @@ inline void uiPaint() {
     return;
   }
 
+  CRUMB_STEP(STEP_PAINT);
   PERF_SCOPE(uiScreenName(gUi));
   const unsigned long now = millis();
   const PageTheme *t = uiTheme();
@@ -1535,6 +1567,7 @@ inline void uiApplyRefresh(const HueJobResult &r) {
 }
 
 inline void uiHueJobPoll() {
+  CRUMB_STEP(STEP_HUE_RESULTS);
   HueJobResult r;
   while (hueJobTakeResult(&r)) {
     if (r.kind == HUE_JOB_REFRESH) {
@@ -1811,6 +1844,7 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
 }
 
 inline void uiTouchEnd(unsigned long now) {
+  gTouchNoPtPasses = 0;
   PERF_REARM_EDGE();
   PERF_INPUT("lift");
   uiIdleNoteTouch(now);
@@ -1851,6 +1885,7 @@ inline void uiTouchEnd(unsigned long now) {
       gTapWaitDouble = false;
       uiFireEvent("double_click");
       fired = true;
+      gTouchAfterDoubleUntil = now + kTouchAfterDoubleMs;
     } else if (uiPageHasDouble()) {
       gTapWaitDouble = true;
       gTapWaitMs = now;
@@ -1888,6 +1923,10 @@ inline void uiPollTouch(unsigned long now) {
   const bool irq = touchIrqPressed();
   if (irq) {
     gTouchIrqLowMs = now;
+    gTouchIrqHigh = false;
+  } else if (!gTouchIrqHigh) {
+    gTouchIrqHigh = true;
+    gTouchIrqHighMs = now;
   }
   if (gTouchStuck) {
     // After a stuck touch, only a real lift (INT high) re-arms the glass. Otherwise
@@ -1926,12 +1965,13 @@ inline void uiPollTouch(unsigned long now) {
   }
 
   if (gTouchDown) {
-    if (!irq && (now - gTouchIrqLowMs) >= kTouchLiftMs) {
+    if (!irq && gTouchIrqHigh && (now - gTouchIrqHighMs) >= kTouchLiftMs) {
       LOG("lift int-high %lums\n", now - gTouchIrqLowMs);
       uiTouchEnd(now);
       return;
     }
-    if (!hasPt && (now - gTouchLastPtMs) >= 80) {
+    gTouchNoPtPasses = hasPt ? 0 : (uint8_t)(gTouchNoPtPasses < 255 ? gTouchNoPtPasses + 1 : 255);
+    if (!hasPt && gTouchNoPtPasses >= 2 && (now - gTouchLastPtMs) >= 80) {
       LOG("lift no-point %lums\n", now - gTouchLastPtMs);
       uiTouchEnd(now);
       return;
@@ -1944,6 +1984,11 @@ inline void uiPollTouch(unsigned long now) {
 
   if (!gTouchDown) {
     if (!irq || !hasPt || now < gTouchIgnoreUntil) {
+      return;
+    }
+    if ((long)(gTouchAfterDoubleUntil - now) > 0) {
+      LOGLN("touch right after a double tap: ignored until lift");
+      gTouchStuck = true;  // re-armed by the next INT high, like a stuck report
       return;
     }
     // With a dimmer the ring starts right outside the button; without one the button

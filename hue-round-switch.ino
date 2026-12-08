@@ -79,6 +79,7 @@ void setup() {
 
   LOGLN("hue-round-switch");
   LOG("firmware %s\n", FIRMWARE_VERSION);
+  crumbBoot();
 
   consoleLoadNvs();
   otaBootCheck();
@@ -119,6 +120,7 @@ void setup() {
   uiPaint();
   dispCommit();
   LOGLN("tap/double = recipe. swipe = page. ring = dim. BOOT hold 3s = re-pair.");
+  loopWdtBegin();  // last: setup's own waits (USB pump, panel init) are not watched
 }
 
 static void gestureDrop() {
@@ -253,8 +255,12 @@ static void tokenMarkTick() {
 
 void loop() {
   PERF_LOOP_START();
+  gCrumb.pass++;
+  CRUMB(CRUMB_LOOP_START);
   const unsigned long now = millis();
+  CRUMB(CRUMB_USB);
   usbPoll();
+  CRUMB(CRUMB_BOOT_BUTTON);
   bootPoll(now);
   if (gBootPairWant) {
     gBootPairWant = false;
@@ -262,22 +268,33 @@ void loop() {
       huePairRequest();
     }
   }
+  CRUMB(CRUMB_WIFI);
   wifiTick(now);
+  CRUMB(CRUMB_HUE_BIND);
   hueBindTick();
+  CRUMB(CRUMB_CONSOLE);
   if (gWifiWasUp) {
     consolePollTick(now);
   } else {
     consoleApplyConfigIfReady();
   }
+  CRUMB(CRUMB_PAGES_FLUSH);
   pagesFlushLazy(false);
+  CRUMB(CRUMB_OTA);
   otaLoopTick(now);
+  CRUMB(CRUMB_SCREEN);
   applyScreen(now);
+  CRUMB(CRUMB_TOKEN);
   tokenMarkTick();
+  CRUMB(CRUMB_TOUCH);
   if (gUi == UI_READY || gUi == UI_EMPTY) {
     uiPollTouch(now);
   }
+  CRUMB(CRUMB_TICK);
   uiTick(now);
   // The one normal commit: everything this pass drew reaches the panel together.
+  CRUMB(CRUMB_COMMIT);
   dispCommit();
+  CRUMB(CRUMB_LOOP_END);
   PERF_LOOP_END();
 }

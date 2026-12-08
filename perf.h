@@ -14,6 +14,29 @@
 
 #if DISPLAY_TIMING
 
+#include <stdarg.h>
+
+// Timing lines never wait for the USB host: a line that does not fit in the free TX buffer is
+// dropped and counted (reported in the [loop] line). With a host that stops reading, a blocking
+// print waits up to the TX timeout (100 ms) per line and the loop crawls.
+static const int kPerfMinTxFree = 160;
+inline uint32_t gPerfDropped = 0;
+
+inline void perfPrintf(const char *fmt, ...) {
+  if (Serial.availableForWrite() < kPerfMinTxFree) {
+    gPerfDropped++;
+    return;
+  }
+  char buf[kPerfMinTxFree];
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n > 0) {
+    Serial.write((const uint8_t *)buf, n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1);
+  }
+}
+
 inline uint8_t gPerfDepth = 0;
 // The input the next outermost draw answers (touch down, lift, swipe, wake), and when it
 // happened. Cleared by the first outermost draw that ends after it.
@@ -49,7 +72,7 @@ inline void perfBegin(int touchIntPin) {
 }
 
 inline void perfLogMs(const char *prefix, const char *name, uint32_t us) {
-  Serial.printf("%s %*s%s %lu.%02lu ms\n", prefix, gPerfDepth * 2, "", name, (unsigned long)(us / 1000),
+  perfPrintf("%s %*s%s %lu.%02lu ms\n", prefix, gPerfDepth * 2, "", name, (unsigned long)(us / 1000),
                 (unsigned long)((us % 1000) / 10));
 }
 
@@ -70,7 +93,7 @@ inline void perfRearmEdge() {
 
 inline void perfMarkFire(const char *event) {
   gPerfFireUs = micros();
-  Serial.printf("[disp] fire %s\n", event);
+  perfPrintf("[disp] fire %s\n", event);
 }
 
 inline void perfHueResult(bool ok) {
@@ -99,6 +122,18 @@ struct PerfScope {
 inline uint32_t gPerfTouchReads = 0;
 inline uint32_t gPerfTouchShort = 0;
 inline uint32_t gPerfTouchBad = 0;
+inline uint64_t gPerfTouchUs = 0;
+inline uint32_t gPerfTouchMaxUs = 0;
+
+struct PerfTouchTimer {
+  uint32_t t0;
+  PerfTouchTimer() : t0(micros()) {}
+  ~PerfTouchTimer() {
+    const uint32_t us = micros() - t0;
+    gPerfTouchUs += us;
+    gPerfTouchMaxUs = us > gPerfTouchMaxUs ? us : gPerfTouchMaxUs;
+  }
+};
 inline size_t gPerfHeapMinShown = 0;
 
 // One commit: what was sent, and the input it answers (measured from the input mark to the end
@@ -107,7 +142,7 @@ inline void perfFlush(uint32_t px, uint32_t rects, uint32_t tiles, uint32_t us) 
   const uint32_t end = micros();
   gPerfDrawSumUs += us;
   if (px == 0) {
-    Serial.printf("[disp] commit 0 px (%lu tiles unchanged)\n", (unsigned long)tiles);
+    perfPrintf("[disp] commit 0 px (%lu tiles unchanged)\n", (unsigned long)tiles);
   } else {
     char label[64];
     snprintf(label, sizeof(label), "flush %lu px %lu rects %lu tiles", (unsigned long)px, (unsigned long)rects,
@@ -142,26 +177,33 @@ inline void perfLoopEnd(uint32_t startUs) {
   }
   // Only windows with something drawn or a stall: an idle switch stays quiet.
   if (gPerfDrawSumUs > 0 || gPerfLoopMaxUs >= 20000) {
-    Serial.printf("[loop] %lus: %lu loops, avg %lu us, max %lu.%02lu ms, drawing %lu.%02lu ms\n",
-                  (unsigned long)(kPerfLoopWindowMs / 1000), (unsigned long)gPerfLoopCount,
-                  (unsigned long)(gPerfLoopCount ? gPerfLoopSumUs / gPerfLoopCount : 0),
-                  (unsigned long)(gPerfLoopMaxUs / 1000), (unsigned long)((gPerfLoopMaxUs % 1000) / 10),
-                  (unsigned long)(gPerfDrawSumUs / 1000), (unsigned long)((gPerfDrawSumUs % 1000) / 10));
+    perfPrintf("[loop] %lus: %lu loops, avg %lu us, max %lu.%02lu ms, drawing %lu.%02lu ms, %lu lines dropped\n",
+               (unsigned long)(kPerfLoopWindowMs / 1000), (unsigned long)gPerfLoopCount,
+               (unsigned long)(gPerfLoopCount ? gPerfLoopSumUs / gPerfLoopCount : 0),
+               (unsigned long)(gPerfLoopMaxUs / 1000), (unsigned long)((gPerfLoopMaxUs % 1000) / 10),
+               (unsigned long)(gPerfDrawSumUs / 1000), (unsigned long)((gPerfDrawSumUs % 1000) / 10),
+               (unsigned long)gPerfDropped);
+    gPerfDropped = 0;
   }
   // Internal heap: the lowest point since boot, printed when it moved (same caps as ota.h).
   const size_t heapMin = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (heapMin != gPerfHeapMinShown) {
     gPerfHeapMinShown = heapMin;
-    Serial.printf("[heap] internal free %u min %u largest %u psram free %u\n",
+    perfPrintf("[heap] internal free %u min %u largest %u psram free %u\n",
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (unsigned)heapMin,
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   }
-  if (gPerfTouchShort || gPerfTouchBad) {
-    Serial.printf("[touch] %lu reads, %lu short, %lu without a point\n", (unsigned long)gPerfTouchReads,
-                  (unsigned long)gPerfTouchShort, (unsigned long)gPerfTouchBad);
+  // Touch reads are summed here, not logged one by one (one line per loop pass while a finger
+  // is down flooded the USB log).
+  if (gPerfTouchReads) {
+    perfPrintf("[touch] %lu reads, avg %lu us, max %lu us, %lu short, %lu without a point\n",
+               (unsigned long)gPerfTouchReads, (unsigned long)(gPerfTouchUs / gPerfTouchReads),
+               (unsigned long)gPerfTouchMaxUs, (unsigned long)gPerfTouchShort, (unsigned long)gPerfTouchBad);
   }
   gPerfTouchReads = gPerfTouchShort = gPerfTouchBad = 0;
+  gPerfTouchUs = 0;
+  gPerfTouchMaxUs = 0;
   gPerfLoopWindowStartMs = nowMs;
   gPerfLoopMaxUs = 0;
   gPerfLoopCount = 0;
@@ -181,6 +223,7 @@ inline void perfLoopEnd(uint32_t startUs) {
 #define PERF_LOOP_START() const uint32_t perfLoopStartUs_ = micros()
 #define PERF_LOOP_END() perfLoopEnd(perfLoopStartUs_)
 #define PERF_FLUSH(px, rects, tiles, us) perfFlush(px, rects, tiles, us)
+#define PERF_TOUCH_TIMER() PerfTouchTimer perfTouchTimer_
 #define PERF_TOUCH_READ(n, ok) (gPerfTouchReads++, gPerfTouchShort += (n) < 5, gPerfTouchBad += (n) >= 5 && !(ok))
 
 #else
@@ -196,5 +239,6 @@ inline void perfLoopEnd(uint32_t startUs) {
 #define PERF_LOOP_END() ((void)0)
 #define PERF_FLUSH(px, rects, tiles, us) ((void)0)
 #define PERF_TOUCH_READ(n, ok) ((void)0)
+#define PERF_TOUCH_TIMER() ((void)0)
 
 #endif
