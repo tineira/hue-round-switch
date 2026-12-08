@@ -42,6 +42,7 @@ enum {
   IMPROV_ERR_INVALID = 0x01,
   IMPROV_ERR_UNKNOWN = 0x02,
   IMPROV_ERR_CONNECT = 0x03,
+  IMPROV_ERR_OTHER = 0xFF,  // Improv's "unknown error"
 };
 
 enum UsbParse { USB_IDLE = 0, USB_IMPROV, USB_LINE };
@@ -218,7 +219,7 @@ inline void improvPollConnect() {
   if (WiFi.status() == WL_CONNECTED) {
     gImprovConnecting = false;
     if (!wifiNetImprovJoined()) {
-      improvSendError(IMPROV_ERR_UNKNOWN);  // joined, but NVS did not take it
+      improvSendError(IMPROV_ERR_OTHER);  // joined, but NVS did not take it
       improvSendState(IMPROV_ST_READY);
       return;
     }
@@ -247,6 +248,11 @@ inline void improvOnWifi(const uint8_t *p, uint8_t inner) {
   }
   const uint8_t passLen = p[1 + ssidLen];
   if (passLen > 64 || (uint16_t)1 + ssidLen + 1 + passLen > inner) {
+    improvSendError(IMPROV_ERR_INVALID);
+    return;
+  }
+  // A zero byte cannot be stored or joined: refused (same as Simple).
+  if (memchr(p + 1, 0, ssidLen) || memchr(p + 2 + ssidLen, 0, passLen)) {
     improvSendError(IMPROV_ERR_INVALID);
     return;
   }

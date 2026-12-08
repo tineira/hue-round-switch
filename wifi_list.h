@@ -414,9 +414,47 @@ inline uint8_t wifiKeptCount(const WifiList &l) {
   return kept;
 }
 
-// Drops the kept credentials past kWifiMaxKept, oldest first, never the one in use.
+// Kept credentials: at most one per role (the one in use wins, else the newest drop) and
+// kWifiMaxKept in all (the one in use wins, then home roles over the backup, then the newest).
+// Same rule as the Simple firmware.
 inline void wifiTrimKept(WifiList *l, const char *onId) {
-  while ((wifiKeptCount(*l) > kWifiMaxKept || l->n > kWifiMaxCreds) && wifiEvictOldestKept(l, onId)) {
+  auto inUse = [&](uint8_t i) { return onId && strcmp(l->c[i].id, onId) == 0; };
+  for (uint8_t role = WIFI_PRIMARY; role <= WIFI_BACKUP; role++) {
+    for (;;) {
+      int count = 0, keep = -1;
+      for (uint8_t i = 0; i < l->n; i++) {
+        if (l->c[i].dropped && l->c[i].role == role) {
+          count++;
+          if (keep < 0 || !inUse(static_cast<uint8_t>(keep))) {
+            keep = i;  // the last (newest) one, unless an earlier one is in use
+          }
+        }
+      }
+      if (count <= 1) {
+        break;
+      }
+      for (uint8_t i = 0; i < l->n; i++) {
+        if (l->c[i].dropped && l->c[i].role == role && static_cast<int>(i) != keep) {
+          wifiRemoveAt(l, i);
+          break;
+        }
+      }
+    }
+  }
+  while (wifiKeptCount(*l) > kWifiMaxKept || l->n > kWifiMaxCreds) {
+    int victim = -1;
+    for (uint8_t i = 0; i < l->n; i++) {
+      if (!l->c[i].dropped || inUse(i)) {
+        continue;
+      }
+      if (victim < 0 || (l->c[i].role == WIFI_BACKUP && l->c[victim].role != WIFI_BACKUP)) {
+        victim = i;  // the oldest, a backup first
+      }
+    }
+    if (victim < 0) {
+      break;
+    }
+    wifiRemoveAt(l, static_cast<uint8_t>(victim));
   }
 }
 

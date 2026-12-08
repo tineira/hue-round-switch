@@ -453,11 +453,11 @@ static void testRoaming() {
     s.begin();
     CHECK(s.runUntilOn("u1", 30 * kSec));
     s.rssi = -80;
-    s.visible = {js("Casa", -80), js("Ofi", -72)};  // 8 dB: not enough
+    s.visible = {js("Casa", -80), js("Ofi", -72, 2)};  // 8 dB: not enough
     s.runFor(kWifiRoamScanMs + 5 * kSec);
     CHECK_EQ(s.connScans, 1);
     CHECK_EQ(s.joinsTo("s1"), 0);
-    s.visible = {js("Casa", -80), js("Ofi", -70)};  // 10 dB
+    s.visible = {js("Casa", -80), js("Ofi", -70, 2)};  // 10 dB
     s.runFor(kWifiRoamScanMs + 5 * kSec);
     CHECK_EQ(s.connScans, 2);
     CHECK(s.connected && s.on == "s1");

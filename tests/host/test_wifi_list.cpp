@@ -714,16 +714,25 @@ static void testEraseRules() {
   wifiListJson(next, js);
   CHECK(strstr(js.c_str(), "u2") == nullptr);
 
-  // At most two kept, oldest first out: a third drop pushes the oldest out (never the one in use).
+  // Kept: at most one per role (the newest drop, unless an older one is in use) and two in all.
   WifiList h3 = list({cred("c6", WIFI_PRIMARY, false, "Casa", "a"), cred("u7", WIFI_BACKUP, false, "P3", "b"),
                       cred("u2", WIFI_BACKUP, false, "P1", "b", true), cred("u5", WIFI_BACKUP, false, "P2", "b", true)},
                      9, 7);
   const NetList newBackup = netList(10, {item("c6", WIFI_PRIMARY, false, "Casa"), item("c8", WIFI_BACKUP, false, "P4", "x")});
   char pw[kWifiMaxItems][kWifiPassMax + 1] = {};
   wifiPlanApply(h3, newBackup, pw, "c6", &next);
-  CHECK_STR(ids(next), "c6,c8,u5+kept,u7+kept");
+  CHECK_STR(ids(next), "c6,c8,u7+kept");
   wifiPlanApply(h3, newBackup, pw, "u2", &next);  // on the oldest kept one: it stays
-  CHECK_STR(ids(next), "c6,c8,u2+kept,u7+kept");
+  CHECK_STR(ids(next), "c6,c8,u2+kept");
+  // Two in all: home roles win over the backup.
+  WifiList h5 = list({cred("c9", WIFI_PRIMARY, false, "Casa", "a"), cred("u1", WIFI_PRIMARY, false, "Old", "a", true),
+                      cred("u3", WIFI_SECONDARY, false, "Of", "s"), cred("u2", WIFI_BACKUP, false, "P1", "b")},
+                     9, 7);
+  const NetList onlyPrimary = netList(12, {item("c9", WIFI_PRIMARY, false, "Casa")});
+  wifiPlanApply(h5, onlyPrimary, pw, "u2", &next);  // on the backup: it stays, the oldest home goes
+  CHECK_STR(ids(next), "c9,u3+kept,u2+kept");
+  wifiPlanApply(h5, onlyPrimary, pw, nullptr, &next);  // on none of them: the backup goes first
+  CHECK_STR(ids(next), "c9,u1+kept,u3+kept");
   // A listed id that had been dropped comes back unmarked.
   WifiList h4 = list({cred("c6", WIFI_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_BACKUP, false, "P1", "b", true)}, 9, 7);
   const NetList back = netList(11, {item("c6", WIFI_PRIMARY, false, "Casa"), item("u2", WIFI_BACKUP, false, "P1")});
