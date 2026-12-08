@@ -66,8 +66,14 @@ static const unsigned long kTouchSettleMs = 30;
 // stays put with INT low for kTouchJumpHoldMs. A lone stale or garbage point around the lift
 // never moves the level or starts a gesture.
 static const int16_t kTouchJumpPx = 48;
+// A slow pass between two reports allows a longer real step: the limit grows by this per ms
+// since the last accepted report, up to kTouchJumpMaxPx.
+static const int16_t kTouchJumpPerMs = 2;
+static const int16_t kTouchJumpMaxPx = 96;
 static const int16_t kTouchResyncPx = 12;
 static const unsigned long kTouchJumpHoldMs = 40;
+// A touch start that gets no point for this long is dropped (INT low, the chip silent).
+static const unsigned long kTouchPendMaxMs = 200;
 // A Fill dim drag that ends this fast, barely moved and at its starting level was a tap.
 static const unsigned long kFillDimTapMs = 250;
 // A touch that stays down with no movement this long is taken as a stuck report (INT
@@ -200,6 +206,12 @@ inline unsigned long gTouchPendMs = 0;
 inline int16_t gTouchPendX = 0;
 inline int16_t gTouchPendY = 0;
 inline unsigned long gTouchDownMs = 0;
+inline unsigned long gTouchPendPtMs = 0;  // last report with a point while the start settles
+inline unsigned long gTouchAcceptMs = 0;  // when the last report was accepted
+inline bool gTouchAfterDoubleStamp = false;  // stamp the window after this pass's commit
+inline int16_t gFillDragMaxDy = 0;       // largest |dy| from the start during a Fill dim
+inline bool gFillDragSavedBriKnown = false;
+inline int gFillDragSavedBri = 0;
 inline int16_t gTouchFirstX = -1;  // the first report (may be stale), for the log
 inline int16_t gTouchFirstY = -1;
 // The jump filter.
@@ -222,6 +234,17 @@ inline bool gFillDragHadWait = false;
 inline void uiTouchRearm(unsigned long now, unsigned long ms) {
   gTouchRearmAt = now;
   gTouchRearmFor = ms;
+  gTouchPend = false;  // a start that was settling does not survive a re-arm
+}
+
+// After the loop's commit: the "same finger after a double tap" window starts once the double
+// tap's paint has reached the panel.
+inline void uiAfterCommit() {
+  if (gTouchAfterDoubleStamp) {
+    gTouchAfterDoubleStamp = false;
+    gTouchAfterDoubleArmed = true;
+    gTouchAfterDoubleAt = millis();
+  }
 }
 inline unsigned long gTouchStillSinceMs = 0;  // Last touch start or movement
 inline bool gTouchStuck = false;  // Ended by kTouchStuckMs; ignore touch until INT goes high
@@ -1204,6 +1227,10 @@ inline void uiFillMove(int16_t x, int16_t y) {
   const bool vertical = 2 * ay > 3 * ax;
   const bool horizontal = 2 * ax > 3 * ay;
   const bool dim = uiHasDim();
+  const bool wantDim = dim && vertical && ay >= (gSecondTap ? kFillDimStartSecondPx : kFillDimStartPx);
+  if (!wantDim) {
+    gFillDimArm = 0;  // "two in a row" means in a row
+  }
   if (!dim) {
     if (vertical && ay >= kFillNoDimCancelPx) {
       // Ends the gesture: no tap on lift, no page change, and a waiting first tap is dropped.
@@ -1213,7 +1240,7 @@ inline void uiFillMove(int16_t x, int16_t y) {
       gTouchGesture = "none (vertical, no dimmer)";
       return;
     }
-  } else if (vertical && ay >= (gSecondTap ? kFillDimStartSecondPx : kFillDimStartPx)) {
+  } else if (wantDim) {
     // Sustained movement only: two accepted reports in a row past the threshold, same way.
     const int8_t sign = dy < 0 ? -1 : 1;
     if (gFillDimArm == 0 || gFillDimArmSign != sign) {
@@ -1230,6 +1257,9 @@ inline void uiFillMove(int16_t x, int16_t y) {
     gTapWaitDouble = false;
     PERF_INPUT("fill drag");
     gTouchGesture = "dim";
+    gFillDragSavedBriKnown = gBriKnown;
+    gFillDragSavedBri = gBriPct;
+    gFillDragMaxDy = ay;
     uiFbTake(&gDragSnap);
     gFillDragStartLit = uiLightLit();
     gFillDragStartPct = uiLightLit() ? (gBriKnown ? uiClampPct(gBriPct) : 100) : 0;
@@ -1240,9 +1270,6 @@ inline void uiFillMove(int16_t x, int16_t y) {
     gFillDragAnchorY = y;  // the level starts where it was: no jump by the threshold
     uiFillDimFromPoint(y);
     return;
-  }
-  if (!vertical) {
-    gFillDimArm = 0;
   }
   if (horizontal) {
     uiTrySwipe(x, y);  // still needs kSwipeMinPx along x
@@ -1748,7 +1775,7 @@ inline void uiTickMain(unsigned long now) {
   if (gDimDragging) {
     return;
   }
-  if (gTapWaitDouble && !gTouchDown && !gSecondTap && (now - gTapWaitMs) >= kDoubleTapMs) {
+  if (gTapWaitDouble && !gTouchDown && !gTouchPend && !gSecondTap && (now - gTapWaitMs) >= kDoubleTapMs) {
     gTapWaitDouble = false;
     uiFireEvent("short");
   }
@@ -1957,10 +1984,12 @@ inline void uiTouchEnd(unsigned long now) {
   // A Fill dim that ended fast, barely moved and at its starting level was a tap: nothing is
   // sent, and a double tap whose second touch it was still fires.
   if (gDimDragging && uiFillFace() && gFillDragStartLit && (now - gTouchDownMs) < kFillDimTapMs &&
-      abs(gTouchY - gTouchStartY) < kFillDimStartPx && abs(gTouchX - gTouchStartX) < kFillDimStartPx &&
-      uiClampPct(gBriPct) == gFillDragStartPct) {
+      gFillDragMaxDy < 2 * kFillDimStartPx && abs(gTouchY - gTouchStartY) < kFillDimStartPx &&
+      abs(gTouchX - gTouchStartX) < kFillDimStartPx && uiClampPct(gBriPct) == gFillDragStartPct) {
     gDimDragging = false;
     gDimHavePct = false;
+    gBriKnown = gFillDragSavedBriKnown;  // exactly the level state before the drag
+    gBriPct = gFillDragSavedBri;
     gTouchMode = TOUCH_CENTER;
     gSecondTap = gFillDragHadSecond;
     gTapWaitDouble = gFillDragHadWait;
@@ -1994,9 +2023,8 @@ inline void uiTouchEnd(unsigned long now) {
       uiFireEvent("double_click");
       fired = true;
       gTouchGesture = "double";
-      // Stamped after the fire and its paint, so slow drawing cannot eat the window.
-      gTouchAfterDoubleArmed = true;
-      gTouchAfterDoubleAt = millis();
+      // Stamped after this pass's commit (uiAfterCommit), so drawing and sending cannot eat it.
+      gTouchAfterDoubleStamp = true;
     } else if (uiPageHasDouble()) {
       gTapWaitDouble = true;
       gTapWaitMs = now;
@@ -2071,7 +2099,9 @@ inline void uiPollTouch(unsigned long now) {
     gTouchPrevRawX = x;
     gTouchPrevRawY = y;
   }
-  const bool moved = hasPt && (abs(x - gTouchX) + abs(y - gTouchY) >= 2);
+  // Positions move only on reports read while INT is low: around the lift (INT high, lift not
+  // confirmed yet) the chip's reports can be stale or garbage.
+  const bool moved = hasPt && irq && (abs(x - gTouchX) + abs(y - gTouchY) >= 2);
 
   if (gScreenIdle) {
     if (!irq && !hasPt) {
@@ -2124,11 +2154,23 @@ inline void uiPollTouch(unsigned long now) {
     } else {
       if (!irq || (now - gTouchRearmAt) < gTouchRearmFor) {
         gTouchPend = false;
+        if (gUiPressed && !gTouchDown) {
+          gUiPressed = false;
+          uiDrawRings(now);
+        }
         return;
       }
       if (!hasPt) {
+        if (gTouchPend && (now - gTouchPendPtMs) > kTouchPendMaxMs) {
+          gTouchPend = false;  // INT low but the chip says nothing: no touch
+          if (gUiPressed) {
+            gUiPressed = false;
+            uiDrawRings(now);
+          }
+        }
         return;  // a read without a point keeps a pending start
       }
+      gTouchPendPtMs = now;
       if (!gTouchPend) {
         if (gTouchAfterDoubleArmed && (millis() - gTouchAfterDoubleAt) < kTouchAfterDoubleMs) {
           gTouchAfterDoubleArmed = false;
@@ -2142,6 +2184,12 @@ inline void uiPollTouch(unsigned long now) {
         gTouchFirstY = y;
         gTouchPendX = x;
         gTouchPendY = y;
+        // Classic: the pressed ring shows at once, as in 0.7.0; the gesture waits for the settle.
+        if (!uiFillFace() && (gUi == UI_READY || gUi == UI_EMPTY) &&
+            touchHitButton(x, y, (uiHasDim() ? kBtnRadius : (int16_t)(kRingOuter + 8)))) {
+          gUiPressed = true;
+          uiDrawRings(now);
+        }
         return;
       }
       gTouchPendX = x;
@@ -2152,6 +2200,7 @@ inline void uiPollTouch(unsigned long now) {
     }
     gTouchPend = false;
     gTouchDownMs = gTouchPendMs;
+    gTouchAcceptMs = now;
     gTouchCandHave = false;
     gTouchRejected = 0;
     gTouchMaxJump = 0;
@@ -2181,6 +2230,10 @@ inline void uiPollTouch(unsigned long now) {
     gSwipeDone = false;
     uiIdleNoteTouch(now);
     if (inRing) {
+      if (gUiPressed) {
+        gUiPressed = false;  // the early pressed ring was for a point that settled on the ring
+        uiDrawRings(now);
+      }
       gTouchMode = TOUCH_RING;
       uiFbTake(&gDragSnap);
       gDimDragging = true;
@@ -2202,6 +2255,10 @@ inline void uiPollTouch(unsigned long now) {
     }
     gTouchMode = TOUCH_IDLE;
     gTouchDown = false;
+    if (gUiPressed) {
+      gUiPressed = false;  // the early pressed ring was for a point that settled off the button
+      uiDrawRings(now);
+    }
     return;
   }
 
@@ -2213,12 +2270,23 @@ inline void uiPollTouch(unsigned long now) {
     const int16_t jx = (int16_t)abs(x - gTouchX);
     const int16_t jy = (int16_t)abs(y - gTouchY);
     const int16_t jump = jx > jy ? jx : jy;
-    if (jump > kTouchJumpPx) {
+    // The limit grows with the time since the last accepted report (a slow pass, a fast finger).
+    const unsigned long dt = now - gTouchAcceptMs;
+    const int32_t grow = (int32_t)kTouchJumpPx + (int32_t)kTouchJumpPerMs * (int32_t)(dt > 1000 ? 1000 : dt);
+    const int16_t limit = (int16_t)(grow > kTouchJumpMaxPx ? kTouchJumpMaxPx : grow);
+    if (jump > limit) {
       bool confirm = false;
       if (gTouchCandHave) {
         const int16_t cx = (int16_t)abs(x - gTouchCandX);
         const int16_t cy = (int16_t)abs(y - gTouchCandY);
-        if (fresh && (cx > cy ? cx : cy) <= kTouchResyncPx && (x != gTouchCandX || y != gTouchCandY)) {
+        // The finger keeps going the same way past the held report: a real fast move. A lone
+        // outlier is followed by reports back near the accepted point, not beyond it.
+        const int32_t ax1 = gTouchCandX - gTouchX, ay1 = gTouchCandY - gTouchY;
+        const int32_t ax2 = x - gTouchCandX, ay2 = y - gTouchCandY;
+        const int32_t step1 = ax1 * ax1 + ay1 * ay1, step2 = ax2 * ax2 + ay2 * ay2;
+        const bool inLine = ax1 * ax2 + ay1 * ay2 > 0 && step2 <= 4 * step1;
+        if (fresh && (x != gTouchCandX || y != gTouchCandY) &&
+            ((cx > cy ? cx : cy) <= kTouchResyncPx || inLine)) {
           confirm = true;  // the next report agrees: a real fast move
         } else if (x == gTouchCandX && y == gTouchCandY && irq && (now - gTouchCandMs) >= kTouchJumpHoldMs) {
           confirm = true;  // the finger really is there
@@ -2248,6 +2316,11 @@ inline void uiPollTouch(unsigned long now) {
     }
     gTouchX = x;
     gTouchY = y;
+    gTouchAcceptMs = now;
+    if (gDimDragging && uiFillFace()) {
+      const int16_t ady = (int16_t)abs(y - gTouchStartY);
+      gFillDragMaxDy = ady > gFillDragMaxDy ? ady : gFillDragMaxDy;
+    }
     if (gDimDragging) {
       if (uiFillFace()) {
         PERF_INPUT("fill drag");
@@ -2265,5 +2338,8 @@ inline void uiPollTouch(unsigned long now) {
     }
   } else if (irq) {
     gTouchLastPtMs = now;
+    if (hasPt) {
+      gTouchCandHave = false;  // back at the accepted point: a held far report was an outlier
+    }
   }
 }

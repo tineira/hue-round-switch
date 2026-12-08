@@ -32,7 +32,7 @@ inline void perfPrintf(const char *fmt, ...) {
     return;
   }
   const size_t len = n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
-  const int room = Serial.availableForWrite();
+  const int room = Serial.availableForWrite() - kLogTxReserve;
   if (room < 0 || (size_t)room < len) {
     gPerfDropped++;
     return;

@@ -301,6 +301,7 @@ void loop() {
   // The one normal commit: everything this pass drew reaches the panel together.
   CRUMB(CRUMB_COMMIT);
   dispCommit();
+  uiAfterCommit();
   CRUMB(CRUMB_LOOP_END);
   crumbReportTick(now);
   PERF_LOOP_END();

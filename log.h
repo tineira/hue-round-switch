@@ -9,6 +9,9 @@
 
 // Log lines dropped because the USB host was not reading (debug builds; 0 otherwise).
 inline uint32_t gLogDropped = 0;
+// Bytes of the USB TX ring that log and timing lines always leave free for Improv and HUESET
+// replies, which write directly.
+static const int kLogTxReserve = 512;
 
 #if SERIAL_DEBUG
 
@@ -20,14 +23,24 @@ inline uint32_t gLogDropped = 0;
 // such lines per loop pass stalled the switch. A line is written only when the TX buffer has
 // room for all of it, otherwise it is dropped and counted (gLogDropped, in the [loop] line).
 // availableForWrite only waits for the TX lock, which no gated writer holds for long.
+// A line longer than the room left above kLogTxReserve is cut, ending in "...".
 
 inline void logWrite(const char *s, size_t n, bool newline) {
   const size_t need = n + (newline ? 1 : 0);
   if (!need) {
     return;
   }
-  const int room = Serial.availableForWrite();
-  if (room < 0 || (size_t)room < need) {
+  const int room = Serial.availableForWrite() - kLogTxReserve;
+  if (room < 16) {
+    gLogDropped++;
+    return;
+  }
+  if ((size_t)room < need) {
+    // Too long for the room left: send what fits, marked as cut.
+    const size_t keep = (size_t)room - 5;
+    Serial.write((const uint8_t *)s, keep < n ? keep : n);
+    Serial.write((const uint8_t *)"...", 3);
+    Serial.write((uint8_t)'\n');
     gLogDropped++;
     return;
   }
