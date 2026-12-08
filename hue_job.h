@@ -45,6 +45,7 @@ struct HueJob {
   bool scanScenes;     // Refresh: find the active scene (cached rid first).
   char cachedSceneRid[40];
   int dimPct;
+  bool dimOff;  // turn the page's dimmer set off instead (the Fill off zone, TIN-1518)
   PageDimMode dimMode;
   char dimGroupRid[40];
   uint8_t dimLightCount;
@@ -282,7 +283,9 @@ inline HueArmResult hueJobArmRecipe(const char *pageId, const char *event, bool 
   return HUE_ARM_OK;
 }
 
-inline bool hueJobArmDim(const char *pageId, int pct) {
+// off: a Fill dim released in the off zone (TIN-1518). Only on: false goes to the dimmer set; no
+// level, so the light comes back at the level it had.
+inline bool hueJobArmDim(const char *pageId, int pct, bool off = false) {
   if (WiFi.status() != WL_CONNECTED || !hueLinkUsable()) {
     return false;
   }
@@ -290,6 +293,10 @@ inline bool hueJobArmDim(const char *pageId, int pct) {
   job = HueJob{};
   job.kind = HUE_JOB_DIM;
   job.dimPct = pct;
+  job.dimOff = off;
+  if (off) {
+    recipeCopyField(job.event, sizeof(job.event), "off");  // for the job log line
+  }
   hueJobFillPage(&job, pageId);
   hueJobPostUser(job);
   return true;
@@ -403,6 +410,22 @@ inline int hueJobClampPct(int pct) {
 }
 
 inline bool hueJobRunDim(const HueJob &job) {
+  if (job.dimOff) {
+    // Only on: false, to the group or to every light of the set: no GET, no brightness.
+    if (job.dimMode == PAGE_DIM_GROUP && job.dimGroupRid[0]) {
+      return hueSetOn("grouped_light", job.dimGroupRid, false);
+    }
+    if (job.dimMode != PAGE_DIM_LIGHTS || job.dimLightCount == 0) {
+      return false;
+    }
+    bool ok = false;
+    for (uint8_t i = 0; i < job.dimLightCount && i < kMaxDimLights; i++) {
+      if (job.dimLights[i][0] && hueSetOn("light", job.dimLights[i], false)) {
+        ok = true;
+      }
+    }
+    return ok;
+  }
   const int pct = hueJobClampPct(job.dimPct);
   if (job.dimMode == PAGE_DIM_GROUP && job.dimGroupRid[0]) {
     // A brightness alone does not turn an off group on: read its state first, as the light
