@@ -68,7 +68,7 @@ static void usbPump(unsigned long ms) {
 void setup() {
   // 2 KB TX ring (core default 256 B): Improv replies and bursts of log lines fit without
   // waiting. Must be set before begin.
-  Serial.setTxBufferSize(2048);
+  [[maybe_unused]] const bool txRing = Serial.setTxBufferSize(2048) != 0;
   Serial.begin(115200);
   // USB CDC: without a PC, write() waits for the host. 100 ms: 0 dropped writes when tx_lock was busy.
   Serial.setTxTimeoutMs(100);
@@ -80,6 +80,13 @@ void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
   digitalWrite(LED_BUILTIN, LOW);
 
+#if SERIAL_DEBUG
+  if (!txRing) {
+    // The core fell back to a 256 B ring, less than the room log lines leave free
+    // (kLogTxReserve), so every log line is dropped. Say so once, directly.
+    Serial.println("log: no 2 KB USB TX ring, log lines are dropped");
+  }
+#endif
   LOGLN("hue-round-switch");
   LOG("firmware %s\n", FIRMWARE_VERSION);
   crumbBoot();

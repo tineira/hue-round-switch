@@ -225,6 +225,9 @@ inline unsigned long gTouchCandMs = 0;
 inline int16_t gTouchPrevRawX = -1;  // last report read, to tell a new report from a repeat
 inline int16_t gTouchPrevRawY = -1;
 inline uint16_t gTouchRejected = 0;
+// New reports read with INT high while the touch was down (their positions are not used). A
+// few near the lift are normal; many mid-drag would mean the chip pulses INT during a touch.
+inline uint16_t gTouchHighPts = 0;
 inline int16_t gTouchMaxJump = 0;
 inline const char *gTouchGesture = "none";
 // Fill dim start: two accepted reports past the threshold, moving the same way.
@@ -1958,11 +1961,12 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
 
 // One line per touch for the board tests: where it started (after settling), the first report,
 // where it ended, how long, the largest jump between reports, how many reports the jump filter
-// held back, and what it became. Non-blocking like every log line.
+// held back, how many new reports came with INT high (not used), and what it became.
+// Non-blocking like every log line.
 inline void uiTouchLog(unsigned long now) {
-  LOG("touch %s: start %d,%d first %d,%d end %d,%d %lums jump %d rejected %u\n", gTouchGesture, gTouchStartX,
-      gTouchStartY, gTouchFirstX, gTouchFirstY, gTouchX, gTouchY, now - gTouchDownMs, gTouchMaxJump,
-      (unsigned)gTouchRejected);
+  LOG("touch %s: start %d,%d first %d,%d end %d,%d %lums jump %d rejected %u inthigh %u\n", gTouchGesture,
+      gTouchStartX, gTouchStartY, gTouchFirstX, gTouchFirstY, gTouchX, gTouchY, now - gTouchDownMs,
+      gTouchMaxJump, (unsigned)gTouchRejected, (unsigned)gTouchHighPts);
 }
 
 inline void uiTouchEnd(unsigned long now) {
@@ -1988,7 +1992,10 @@ inline void uiTouchEnd(unsigned long now) {
     return;
   }
   // A Fill dim that ended fast, barely moved and at its starting level was a tap: nothing is
-  // sent, and a double tap whose second touch it was still fires.
+  // sent, and a double tap whose second touch it was still fires. A dim started as the second
+  // touch of a double tap never qualifies: it only starts after kFillDimStartSecondPx of
+  // vertical travel (a real drag), and the level moves from where the dim started, so ending
+  // back near the touch start always changes the level.
   if (gDimDragging && uiFillFace() && gFillDragStartLit && (now - gTouchDownMs) < kFillDimTapMs &&
       gFillDragMaxDy < 2 * kFillDimStartPx && abs(gTouchY - gTouchStartY) < kFillDimStartPx &&
       abs(gTouchX - gTouchStartX) < kFillDimStartPx && uiClampPct(gBriPct) == gFillDragStartPct) {
@@ -2132,6 +2139,9 @@ inline void uiPollTouch(unsigned long now) {
     gTouchPrevRawX = x;
     gTouchPrevRawY = y;
   }
+  if (gTouchDown && fresh && !irq && gTouchHighPts < 65535) {
+    gTouchHighPts++;
+  }
   // Positions move only on reports read while INT is low: around the lift (INT high, lift not
   // confirmed yet) the chip's reports can be stale or garbage.
   const bool moved = hasPt && irq && (abs(x - gTouchX) + abs(y - gTouchY) >= 2);
@@ -2146,6 +2156,7 @@ inline void uiPollTouch(unsigned long now) {
     gTouchDownMs = now;
     gTouchFirstX = hasPt ? x : -1;
     gTouchFirstY = hasPt ? y : -1;
+    gTouchHighPts = 0;
     gIdleWakeHold = true;
     gTouchLastPtMs = now;
     gTouchStillSinceMs = now;
@@ -2236,6 +2247,7 @@ inline void uiPollTouch(unsigned long now) {
     gTouchAcceptMs = now;
     gTouchCandHave = false;
     gTouchRejected = 0;
+    gTouchHighPts = 0;
     gTouchMaxJump = 0;
     gFillDimArm = 0;
     gTouchGesture = "none";
@@ -2328,9 +2340,6 @@ inline void uiPollTouch(unsigned long now) {
           gTouchCandY = y;
           gTouchCandMs = now;
           gTouchRejected++;
-        }
-        if (!irq) {
-          gTouchCandMs = now;  // the hold counts only while INT is low
         }
       } else {
         gTouchCandHave = true;
