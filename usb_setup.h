@@ -216,7 +216,7 @@ inline void improvPollConnect() {
   if (!gImprovConnecting) {
     return;
   }
-  if (WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == gImprovPendSsid) {
     gImprovConnecting = false;
     if (!wifiNetImprovJoined()) {
       improvSendError(IMPROV_ERR_OTHER);  // joined, but NVS did not take it
@@ -252,7 +252,11 @@ inline void improvOnWifi(const uint8_t *p, uint8_t inner) {
     return;
   }
   // A zero byte cannot be stored or joined: refused (same as Simple).
-  if (memchr(p + 1, 0, ssidLen) || memchr(p + 2 + ssidLen, 0, passLen)) {
+  bool ctl = false;
+  for (uint8_t i = 0; i < ssidLen; i++) {
+    ctl = ctl || p[1 + i] < 0x20;  // also a zero byte; stored as reported in wifi_list
+  }
+  if (ctl || memchr(p + 2 + ssidLen, 0, passLen)) {
     improvSendError(IMPROV_ERR_INVALID);
     return;
   }
@@ -317,6 +321,7 @@ inline void improvOnRpc(const uint8_t *data, uint8_t len) {
 inline void usbResetParse() {
   gUsbParse = USB_IDLE;
   gImprovRxLen = 0;
+  memset(gImprovRx, 0, sizeof(gImprovRx));  // may hold an Improv password
   gUsbLineRd.reset();
 }
 
@@ -384,7 +389,7 @@ inline void nvsCopyStr(Preferences &prefs, const char *key, char *out, size_t ca
   out[n] = 0;
 }
 
-inline void wifiForgetSta() {
+inline bool wifiForgetSta() {
   gWifiStaForgotten = true;
   gImprovConnecting = false;
   gImprovScanPending = false;
@@ -397,7 +402,7 @@ inline void wifiForgetSta() {
   wifi_config_t conf;
   memset(&conf, 0, sizeof(conf));
   esp_wifi_set_config(WIFI_IF_STA, &conf);  // RAM only (persistent off)
-  wifiNetClear();                           // namespace wifi and the driver's copy
+  return wifiNetClear();                    // namespace wifi and the driver's copy
 }
 
 inline void wifiKeepForgotten() {
@@ -526,7 +531,7 @@ inline void usbCmdClear() {
   // Cancel first (the hueJob task aborts pairing / saving), wipe, then bump the epoch
   // so the task restarts only once RAM and NVS are empty.
   gHuePairCancel = true;
-  wifiForgetSta();
+  const bool wifiCleared = wifiForgetSta();
   consoleForget();
   recipesForgetSaved();
   pagesForgetSaved();
@@ -536,7 +541,7 @@ inline void usbCmdClear() {
     gHueClrEpoch = 1;
   }
   hueJobNotify();
-  usbReply("HUEOK clear");
+  usbReply(wifiCleared ? "HUEOK clear" : "HUEERR nvs");
 }
 
 inline void usbHandleLine() {
@@ -653,6 +658,7 @@ inline void usbOnImprovByte(uint8_t b) {
   }
   gUsbParse = USB_IDLE;
   gImprovRxLen = 0;
+  memset(gImprovRx, 0, sizeof(gImprovRx));  // may hold an Improv password
 }
 
 inline void usbOnByte(uint8_t b) {

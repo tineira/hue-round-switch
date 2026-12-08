@@ -230,12 +230,19 @@ inline bool wifiKeyEnsureLocked() {
     return false;
   }
   uint8_t sk[32];
-  bool have = p.isKey("sk") && p.getBytesLength("sk") == 32 && p.getBytes("sk", sk, 32) == 32;
-  if (!have) {
+  bool have = false;
+  if (!p.isKey("sk")) {
+    // Only a missing key is created (first boot, after HUECLR). A key that exists but cannot be
+    // read is an NVS fault: HUEERR key and no wifi_pk, never a silent new key.
     esp_fill_random(sk, sizeof(sk));
     wifiClamp(sk);
     have = p.putBytes("sk", sk, 32) == 32;
     LOG("wifi: new key pair %s\n", have ? "stored" : "NOT stored");
+  } else {
+    have = p.getBytesLength("sk") == 32 && p.getBytes("sk", sk, 32) == 32;
+    if (!have) {
+      LOGLN("wifi: stored key unreadable");
+    }
   }
   p.end();
   if (have && wifiPublicKey(gWifiPk, sk)) {
@@ -277,13 +284,21 @@ inline bool wifiUsbCommitLocked(const WifiList &next) {
 
 // ---------------------------------------------------------------- boot
 
-// First thing in setup: before the display is lit.
+// The very first thing in setup, before Serial.begin: on the chip restart after an hour without
+// a network the backlight goes off at once (the pad's pull-up would light it).
+inline void wifiNetQuietCheck() {
+  gWifiQuietBoot = esp_reset_reason() == ESP_RST_SW && gWifiRtcMarker == kWifiRtcMagic;
+  gWifiRtcMarker = 0;
+  if (gWifiQuietBoot) {
+    displayBl(false);
+  }
+}
+
+// Early in setup, before the display starts.
 inline void wifiNetEarly() {
   if (!gWifiMx) {
     gWifiMx = xSemaphoreCreateMutex();
   }
-  gWifiQuietBoot = esp_reset_reason() == ESP_RST_SW && gWifiRtcMarker == kWifiRtcMagic;
-  gWifiRtcMarker = 0;
   gWifiOtaWaiting = wifiOtaPendingVerify();
   if (gWifiQuietBoot) {
     LOG("wifi: restarted after 60 min without a network, screen stays dark\n");
@@ -475,13 +490,17 @@ inline bool wifiNetImprovJoined() {
 }
 
 // HUECLR: every credential, nrev, the id counter and the key. A new key on demand.
-inline void wifiNetClear() {
+// false: NVS did not erase (tried twice); the caller answers HUEERR nvs.
+inline bool wifiNetClear() {
+  bool erased = false;
   {
     WifiLock l;
-    Preferences p;
-    if (p.begin("wifi", false)) {
-      p.clear();
-      p.end();
+    for (int attempt = 0; attempt < 2 && !erased; attempt++) {
+      Preferences p;
+      if (p.begin("wifi", false)) {
+        erased = p.clear();
+        p.end();
+      }
     }
     wifiListClear(&gWifiList);
     wifiZero(gWifiSk, sizeof(gWifiSk));
@@ -492,12 +511,14 @@ inline void wifiNetClear() {
     gWifiUsbSeq++;
   }
   gWifiDriverErasePending = false;
-  wifiEraseDriverCopy();
+  const bool driverErased = wifiEraseDriverCopy();
   wifiNetImprovAbandon();
   portENTER_CRITICAL(&gWifiIdMux);
   gWifiOnIdPub[0] = 0;
   portEXIT_CRITICAL(&gWifiIdMux);
-  LOGLN("wifi: list and key cleared");
+  LOG("wifi: list and key %s, driver copy %s\n", erased ? "cleared" : "NOT cleared",
+      driverErased ? "erased" : "NOT erased");
+  return erased && driverErased;
 }
 
 // ---------------------------------------------------------------- console (consoleJob task)
@@ -561,12 +582,22 @@ inline void wifiNetReject(uint32_t rev, const char *err) {
 
 // A poll's 200 body: apply its `networks`, if any (console device-api.md, "Applying
 // `networks`"): check, open, write and update, erase, nrev last; or none of it.
-inline void wifiNetApplyFromBody(const char *body) {
+// complete: the body arrived whole (Content-Length and a closed JSON object); a cut body is no
+// body. https: the console URL is https:// (a list is never taken over plain HTTP).
+inline void wifiNetApplyFromBody(const char *body, bool complete, bool https) {
   static NetList nl;
   static char pass[kWifiMaxItems][kWifiPassMax + 1];
   static WifiList held;
+  if (!complete || !wifiJsonComplete(body)) {
+    LOGLN("wifi: poll body incomplete, networks not read");
+    return;
+  }
   const NetParse parsed = wifiParseNetworks(body, &nl);
   if (parsed == NET_ABSENT) {
+    return;
+  }
+  if (!https) {
+    LOGLN("wifi: networks ignored: console URL is not https");
     return;
   }
   if (gWifiRegisteredSeq.load() != gWifiUsbSeq.load()) {
@@ -580,13 +611,19 @@ inline void wifiNetApplyFromBody(const char *body) {
   uint8_t sk[32];
   uint8_t pk[32];
   uint32_t gen = 0;
+  bool keyOk = false;
   {
     WifiLock l;
     held = gWifiList;
     gen = gWifiGen;
-    wifiKeyEnsureLocked();
+    keyOk = wifiKeyEnsureLocked();
     memcpy(sk, gWifiSk, 32);
     memcpy(pk, gWifiPk, 32);
+  }
+  if (!keyOk) {
+    wifiZero(sk, sizeof(sk));
+    LOGLN("wifi: no key pair, networks not opened (next poll)");
+    return;
   }
   char err[kWifiErrMax + 1];
   bool ok = nl.rev != held.nrev && nl.rev != gNetRejectedRev;
@@ -595,9 +632,14 @@ inline void wifiNetApplyFromBody(const char *body) {
     ok = false;
   }
   const String mac = wifiMacHex();
-  if (ok && !wifiOpenNetworks(wifiCrypto(), sk, pk, mac.c_str(), held, nl, pass, err, sizeof(err))) {
-    wifiNetReject(nl.rev, err);
-    ok = false;
+  if (ok) {
+    const WifiOpenResult o = wifiOpenNetworks(wifiCrypto(), sk, pk, mac.c_str(), held, nl, pass, err, sizeof(err));
+    if (o == WIFI_OPEN_REJECT) {
+      wifiNetReject(nl.rev, err);
+    } else if (o == WIFI_OPEN_FAULT) {
+      LOGLN("wifi: local fault opening networks, next poll");  // no net_error, rev not blocked
+    }
+    ok = o == WIFI_OPEN_OK;
   }
   wifiZero(sk, sizeof(sk));
   if (ok) {
@@ -796,7 +838,10 @@ inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy) {
   memset(&in, 0, sizeof(in));
   in.now = static_cast<uint32_t>(now);
   const wl_status_t st = WiFi.status();
-  const bool staUp = st == WL_CONNECTED;
+  // Associated, and with the network the state machine expects (a join is credited only to its
+  // own SSID).
+  const char *want = gWifiJoin.expectSsid();
+  const bool staUp = st == WL_CONNECTED && (!want || WiFi.SSID() == want);
   if (gWifiJoin.joining()) {
     in.connected = staUp && gStaGotIp.load() != gWifiJoinGotIp;
     in.joinFailed = gWifiJoinGone || (gStaDisc.load() != gWifiJoinDisc && now - gWifiJoinAt >= kWifiJoinFailMinMs &&

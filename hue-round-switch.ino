@@ -51,6 +51,8 @@ static void usbPump(unsigned long ms) {
 }
 
 void setup() {
+  // The chip restart after an hour without a network: backlight off before anything else.
+  wifiNetQuietCheck();
   // 2 KB TX ring (core default 256 B): Improv replies and bursts of log lines fit without
   // waiting. Must be set before begin.
   [[maybe_unused]] const bool txRing = Serial.setTxBufferSize(2048) != 0;

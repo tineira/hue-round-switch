@@ -76,6 +76,7 @@ struct Sim {
   std::vector<JoinCred> creds;
   uint32_t nrev = 1;
   std::set<std::string> avail;
+  uint32_t joinDelay = 2 * kSec;  // how long an available network takes to connect
   std::vector<JoinSeen> visible;
   bool connected = false;
   std::string on;
@@ -115,7 +116,7 @@ struct Sim {
       j.onScan(visible.data(), static_cast<uint8_t>(visible.size()));
       scanPending = false;
     }
-    if (!joining.empty() && !connected && avail.count(joining) && now - joinAt >= 2 * kSec) {
+    if (!joining.empty() && !connected && avail.count(joining) && now - joinAt >= joinDelay) {
       connected = true;
       on = joining;
       ap = 1;
@@ -554,7 +555,39 @@ static void testRestarts() {
   }
 }
 
+// The contract's starting values (hue-switch-console#101), pinned as literals.
+static void testContractValues() {
+  CHECK_EQ(kWifiPoorRssi, -75);
+  CHECK_EQ(kWifiRoamMarginDb, 10);
+  CHECK_EQ(kWifiTieDb, 5);
+  CHECK_EQ(kWifiRoamScanMs, 15UL * 60 * 1000);
+  CHECK_EQ(kWifiBackupAfterMs, 3UL * 60 * 1000);
+  CHECK_EQ(kWifiBackupScanMs, 60UL * 1000);
+  CHECK_EQ(kWifiScanIdleMs, 30UL * 1000);
+  CHECK_EQ(kWifiDriverRestartMs, 30UL * 60 * 1000);
+  CHECK_EQ(kWifiChipRestartMs, 60UL * 60 * 1000);
+  CHECK_EQ(kWifiLeaveBackoffMinMs, 10UL * 60 * 1000);
+  CHECK_EQ(kWifiLeaveBackoffMaxMs, 60UL * 60 * 1000);
+}
+
+// A join that connects after the 15 s give-up, before the next attempt starts, is kept.
+static void testLateJoin() {
+  Sim s;
+  s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+  s.avail = {"u1"};
+  s.joinDelay = kWifiJoinTimeoutMs + kSec;  // 16 s: after the give-up, inside the 2 s gap
+  s.visible = {js("Casa", -60)};
+  s.begin();
+  CHECK(s.runUntilOn("u1", 30 * kSec));
+  CHECK_EQ(s.joinsTo("u1"), 1);  // adopted, not killed by a second attempt
+  char id[9];
+  CHECK(s.j.takeJoined(id, sizeof(id)));
+  CHECK_STR(id, "u1");
+}
+
 int main() {
+  testContractValues();
+  testLateJoin();
   testRanking();
   testBackupDelay();
   testLeaveBackup();

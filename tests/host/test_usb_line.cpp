@@ -144,6 +144,9 @@ static void testHueNet() {
   CHECK_EQ(hueNetParse((" backup " + std::string(33, 's')).c_str(), &a), HUENET_ERR_SSID);
   CHECK_EQ(hueNetParse((" backup Casa " + pct(std::string(65, 'p'))).c_str(), &a), HUENET_ERR_PASSWORD);
   CHECK_STR(a.pass, "");  // nothing kept from a refused line
+  // A control byte in the SSID (it would differ from what wifi_list reports).
+  CHECK_EQ(hueNetParse(" backup Ph%01one pw", &a), HUENET_ERR_SSID);
+  CHECK_EQ(hueNetParse(" backup Ph%0Aone pw", &a), HUENET_ERR_SSID);
   // A password with an empty SSID.
   CHECK_EQ(hueNetParse(" backup  pw", &a), HUENET_ERR_PASSWORD);
   CHECK_STR(hueNetReply(HUENET_ERR_SSID), "HUEERR ssid");

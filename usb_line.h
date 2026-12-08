@@ -190,7 +190,11 @@ inline HueNetResult hueNetParse(const char *args, HueNetArgs *out) {
     memset(out->pass, 0, sizeof(out->pass));
     return HUENET_ERR_ENCODING;
   }
-  if (sOver || sl > 32) {
+  bool ctl = false;
+  for (size_t i = 0; i < sl && !sOver; i++) {
+    ctl = ctl || static_cast<uint8_t>(out->ssid[i]) < 0x20;  // stored as reported in wifi_list
+  }
+  if (sOver || sl > 32 || ctl) {
     memset(out->pass, 0, sizeof(out->pass));
     return HUENET_ERR_SSID;
   }

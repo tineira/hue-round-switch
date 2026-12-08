@@ -186,10 +186,28 @@ class WifiJoin {
     return true;
   }
 
+  // The SSID the radio should be on: the network in use, or the one last asked for. nullptr:
+  // unknown (the glue then cannot check it). The glue credits a connection only to this SSID.
+  const char *expectSsid() const {
+    const int k = credIndex(on_ ? onId_ : target_);
+    return k >= 0 ? creds_[k].ssid : nullptr;
+  }
+
   JoinAction tick(const JoinIn &in) {
     JoinAction a;
     memset(&a, 0, sizeof(a));
     const uint32_t now = in.now;
+
+    // A join given up on (timeout) that connects late, before the next one starts: keep it.
+    if (!on_ && in.connected && target_[0] &&
+        (phase_ == P_NEXT || phase_ == P_GAP || phase_ == P_START || phase_ == P_SCAN)) {
+      const bool wasScanning = phase_ == P_SCAN;
+      arrived(now);
+      if (wasScanning) {
+        a.kind = JOIN_SCAN_STOP;
+      }
+      return a;
+    }
 
     if ((phase_ == P_ON || phase_ == P_ON_SCAN) && !in.connected) {
       const bool wasScanning = phase_ == P_ON_SCAN;

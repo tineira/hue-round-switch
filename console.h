@@ -198,8 +198,9 @@ inline uint32_t consoleParsePollSec(const String &h) {
 }
 
 // pollSec (optional): X-Poll-Sec of a 200 or 204, parsed by consoleParsePollSec.
+// truncated (optional): the body is shorter than its Content-Length.
 inline int consoleHttp(const char *method, const String &path, const char *body, String *response,
-                       uint32_t *pollSec = nullptr) {
+                       uint32_t *pollSec = nullptr, bool *truncated = nullptr) {
   char tokLocal[kConsoleTokMax];
   portENTER_CRITICAL(&gConsoleMux);
   strlcpy(tokLocal, gConsoleTokNvs, sizeof(tokLocal));
@@ -242,8 +243,15 @@ inline int consoleHttp(const char *method, const String &path, const char *body,
     *pollSec = consoleParsePollSec(http.header("X-Poll-Sec"));
   }
   // 204 has no body; reading one without Content-Length would wait for the socket to close.
+  if (truncated) {
+    *truncated = false;
+  }
   if (response && code != HTTP_CODE_NO_CONTENT) {
+    const int size = http.getSize();
     *response = http.getString();
+    if (truncated && size >= 0 && static_cast<int>(response->length()) != size) {
+      *truncated = true;
+    }
   }
   http.end();
   consoleNoteHttp(code);
@@ -352,7 +360,8 @@ inline void consoleFetchConfigHttp() {
   wifiNetAppendQuery(path);
   String body;
   uint32_t pollSec = 0;
-  const int code = consoleHttp("GET", path, nullptr, &body, &pollSec);
+  bool truncated = false;
+  const int code = consoleHttp("GET", path, nullptr, &body, &pollSec, &truncated);
   LOG("console GET config %d poll %us\n", code, static_cast<unsigned>(pollSec));
   if (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT) {
     gConsolePollSec = pollSec;
@@ -375,10 +384,18 @@ inline void consoleFetchConfigHttp() {
     }
     return;
   }
+  // A cut body (short of its Content-Length, or a JSON object that never closes) is no body:
+  // nothing applied (no offer, no `networks`, no config), nothing reported; the next poll brings
+  // it again.
+  const bool complete = !truncated && wifiJsonComplete(body.c_str());
+  if (!complete) {
+    LOG("console config body cut (%u bytes), ignored\n", body.length());
+    return;
+  }
   // Whatever the rev: while an update is offered the console answers 200 with an unchanged rev.
   otaParseOffer(body.c_str());
   // Likewise a `networks` list (applied here, in the console task: opening it is crypto work).
-  wifiNetApplyFromBody(body.c_str());
+  wifiNetApplyFromBody(body.c_str(), complete, strncmp(consoleUrl(), "https://", 8) == 0);
   if (epoch != gConsoleEpoch || !gConsoleConfigQ) {
     return;
   }

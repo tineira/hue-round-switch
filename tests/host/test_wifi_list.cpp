@@ -454,7 +454,7 @@ static void testCheck() {
   CHECK_STR(err, "missing:c7");
   // A `u` id the switch no longer has (erased by a USB write) is missing too.
   CHECK(!wifiCheckNetworks(held, netList(5, {item("u0", WIFI_PRIMARY, false, "Casa")}), err, sizeof(err)));
-  CHECK_STR(err, "missing:u0");
+  CHECK_STR(err, "list");
 }
 
 // ---------------------------------------------------------------- sealed format (step 2)
@@ -574,7 +574,7 @@ static bool apply(const NetList &nl, const char *onId, char *err, size_t cap) {
   uint8_t pk[32];
   testPk(pk);
   char pass[kWifiMaxItems][kWifiPassMax + 1];
-  if (!wifiOpenNetworks(kHostCrypto, kSealTestSk, pk, kSealTestMac, held, nl, pass, err, cap)) {
+  if (wifiOpenNetworks(kHostCrypto, kSealTestSk, pk, kSealTestMac, held, nl, pass, err, cap) != WIFI_OPEN_OK) {
     return false;
   }
   WifiList next;
@@ -640,7 +640,8 @@ static void testPowerCut() {
   const size_t total = Preferences::writeLog().size();
   CHECK(total >= 4);
   const std::string finalIds = ids(loadList());
-  CHECK_STR(finalIds, "u1+next,c4,c5,u2+kept");
+  // u2 (the backup) is dropped while the switch is on u1: kept, or erased at once (P2-2).
+  CHECK_STR(finalIds, kEraseDroppedWithoutSameRole ? "u1+next,c4,c5" : "u1+next,c4,c5,u2+kept");
 
   for (size_t cut = 0; cut < total; cut++) {
     resetNvs();
@@ -687,58 +688,167 @@ static void testEraseRules() {
   wifiPlanApply(held, promoted, pass, "u2", &next);
   CHECK_STR(ids(next), "c4,u2,u3,u1+kept");
   WifiList after;
-  CHECK(!wifiPlanJoined(next, "u2", &after));
-  CHECK(!wifiPlanJoined(next, "u3", &after));  // another home role does not count either
-  // Joining c4 (listed, same role) lets u1 go.
+  wifiPlanJoined(next, "u2", &after);
+  CHECK_STR(ids(after), "c4,u2,u3,u1+kept");
+  wifiPlanJoined(next, "u3", &after);  // another home role does not count either
+  CHECK_STR(ids(after), "c4,u2,u3,u1+kept");
+  // Joining c4 (listed, same role) lets u1 go, and marks c4 "joined once".
   CHECK(wifiPlanJoined(next, "c4", &after));
   CHECK_STR(ids(after), "c4,u2,u3");
+  CHECK(byId(after, "c4")->joined);
+  CHECK(!byId(next, "c4")->joined);
   // Already on c4 when the list arrives: u1 goes at once.
   wifiPlanApply(held, promoted, pass, "c4", &next);
   CHECK_STR(ids(next), "c4,u2,u3");
   // Joining the kept credential itself (last resort) does not erase it.
   wifiPlanApply(held, promoted, pass, "u1", &next);
-  CHECK(!wifiPlanJoined(next, "u1", &after));
+  wifiPlanJoined(next, "u1", &after);
+  CHECK_STR(ids(after), "c4,u2,u3,u1+kept");
 
-  // A dropped backup and a removed role (secondary gone from the list) are kept and marked
-  // while kEraseDroppedWithoutSameRole is false (docs-fix P2-2, parked for Tomas).
-  CHECK(!kEraseDroppedWithoutSameRole);
+  // P2-2 (decided by Tomas: erase; the tests run with both values). A dropped backup and a
+  // removed role (secondary gone from the list): never touched by the same-role rule.
   const NetList noBackup = netList(9, {item("u1", WIFI_PRIMARY, false, "Casa")});
   WifiList h2 = list({cred("u1", WIFI_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_BACKUP, false, "Phone", "b"),
                       cred("u3", WIFI_SECONDARY, false, "Of", "s")},
                      8, 3);
   wifiPlanApply(h2, noBackup, pass, "u1", &next);
-  CHECK_STR(ids(next), "u1,u2+kept,u3+kept");
-  CHECK(!wifiPlanJoined(next, "u1", &after));
-  // Kept ones are not reported to the console.
-  String js;
-  wifiListJson(next, js);
-  CHECK(strstr(js.c_str(), "u2") == nullptr);
+  if (kEraseDroppedWithoutSameRole) {
+    CHECK_STR(ids(next), "u1");  // not on them: erased at once
+  } else {
+    CHECK_STR(ids(next), "u1,u2+kept,u3+kept");
+    wifiPlanJoined(next, "u1", &after);
+    CHECK_STR(ids(after), "u1,u2+kept,u3+kept");
+    // Kept ones are not reported to the console.
+    String js;
+    wifiListJson(next, js);
+    CHECK(strstr(js.c_str(), "u2") == nullptr);
+  }
+  // On the backup when it is dropped: kept while on it (never erased on leaving), erased at the
+  // next successful join of another credential; rejoining it keeps it.
+  wifiPlanApply(h2, noBackup, pass, "u2", &next);
+  CHECK(byId(next, "u2") && byId(next, "u2")->dropped);
+  wifiPlanJoined(next, "u2", &after);
+  CHECK(byId(after, "u2") != nullptr);
+  wifiPlanJoined(next, "u1", &after);
+  CHECK_EQ(byId(after, "u2") == nullptr, kEraseDroppedWithoutSameRole);
+  // After a reboot (no credential in use, nothing joined yet): nothing erased until a join.
+  WifiList rebooted = next;
+  WifiList none;
+  wifiPlanApply(rebooted, noBackup, pass, "u2", &none);
+  CHECK(byId(none, "u2") != nullptr);
+  wifiPlanJoined(rebooted, "u1", &after);
+  CHECK_EQ(byId(after, "u2") == nullptr, kEraseDroppedWithoutSameRole);
+  // The same-role rule is untouched by the constant: a dropped primary waits for a primary join.
+  const NetList promoted2 = netList(10, {item("c4", WIFI_PRIMARY, false, "Casa")});
+  WifiList h7 = list({cred("u1", WIFI_PRIMARY, false, "Casa", "old"), cred("c4", WIFI_PRIMARY, true, "Casa", "new")}, 9, 1);
+  wifiPlanApply(h7, promoted2, pass, nullptr, &next);
+  CHECK_STR(ids(next), "c4,u1+kept");
 
-  // Kept: at most one per role (the newest drop, unless an older one is in use) and two in all.
+  // Kept: at most one per role and two in all.
   WifiList h3 = list({cred("c6", WIFI_PRIMARY, false, "Casa", "a"), cred("u7", WIFI_BACKUP, false, "P3", "b"),
                       cred("u2", WIFI_BACKUP, false, "P1", "b", true), cred("u5", WIFI_BACKUP, false, "P2", "b", true)},
                      9, 7);
   const NetList newBackup = netList(10, {item("c6", WIFI_PRIMARY, false, "Casa"), item("c8", WIFI_BACKUP, false, "P4", "x")});
   char pw[kWifiMaxItems][kWifiPassMax + 1] = {};
   wifiPlanApply(h3, newBackup, pw, "c6", &next);
-  CHECK_STR(ids(next), "c6,c8,u7+kept");
+  CHECK_STR(ids(next), kEraseDroppedWithoutSameRole ? "c6,c8" : "c6,c8,u7+kept");
   wifiPlanApply(h3, newBackup, pw, "u2", &next);  // on the oldest kept one: it stays
   CHECK_STR(ids(next), "c6,c8,u2+kept");
-  // Two in all: home roles win over the backup.
+  // One per role: one the switch has joined wins over newer ones it never joined.
+  WifiList h6 = h3;
+  for (uint8_t i = 0; i < h6.n; i++) {
+    h6.c[i].joined = strcmp(h6.c[i].id, "u5") == 0;
+  }
+  wifiPlanApply(h6, newBackup, pw, "c6", &next);
+  CHECK_STR(ids(next), kEraseDroppedWithoutSameRole ? "c6,c8" : "c6,c8,u5+kept");
+  // Two in all: home roles win over the backup; then joined over never joined.
   WifiList h5 = list({cred("c9", WIFI_PRIMARY, false, "Casa", "a"), cred("u1", WIFI_PRIMARY, false, "Old", "a", true),
                       cred("u3", WIFI_SECONDARY, false, "Of", "s"), cred("u2", WIFI_BACKUP, false, "P1", "b")},
                      9, 7);
   const NetList onlyPrimary = netList(12, {item("c9", WIFI_PRIMARY, false, "Casa")});
-  wifiPlanApply(h5, onlyPrimary, pw, "u2", &next);  // on the backup: it stays, the oldest home goes
-  CHECK_STR(ids(next), "c9,u3+kept,u2+kept");
+  wifiPlanApply(h5, onlyPrimary, pw, "u2", &next);  // on the backup: it stays
+  CHECK_STR(ids(next), kEraseDroppedWithoutSameRole ? "c9,u1+kept,u2+kept" : "c9,u3+kept,u2+kept");
   wifiPlanApply(h5, onlyPrimary, pw, nullptr, &next);  // on none of them: the backup goes first
-  CHECK_STR(ids(next), "c9,u1+kept,u3+kept");
+  CHECK_STR(ids(next), kEraseDroppedWithoutSameRole ? "c9,u1+kept" : "c9,u1+kept,u3+kept");
+  if (!kEraseDroppedWithoutSameRole) {
+    // Same roles: the one never joined goes before the one joined, even if it is newer.
+    WifiList h8 = list({cred("c9", WIFI_PRIMARY, false, "Casa", "a"), cred("u1", WIFI_PRIMARY, false, "Old", "a", true),
+                        cred("u3", WIFI_SECONDARY, false, "Of", "s"), cred("u4", WIFI_BACKUP, false, "P1", "b", true),
+                        cred("u2", WIFI_BACKUP, false, "P2", "b")},
+                       9, 7);
+    for (uint8_t i = 0; i < h8.n; i++) {
+      h8.c[i].joined = strcmp(h8.c[i].id, "u3") == 0;
+    }
+    // Kept candidates: u1 (primary), u3 (secondary, joined) and the newest backup: the backup goes.
+    wifiPlanApply(h8, onlyPrimary, pw, nullptr, &next);
+    CHECK_STR(ids(next), "c9,u1+kept,u3+kept");
+  }
   // A listed id that had been dropped comes back unmarked.
   WifiList h4 = list({cred("c6", WIFI_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_BACKUP, false, "P1", "b", true)}, 9, 7);
   const NetList back = netList(11, {item("c6", WIFI_PRIMARY, false, "Casa"), item("u2", WIFI_BACKUP, false, "P1")});
   wifiPlanApply(h4, back, pw, "c6", &next);
   CHECK_STR(ids(next), "c6,u2");
   CHECK_EQ(wifiKeptCount(next), 0);
+}
+
+// The fixes from the review: local faults, cut bodies, control bytes, `u` ids.
+static bool failX25519(uint8_t *, const uint8_t *, const uint8_t *) { return false; }
+static const SealCrypto kFailCrypto = {failX25519, hostHkdf, hostGcmOpen, hostWipe};
+
+static void testReviewFixes() {
+  uint8_t pk[32];
+  testPk(pk);
+  char pass[kWifiMaxItems][kWifiPassMax + 1];
+  char err[17] = "unset";
+  const NetList nl = netList(5, {item("u1", WIFI_PRIMARY, false, "Casa"), item("c4", WIFI_PRIMARY, true, "Casa", kSealCasa)});
+  // A crypto call that fails locally is a fault: no net_error, the next poll tries again.
+  CHECK_EQ(wifiOpenNetworks(kFailCrypto, kSealTestSk, pk, kSealTestMac, kHeld0, nl, pass, err, sizeof(err)), WIFI_OPEN_FAULT);
+  CHECK_STR(err, "unset");
+  CHECK(sealIsLocalFault(SEAL_CRYPTO));
+  CHECK(sealIsLocalFault(SEAL_BAD_INPUT));
+  CHECK(!sealIsLocalFault(SEAL_TAG));
+  CHECK(!sealIsLocalFault(SEAL_ZERO_SHARED));
+  CHECK(!sealIsLocalFault(SEAL_BAD_VERSION));
+  // A blob that does not open is still `open:<id>`.
+  const NetList bad = netList(5, {item("u1", WIFI_PRIMARY, false, "Casa"), item("c4", WIFI_PRIMARY, true, "Casa", kSealVersion2)});
+  CHECK_EQ(wifiOpenNetworks(kHostCrypto, kSealTestSk, pk, kSealTestMac, kHeld0, bad, pass, err, sizeof(err)), WIFI_OPEN_REJECT);
+  CHECK_STR(err, "open:c4");
+  CHECK_EQ(wifiOpenNetworks(kZeroCrypto, kSealTestSk, pk, kSealTestMac, kHeld0, nl, pass, err, sizeof(err)), WIFI_OPEN_REJECT);
+
+  // A cut poll body is no body.
+  CHECK(wifiJsonComplete("{\"rev\":1,\"networks\":{\"rev\":2,\"items\":[]}}"));
+  CHECK(wifiJsonComplete("  {\"a\":\"}{][\\\"\"}\r\n"));
+  CHECK(!wifiJsonComplete("{\"rev\":1,\"networks\":{\"rev\":2,\"items\":["));
+  CHECK(!wifiJsonComplete("{\"rev\":1,\"ssid\":\"Ca"));
+  CHECK(!wifiJsonComplete("{\"a\":1}}"));
+  CHECK(!wifiJsonComplete("{\"a\":1} x"));
+  CHECK(!wifiJsonComplete(""));
+  CHECK(!wifiJsonComplete(nullptr));
+
+  // Control bytes in an SSID: refused at the USB write and in a list.
+  WifiList next;
+  char id[9];
+  CHECK_EQ(wifiPlanUsbWrite(kHeld0, WIFI_BACKUP, "Ph\x01one", "x", &next, id, sizeof(id)), WIFI_USB_BAD);
+  CHECK_EQ(wifiPlanUsbWrite(kHeld0, WIFI_BACKUP, "Phone", "x", &next, id, sizeof(id)), WIFI_USB_OK);
+  NetList parsed;
+  CHECK_EQ(wifiParseNetworks("{\"networks\":{\"rev\":3,\"items\":[{\"id\":\"c1\",\"role\":\"primary\","
+                             "\"next\":false,\"ssid\":\"Ca\\u0001sa\",\"sealed\":\"x\"}]}}",
+                             &parsed),
+           NET_OK);
+  CHECK(!wifiCheckNetworks(kHeld0, parsed, err, sizeof(err)));
+  CHECK_STR(err, "list");
+  // A `u` id the switch does not hold is never sent back by the console: `list`.
+  CHECK(!wifiCheckNetworks(kHeld0, netList(5, {item("u1", WIFI_PRIMARY, false, "Casa"), item("u9", WIFI_BACKUP, false, "X", "s")}),
+                           err, sizeof(err)));
+  CHECK_STR(err, "list");
+
+  // The "joined once" bit survives NVS.
+  resetNvs();
+  WifiList j = kHeld0;
+  j.c[0].joined = true;
+  seed(j);
+  CHECK(byId(loadList(), "u1")->joined);
+  CHECK(!byId(loadList(), "u2")->joined);
 }
 
 static void testStoreRoundTrip() {
@@ -778,10 +888,12 @@ int main() {
   testPowerCut();
   testEraseRules();
   testStoreRoundTrip();
+  testReviewFixes();
   if (gFailures) {
-    fprintf(stderr, "test_wifi_list: %d of %d checks failed\n", gFailures, gChecks);
+    fprintf(stderr, "test_wifi_list (erase dropped %d): %d of %d checks failed\n", kEraseDroppedWithoutSameRole,
+            gFailures, gChecks);
     return 1;
   }
-  printf("test_wifi_list: %d checks ok\n", gChecks);
+  printf("test_wifi_list (erase dropped %d): %d checks ok\n", kEraseDroppedWithoutSameRole, gChecks);
   return 0;
 }

@@ -38,16 +38,23 @@ static const size_t kWifiSsidMax = 32;
 static const size_t kWifiPassMax = 64;
 static const size_t kWifiErrMax = 16;  // "missing:" + 8
 
-// Docs-fix P2-2 (parked for Tomas, `decision`): a dropped `backup`, or a credential whose role
-// the list no longer has, is kept (marked dropped, not reported, tried last) when false. true
-// erases it at once, or when the switch leaves it if it is on it.
-static const bool kEraseDroppedWithoutSameRole = false;
+// Docs-fix P2-2, decided by Tomas (2026-12-08): erase. Applies only to a kept `backup` or a kept
+// credential whose role has no listed credential at all, never to a home credential kept by the
+// same-role rule. It goes at once if the switch is not on it, otherwise after the switch's next
+// successful join of another credential (never on leaving it: the switch can always go back).
+// After a reboot, the same: it goes at the next join of another credential. The host tests build
+// with both values (WIFI_ERASE_DROPPED_WITHOUT_SAME_ROLE=0 and 1).
+#ifndef WIFI_ERASE_DROPPED_WITHOUT_SAME_ROLE
+#define WIFI_ERASE_DROPPED_WITHOUT_SAME_ROLE 1
+#endif
+static const bool kEraseDroppedWithoutSameRole = WIFI_ERASE_DROPPED_WITHOUT_SAME_ROLE != 0;
 
 struct WifiCred {
   char id[kWifiIdMax + 1];
   uint8_t role;
   bool next;
   bool dropped;  // left out of the list by the console, kept until it may be erased
+  bool joined;   // the switch has joined it at least once (ranks kept credentials)
   char ssid[kWifiSsidMax + 1];
   char pass[kWifiPassMax + 1];
 };
@@ -110,12 +117,17 @@ inline bool wifiIdValid(const char *s) {
   return true;
 }
 
-// 1-32 bytes. SSIDs are raw UTF-8; a zero byte cannot be carried.
+// 1-32 bytes of raw UTF-8, no control byte (below 0x20), so wifi_list reports what is stored.
 inline bool wifiSsidValid(const char *s) {
   if (!s) {
     return false;
   }
   const size_t n = strlen(s);
+  for (size_t i = 0; i < n; i++) {
+    if (static_cast<uint8_t>(s[i]) < 0x20) {
+      return false;
+    }
+  }
   return n >= 1 && n <= kWifiSsidMax;
 }
 
@@ -187,7 +199,7 @@ inline size_t wifiCredEncode(const WifiCred &c, uint8_t *out, size_t cap) {
   }
   out[0] = kWifiBlobVersion;
   out[1] = c.role;
-  out[2] = static_cast<uint8_t>((c.next ? 1 : 0) | (c.dropped ? 2 : 0));
+  out[2] = static_cast<uint8_t>((c.next ? 1 : 0) | (c.dropped ? 2 : 0) | (c.joined ? 4 : 0));
   out[3] = static_cast<uint8_t>(s);
   memcpy(out + 4, c.ssid, s);
   out[4 + s] = static_cast<uint8_t>(p);
@@ -196,7 +208,7 @@ inline size_t wifiCredEncode(const WifiCred &c, uint8_t *out, size_t cap) {
 }
 
 inline bool wifiCredDecode(const char *id, const uint8_t *b, size_t n, WifiCred *c) {
-  if (n < 5 || b[0] != kWifiBlobVersion || b[1] > WIFI_BACKUP || (b[2] & ~3u)) {
+  if (n < 5 || b[0] != kWifiBlobVersion || b[1] > WIFI_BACKUP || (b[2] & ~7u)) {
     return false;
   }
   const size_t s = b[3];
@@ -215,6 +227,7 @@ inline bool wifiCredDecode(const char *id, const uint8_t *b, size_t n, WifiCred 
   c->role = b[1];
   c->next = (b[2] & 1) != 0;
   c->dropped = (b[2] & 2) != 0;
+  c->joined = (b[2] & 4) != 0;
   memcpy(c->ssid, b + 4, s);
   memcpy(c->pass, b + 5 + s, p);
   return true;
@@ -320,7 +333,8 @@ bool wifiStoreEraseCred(P &p, const char *id) {
 }
 
 inline bool wifiCredSame(const WifiCred &a, const WifiCred &b) {
-  return a.role == b.role && a.next == b.next && a.dropped == b.dropped && strcmp(a.ssid, b.ssid) == 0 &&
+  return a.role == b.role && a.next == b.next && a.dropped == b.dropped && a.joined == b.joined &&
+         strcmp(a.ssid, b.ssid) == 0 &&
          strcmp(a.pass, b.pass) == 0;
 }
 
@@ -421,9 +435,9 @@ inline uint8_t wifiKeptCount(const WifiList &l) {
   return kept;
 }
 
-// Kept credentials: at most one per role (the one in use wins, else the newest drop) and
-// kWifiMaxKept in all (the one in use wins, then home roles over the backup, then the newest).
-// Same rule as the Simple firmware.
+// Kept credentials: at most one per role (the one in use wins, then one the switch has joined,
+// then the newest drop) and kWifiMaxKept in all (the one in use wins, then home roles over the
+// backup, then joined over never joined, then the newest).
 inline void wifiTrimKept(WifiList *l, const char *onId) {
   auto inUse = [&](uint8_t i) { return onId && strcmp(l->c[i].id, onId) == 0; };
   for (uint8_t role = WIFI_PRIMARY; role <= WIFI_BACKUP; role++) {
@@ -432,8 +446,10 @@ inline void wifiTrimKept(WifiList *l, const char *onId) {
       for (uint8_t i = 0; i < l->n; i++) {
         if (l->c[i].dropped && l->c[i].role == role) {
           count++;
-          if (keep < 0 || !inUse(static_cast<uint8_t>(keep))) {
-            keep = i;  // the last (newest) one, unless an earlier one is in use
+          const bool keepFixed = keep >= 0 && (inUse(static_cast<uint8_t>(keep)) ||
+                                               (l->c[keep].joined && !l->c[i].joined && !inUse(i)));
+          if (!keepFixed) {
+            keep = i;  // the newest, unless an earlier one is in use or joined (and this not)
           }
         }
       }
@@ -454,9 +470,20 @@ inline void wifiTrimKept(WifiList *l, const char *onId) {
       if (!l->c[i].dropped || inUse(i)) {
         continue;
       }
-      if (victim < 0 || (l->c[i].role == WIFI_BACKUP && l->c[victim].role != WIFI_BACKUP)) {
-        victim = i;  // the oldest, a backup first
+      if (victim < 0) {
+        victim = i;
+        continue;
       }
+      const WifiCred &v = l->c[victim];
+      const WifiCred &c = l->c[i];
+      const bool cBackup = c.role == WIFI_BACKUP, vBackup = v.role == WIFI_BACKUP;
+      if (cBackup != vBackup) {
+        if (cBackup) {
+          victim = i;  // a backup goes before a home credential
+        }
+      } else if (c.joined != v.joined && !c.joined) {
+        victim = i;  // then one never joined
+      }  // else the oldest (earlier index) stays the victim
     }
     if (victim < 0) {
       break;
@@ -482,7 +509,8 @@ inline bool wifiMayErase(const WifiList &l, const WifiCred &d, const char *onId)
     const int k = onId ? wifiFind(l, onId) : -1;
     return k >= 0 && !onIt && !l.c[k].dropped && l.c[k].role == d.role;
   }
-  // A dropped `backup`, or a role the list no longer has.
+  // A dropped `backup`, or a role the list no longer has (P2-2): at once if the switch is not on
+  // it; if it is, at its next join of another credential (wifiPlanJoined with that id).
   return kEraseDroppedWithoutSameRole && !onIt;
 }
 
@@ -510,8 +538,8 @@ enum WifiUsbResult : uint8_t { WIFI_USB_OK = 0, WIFI_USB_COUNTER, WIFI_USB_BAD }
 inline WifiUsbResult wifiPlanUsbWrite(const WifiList &held, uint8_t role, const char *ssid, const char *pass,
                                       WifiList *next, char *newId, size_t newIdCap) {
   if (role > WIFI_BACKUP || !ssid || !pass || strlen(ssid) > kWifiSsidMax || strlen(pass) > kWifiPassMax ||
-      (!ssid[0] && pass[0])) {
-    return WIFI_USB_BAD;
+      (!ssid[0] && pass[0]) || (ssid[0] && !wifiSsidValid(ssid))) {
+    return WIFI_USB_BAD;  // a control byte in the SSID is refused too
   }
   *next = held;
   if (newIdCap) {
@@ -1083,6 +1111,11 @@ inline bool wifiCheckNetworks(const WifiList &held, const NetList &nl, char *err
     *slot = true;
     // A held id accepts only a change of `next`.
     const int k = wifiFind(held, it.id);
+    // `u` ids are the board's: one it does not hold (erased by a USB write) is never sent back.
+    if (k < 0 && it.id[0] == 'u') {
+      wifiErrSet(err, cap, "list", nullptr);
+      return false;
+    }
     if (k >= 0 && (held.c[k].role != it.role || strcmp(held.c[k].ssid, it.ssid) != 0)) {
       wifiErrSet(err, cap, "list", nullptr);
       return false;
@@ -1102,9 +1135,16 @@ inline bool wifiCheckNetworks(const WifiList &held, const NetList &nl, char *err
   return true;
 }
 
+enum WifiOpenResult : uint8_t { WIFI_OPEN_OK = 0, WIFI_OPEN_REJECT, WIFI_OPEN_FAULT };
+
+// A local fault (a crypto call failed, bad local input): not the blob's fault, so no net_error;
+// the next poll tries again. Everything else that fails to open is `open:<id>`.
+inline bool sealIsLocalFault(SealResult r) { return r == SEAL_CRYPTO || r == SEAL_BAD_INPUT; }
+
 // Step 2: opens every item the switch does not hold. pass[i] gets item i's password ("" for held
-// ids). false: err holds `open:<id>` (the first that fails); every pass is wiped then.
-inline bool wifiOpenNetworks(const SealCrypto &crypto, const uint8_t sk[32], const uint8_t pk[32], const char *mac,
+// ids). REJECT: err holds `open:<id>` (the first that fails). FAULT: a local fault, err untouched.
+// Either way every pass is wiped.
+inline WifiOpenResult wifiOpenNetworks(const SealCrypto &crypto, const uint8_t sk[32], const uint8_t pk[32], const char *mac,
                              const WifiList &held, const NetList &nl, char (*pass)[kWifiPassMax + 1], char *err,
                              size_t cap) {
   for (uint8_t i = 0; i < nl.n; i++) {
@@ -1121,11 +1161,14 @@ inline bool wifiOpenNetworks(const SealCrypto &crypto, const uint8_t sk[32], con
       for (uint8_t j = 0; j < nl.n; j++) {
         wifiWipe(pass[j], kWifiPassMax + 1);
       }
+      if (sealIsLocalFault(r)) {
+        return WIFI_OPEN_FAULT;
+      }
       wifiErrSet(err, cap, "open", it.id);
-      return false;
+      return WIFI_OPEN_REJECT;
     }
   }
-  return true;
+  return WIFI_OPEN_OK;
 }
 
 // Steps 3-4 in RAM: the list as `nl` says, plus the dropped credentials that must be kept.
@@ -1173,8 +1216,65 @@ inline void wifiPlanApply(const WifiList &held, const NetList &nl, char (*pass)[
   wifiTrimKept(next, onId);
 }
 
-// The switch joined `id`: dropped credentials that waited for it may go. true: changed.
+// The switch joined `id`: it is marked "joined once", and dropped credentials that waited for it
+// may go. true: changed.
 inline bool wifiPlanJoined(const WifiList &held, const char *id, WifiList *next) {
   *next = held;
-  return wifiEraseAllowed(next, id);
+  bool changed = false;
+  const int k = wifiFind(*next, id);
+  if (k >= 0 && !next->c[k].joined) {
+    next->c[k].joined = true;
+    changed = true;
+  }
+  return wifiEraseAllowed(next, id) || changed;
+}
+
+// A poll body that arrived whole: one JSON object whose braces and brackets balance (outside
+// strings) and close at the end. A cut body is treated as no body (nothing applied or reported).
+inline bool wifiJsonComplete(const char *s) {
+  if (!s) {
+    return false;
+  }
+  while (*s == ' ' || *s == '\n' || *s == '\r' || *s == '\t') {
+    s++;
+  }
+  if (*s != '{') {
+    return false;
+  }
+  int depth = 0;
+  bool inStr = false;
+  const char *end = nullptr;
+  for (const char *p = s; *p; p++) {
+    const char c = *p;
+    if (inStr) {
+      if (c == '\\' && p[1]) {
+        p++;
+      } else if (c == '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      inStr = true;
+    } else if (c == '{' || c == '[') {
+      depth++;
+    } else if (c == '}' || c == ']') {
+      if (--depth < 0) {
+        return false;
+      }
+      if (depth == 0) {
+        end = p;
+        break;
+      }
+    }
+  }
+  if (!end) {
+    return false;
+  }
+  for (const char *p = end + 1; *p; p++) {
+    if (*p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') {
+      return false;
+    }
+  }
+  return true;
 }
