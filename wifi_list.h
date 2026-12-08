@@ -220,7 +220,7 @@ inline bool wifiCredDecode(const char *id, const uint8_t *b, size_t n, WifiCred 
   return true;
 }
 
-inline void wifiCredKey(const char *id, char *key, size_t cap) { snprintf(key, cap, "n_%s", id); }
+inline void wifiCredKey(const char *id, char *key, size_t cap) { snprintf(key, cap, "n_%.8s", id); }
 
 // ---------------------------------------------------------------- NVS (P: Preferences or the stub)
 
@@ -358,14 +358,21 @@ bool wifiStoreCommit(P &p, const WifiList &from, const WifiList &to) {
       }
     }
   }
-  if (grows || shrinks) {
-    n = 0;
-    for (uint8_t i = 0; i < to.n; i++) {
-      wifiCopyStr(ids[n++], sizeof(ids[0]), to.c[i].id);
+  // The final index: also when only the order changed, or when a power cut left a superset
+  // behind (the order is meaningful: kept credentials are oldest first).
+  (void)shrinks;
+  n = 0;
+  String want;
+  for (uint8_t i = 0; i < to.n; i++) {
+    wifiCopyStr(ids[n++], sizeof(ids[0]), to.c[i].id);
+    if (i) {
+      want += ",";
     }
-    if (!wifiStoreWriteIndex(p, ids, n)) {
-      return false;
-    }
+    want += to.c[i].id;
+  }
+  const String have = p.getString("ids", "");
+  if (strcmp(have.c_str(), want.c_str()) != 0 && !wifiStoreWriteIndex(p, ids, n)) {
+    return false;
   }
   return true;
 }
