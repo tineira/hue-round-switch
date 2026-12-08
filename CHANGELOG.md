@@ -4,6 +4,13 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.8.0 — 2026-12-08
+
+- A page can now use the new Fill look, chosen in the console: the whole circle is the switch. Tap anywhere to turn the page on or off, double tap for the second action (for example the next scene), slide up or down anywhere to dim, and swipe left or right to change page. The light fills the circle up to its brightness, with the page and scene names on top.
+- While the Hue Bridge is slow to answer, a small light circles the edge of the screen until it does, so you know your tap was taken. If the Bridge doesn't answer, the screen goes back to how it was and the edge turns red for a moment; tap again to retry.
+- Taps right after dimming, quick double taps and fast swipes are recognised more reliably.
+- If the switch ever stops responding, it now restarts by itself after a few seconds.
+
 ### 0.7.0 — 2026-12-07
 
 - The screen responds much faster: changing page takes about a fifth of the time it took before, and the button and ring follow your finger right away.
