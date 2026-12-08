@@ -62,9 +62,33 @@ static const int16_t kSwipeMinPx = 40;
 static const uint16_t kColYellow = 0xFFE0;
 static const int16_t kTokenMarkY = 229;  // In the ring's gap at 6 o'clock
 static const unsigned long kStateFreshMs = 5000;  // Older on/off state: a toggle asks the Bridge first
-static const unsigned long kFlashMs = 700;
 static const unsigned long kRefreshAfterCmdMs = 1500;
 static const unsigned long kLightPollMs = 20000;
+// Honest feedback while the Bridge answers (TIN-1503). A command that has no answer after
+// kCometDelayMs gets a comet circling the rim until the result: a short arc with a fainter
+// tail, over a halo, near the glass edge. A slow success ends with a brief thin ring; a
+// failure turns the rim red for kFailRimMs. Fast answers show nothing extra.
+static const unsigned long kCometDelayMs = 400;
+static const unsigned long kCometRevMs = 1000;      // one turn per second
+static const unsigned long kCometFrameMs = 20;
+static const unsigned long kCometMaxMs = 20000;     // no answer at all: stop circling
+static const unsigned long kConfirmRingMs = 250;
+static const unsigned long kFailRimMs = 4000;
+static const float kCometSpanDeg = 40.0f;
+static const float kRimMarginDeg = 3.0f;            // restore a little past what was drawn
+// fillArc radii (rOuter, rInner): rInner is lowered by one inside the library, so (117, 114)
+// covers r 113.5..117.5, a 4 px band centred near r 116.
+static const int16_t kRimCoreOuter = 117;
+static const int16_t kRimCoreInner = 114;
+static const int16_t kRimHaloOuter = 119;
+static const int16_t kRimHaloInner = 112;
+static const int16_t kRimThinOuter = 117;
+static const int16_t kRimThinInner = 116;
+static const int16_t kRimThinHaloOuter = 118;
+static const int16_t kRimThinHaloInner = 115;
+// What the rim restore repaints: a band one pixel wider than the halo on each side.
+static const int16_t kRimRestoreOuter = kRimHaloOuter + 1;
+static const int16_t kRimRestoreInner = kRimHaloInner - 1;
 
 inline UiScreen gUi = UI_BOOT;
 inline UiScreen gUiPainted = (UiScreen)255;
@@ -90,8 +114,26 @@ inline unsigned long gLightPollMs = 0;
 inline unsigned long gLightStateMs = 0;
 inline unsigned long gTapStateMs = 0;
 inline unsigned long gDblStateMs = 0;
-inline bool gUiFlashing = false;
-inline unsigned long gUiFlashUntil = 0;
+enum UiRimMode : uint8_t { RIM_NONE = 0, RIM_COMET, RIM_CONFIRM, RIM_FAIL };
+inline UiRimMode gRimMode = RIM_NONE;
+inline bool gRimDrawn = false;     // overlay pixels are on the canvas
+inline bool gRimDirty = false;     // the face drew since the overlay was drawn
+inline float gRimHeadDrawn = 0;    // comet head angle on the canvas (fillArc degrees)
+inline unsigned long gRimStartMs = 0;
+inline unsigned long gRimFrameMs = 0;
+inline unsigned long gRimUntilMs = 0;
+// The last user command (tap, double tap, dim release) still waiting for the Bridge.
+inline bool gFbPending = false;
+inline uint32_t gFbGen = 0;
+inline unsigned long gFbSinceMs = 0;
+// The face state before the optimistic paint of that command, put back if it fails.
+struct UiFbSnap {
+  bool lightOn, lightKnown, tapOn, tapKnown, dblOn, dblKnown, briKnown, sceneHave;
+  int bri;
+  char scene[49];
+};
+inline UiFbSnap gFbSnap{};
+inline UiFbSnap gDragSnap{};  // taken when a dim drag starts
 inline bool gRefreshAt = false;
 inline unsigned long gRefreshAtMs = 0;
 inline unsigned long gTouchLastPtMs = 0;
@@ -245,6 +287,7 @@ inline void uiDrawLevel() {
     return;
   }
   PERF_SCOPE("level");
+  gRimDirty = true;
   const PageTheme *t = uiTheme();
   const int pct = gBriKnown ? gBriPct : 0;
   const uint16_t fillCol = uiLightLit() ? t->accent : colorMix565(t->accent, t->ringTrack, 40);
@@ -288,6 +331,7 @@ inline void uiIdleEnter() {
   gSecondTap = false;
   gUiPressed = false;
   displayIdlePanel();
+  gRimDrawn = false;  // the canvas is black now
   pagesFlushLazy(true);
   LOG("display idle\n");
 }
@@ -343,9 +387,6 @@ inline uint16_t uiRingColor(UiScreen s, unsigned long now) {
     case UI_EMPTY:
       return t->mute;
     case UI_READY:
-      if (gUiFlashing) {
-        return t->error;
-      }
       if (!uiLightLit()) {
         return gUiPressed ? t->mute : t->ringTrack;
       }
@@ -360,6 +401,7 @@ inline void uiDrawRings(unsigned long now) {
     return;
   }
   PERF_SCOPE("rings");
+  gRimDirty = true;
   const PageTheme *t = uiTheme();
   const uint16_t ring = uiRingColor(gUi, now);
   if (!(gUi == UI_READY && uiHasDim())) {
@@ -378,6 +420,334 @@ inline void uiDrawRings(unsigned long now) {
     dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 2, rest);
     dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 3, rest);
   }
+}
+
+// ---------------------------------------------------------------- rim feedback (TIN-1503)
+
+// WCAG relative luminance of an RGB565 colour (expanded to 8-bit sRGB).
+inline float uiLum565(uint16_t c) {
+  const float ch[3] = {(float)((((c >> 11) & 0x1F) * 527 + 23) >> 6), (float)((((c >> 5) & 0x3F) * 259 + 33) >> 6),
+                       (float)(((c & 0x1F) * 527 + 23) >> 6)};
+  float lin[3];
+  for (int i = 0; i < 3; i++) {
+    const float v = ch[i] / 255.0f;
+    lin[i] = v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+  }
+  return 0.2126f * lin[0] + 0.7152f * lin[1] + 0.0722f * lin[2];
+}
+
+inline float uiContrast565(uint16_t a, uint16_t b) {
+  const float la = uiLum565(a), lb = uiLum565(b);
+  return la > lb ? (la + 0.05f) / (lb + 0.05f) : (lb + 0.05f) / (la + 0.05f);
+}
+
+// Black under a light colour, white under a dark one.
+inline uint16_t uiHaloFor(uint16_t c) {
+  return uiContrast565(c, 0x0000) >= uiContrast565(c, 0xFFFF) ? 0x0000 : 0xFFFF;
+}
+
+// The comet colour: the theme colour with the best worst-case contrast against both bg and
+// fillOn, so it reads with the light on or off. accent when it reaches 3:1, else the best of
+// ink, white and black. Computed once per theme.
+inline void uiCometColors(const PageTheme *t, uint16_t *core, uint16_t *halo) {
+  static const PageTheme *cached = nullptr;
+  static uint16_t cCore = 0, cHalo = 0;
+  if (t != cached) {
+    auto worst = [&](uint16_t c) {
+      const float a = uiContrast565(c, t->bg), b = uiContrast565(c, t->fillOn);
+      return a < b ? a : b;
+    };
+    if (worst(t->accent) >= 3.0f) {
+      cCore = t->accent;
+    } else {
+      const uint16_t cands[3] = {t->ink, 0xFFFF, 0x0000};
+      cCore = cands[0];
+      float best = worst(cands[0]);
+      for (int i = 1; i < 3; i++) {
+        const float w = worst(cands[i]);
+        if (w > best) {
+          best = w;
+          cCore = cands[i];
+        }
+      }
+    }
+    cHalo = uiHaloFor(cCore);
+    cached = t;
+  }
+  *core = cCore;
+  *halo = cHalo;
+}
+
+inline float uiNormDeg(float a) {
+  a = fmodf(a, 360.0f);
+  return a < 0 ? a + 360.0f : a;
+}
+
+// An arc band over [s, s + len) in fillArc degrees, any start, split at 360 like
+// uiFillArcSpan (the library reads an end of 360 as 0).
+inline void uiArcWin(int16_t rOut, int16_t rIn, float s, float e, uint16_t color) {
+  const float len = e - s;
+  if (len <= 0.05f) {
+    return;
+  }
+  if (len >= 359.9f) {
+    dispFillArc(kScreenCx, kScreenCy, rOut, rIn, 0, 360, color);
+    return;
+  }
+  s = uiNormDeg(s);
+  e = s + len;
+  if (e <= 359.9f) {
+    dispFillArc(kScreenCx, kScreenCy, rOut, rIn, s, e, color);
+    return;
+  }
+  if (s < 359.85f) {
+    dispFillArc(kScreenCx, kScreenCy, rOut, rIn, s, 359.9f, color);
+  }
+  if (e - 360.0f > 0.05f) {
+    dispFillArc(kScreenCx, kScreenCy, rOut, rIn, 0, e - 360.0f, color);
+  }
+}
+
+// Redraws the part of the level arc [a, b] (as uiFillArcSpan draws it) inside the window
+// [s, e): the same segments, cut at the window edges only.
+inline void uiLevelArcInWin(float a, float b, float s, float e, uint16_t color) {
+  if (b <= a + 0.4f) {
+    return;
+  }
+  float seg[2][2];
+  int n = 0;
+  if (b <= 360.0f) {
+    seg[n][0] = a;
+    seg[n][1] = b;
+    n++;
+  } else {
+    if (a < 359.5f) {
+      seg[n][0] = a;
+      seg[n][1] = 359.6f;
+      n++;
+    }
+    if (b - 360.0f > 0.4f) {
+      seg[n][0] = 0;
+      seg[n][1] = b - 360.0f;
+      n++;
+    }
+  }
+  float win[2][2];
+  int m = 0;
+  if (e - s >= 359.9f) {
+    win[m][0] = 0;
+    win[m][1] = 360.0f;
+    m++;
+  } else {
+    const float ws = uiNormDeg(s);
+    const float we = ws + (e - s);
+    win[m][0] = ws;
+    win[m][1] = we < 360.0f ? we : 360.0f;
+    m++;
+    if (we > 360.0f) {
+      win[m][0] = 0;
+      win[m][1] = we - 360.0f;
+      m++;
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    for (int j = 0; j < m; j++) {
+      const float lo = seg[i][0] > win[j][0] ? seg[i][0] : win[j][0];
+      const float hi = seg[i][1] < win[j][1] ? seg[i][1] : win[j][1];
+      if (hi - lo > 0.05f) {
+        dispFillArc(kScreenCx, kScreenCy, kRingOuter, kRingInner, lo, hi, color);
+      }
+    }
+  }
+}
+
+// Puts back what the face shows in the rim band over [s, e), from the face state (never
+// from saved pixels): background, then the level arc or the outer ring, then the token mark.
+inline void uiRimRestore(float s, float e) {
+  const PageTheme *t = uiTheme();
+  uiArcWin(kRimRestoreOuter, kRimRestoreInner, s, e, t->bg);
+  if (uiHasDim()) {
+    const int pct = gBriShown >= 0 ? gBriShown : (gBriKnown ? gBriPct : 0);
+    const uint16_t fillCol = uiLightLit() ? t->accent : colorMix565(t->accent, t->ringTrack, 40);
+    uiLevelArcInWin(kLevelStartDeg, kLevelStartDeg + kLevelSpanDeg, s, e, t->ringTrack);
+    if (pct > 0) {
+      uiLevelArcInWin(kLevelStartDeg, uiLevelAngle(pct), s, e, fillCol);
+    }
+  } else {
+    dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, uiRingColor(gUi, millis()));
+  }
+  if (gConsoleAuthRejected) {
+    dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
+  }
+}
+
+inline bool uiRimVisible() { return gDisplayOk && !gScreenIdle && gUi == UI_READY && gUiPainted == UI_READY; }
+
+// Removes the overlay and goes back to no rim feedback.
+inline void uiRimClear() {
+  if (gRimDrawn && uiRimVisible()) {
+    PERF_SCOPE("rim clear");
+    uiRimRestore(0, 360.0f);
+  }
+  gRimMode = RIM_NONE;
+  gRimDrawn = false;
+}
+
+inline float uiCometHead(unsigned long now) {
+  // Starts at 12 o'clock (270 in fillArc degrees) and turns clockwise.
+  return uiNormDeg(270.0f + (float)((now - gRimStartMs) % kCometRevMs) * (360.0f / (float)kCometRevMs));
+}
+
+// The comet with its head at `head`: halo first, then the core in five steps that fade
+// from the full colour at the head to mostly halo at the tail.
+inline void uiDrawComet(float head) {
+  uint16_t core, halo;
+  uiCometColors(uiTheme(), &core, &halo);
+  const float tail = head - kCometSpanDeg;
+  uiArcWin(kRimHaloOuter, kRimHaloInner, tail, head, halo);
+  static const uint8_t kFade[5] = {18, 35, 55, 78, 100};  // % of the core colour, tail to head
+  const float step = kCometSpanDeg / 5.0f;
+  for (int i = 0; i < 5; i++) {
+    uiArcWin(kRimCoreOuter, kRimCoreInner, tail + step * i, tail + step * (i + 1), colorMix565(core, halo, kFade[i]));
+  }
+}
+
+inline void uiDrawRimRing(uint16_t core, uint16_t halo, bool thin) {
+  if (thin) {
+    uiArcWin(kRimThinHaloOuter, kRimThinHaloInner, 0, 360.0f, halo);
+    uiArcWin(kRimThinOuter, kRimThinInner, 0, 360.0f, core);
+  } else {
+    uiArcWin(kRimHaloOuter, kRimHaloInner, 0, 360.0f, halo);
+    uiArcWin(kRimCoreOuter, kRimCoreInner, 0, 360.0f, core);
+  }
+}
+
+// A failed command: the rim turns red for kFailRimMs. Ready stays and keeps taking touches;
+// the next tap simply retries.
+inline void uiFlashError() {
+  if (gRimMode != RIM_FAIL && gRimMode != RIM_NONE) {
+    uiRimClear();
+  }
+  gRimMode = RIM_FAIL;
+  gRimUntilMs = millis() + kFailRimMs;
+}
+
+inline void uiFbTake(UiFbSnap *s) {
+  s->lightOn = gLightOn;
+  s->lightKnown = gLightOnKnown;
+  s->tapOn = gTapOn;
+  s->tapKnown = gTapOnKnown;
+  s->dblOn = gDblOn;
+  s->dblKnown = gDblOnKnown;
+  s->briKnown = gBriKnown;
+  s->bri = gBriPct;
+  s->sceneHave = gSceneHave;
+  memcpy(s->scene, gSceneName, sizeof(s->scene));
+}
+
+// The command failed: back to the state before its optimistic paint. The on/off state is
+// marked old, so the next toggle asks the Bridge first.
+inline void uiFbRestore(const UiFbSnap &s) {
+  gLightOn = s.lightOn;
+  gLightOnKnown = s.lightKnown;
+  gTapOn = s.tapOn;
+  gTapOnKnown = s.tapKnown;
+  gDblOn = s.dblOn;
+  gDblOnKnown = s.dblKnown;
+  gBriKnown = s.briKnown;
+  gBriPct = s.bri;
+  gBriLastSent = -1;  // the same level sent again is a retry, not a repeat
+  gSceneHave = s.sceneHave;
+  memcpy(gSceneName, s.scene, sizeof(gSceneName));
+  gLightStateMs = 0;
+  gTapStateMs = 0;
+  gDblStateMs = 0;
+}
+
+// A user command was just posted to the Hue job (its gen is the current one).
+inline void uiFbArm(const UiFbSnap &before) {
+  if (gRimMode == RIM_FAIL || gRimMode == RIM_CONFIRM) {
+    uiRimClear();
+  }
+  if (!(gFbPending && gRimMode == RIM_COMET)) {
+    gFbSinceMs = millis();  // a comet already circling keeps circling for the newer command
+  }
+  gFbSnap = before;
+  gFbGen = hueJobGen();
+  gFbPending = true;
+}
+
+inline void uiFbCancel() {
+  gFbPending = false;
+  gRimMode = RIM_NONE;
+  gRimDrawn = false;
+}
+
+// Once per loop pass, after everything else drew: start, move, redraw or end the overlay.
+// Redrawn whenever the face drew under it (gRimDirty), so it always ends up on top.
+inline void uiRimTick(unsigned long now) {
+  if (gFbPending && (now - gFbSinceMs) >= kCometMaxMs) {
+    gFbPending = false;
+    if (gRimMode == RIM_COMET) {
+      uiRimClear();
+    }
+  }
+  if (gFbPending && gRimMode != RIM_COMET && (now - gFbSinceMs) >= kCometDelayMs) {
+    if (gRimMode != RIM_NONE) {
+      uiRimClear();
+    }
+    gRimMode = RIM_COMET;
+    gRimStartMs = now;
+  }
+  if ((gRimMode == RIM_CONFIRM || gRimMode == RIM_FAIL) && (long)(now - gRimUntilMs) >= 0) {
+    uiRimClear();
+  }
+  if (!uiRimVisible()) {
+    gRimDrawn = false;  // another screen or sleep: the next face paint starts clean
+    gRimDirty = false;
+    return;
+  }
+  if (gRimMode == RIM_NONE) {
+    gRimDirty = false;
+    return;
+  }
+  if (gRimMode == RIM_COMET) {
+    if (gRimDrawn && !gRimDirty && (now - gRimFrameMs) < kCometFrameMs) {
+      return;
+    }
+    PERF_SCOPE("comet");
+    const float head = uiCometHead(now);
+    if (gRimDrawn) {
+      // Erase only the trailing part the comet left; the new comet is drawn over the rest.
+      const float moved = uiNormDeg(head - gRimHeadDrawn);
+      const float oldTail = gRimHeadDrawn - kCometSpanDeg;
+      if (moved > kCometSpanDeg) {
+        uiRimRestore(oldTail - kRimMarginDeg, gRimHeadDrawn + kRimMarginDeg);
+      } else if (moved > 0) {
+        uiRimRestore(oldTail - kRimMarginDeg, oldTail + moved + 1.0f);
+      }
+    }
+    uiDrawComet(head);
+    gRimHeadDrawn = head;
+    gRimFrameMs = now;
+    gRimDrawn = true;
+    gRimDirty = false;
+    return;
+  }
+  if (gRimDrawn && !gRimDirty) {
+    return;
+  }
+  PERF_SCOPE("rim ring");
+  const PageTheme *t = uiTheme();
+  if (gRimMode == RIM_FAIL) {
+    uiDrawRimRing(t->error, uiHaloFor(t->error), false);
+  } else {
+    uint16_t core, halo;
+    uiCometColors(t, &core, &halo);
+    uiDrawRimRing(core, halo, true);
+  }
+  gRimDrawn = true;
+  gRimDirty = false;
 }
 
 inline void uiDrawPageDots(const PageTheme *t) {
@@ -418,6 +788,7 @@ inline void uiDrawReadyFace() {
     return;
   }
   PERF_SCOPE("face");
+  gRimDirty = true;
   const PageTheme *t = uiTheme();
   const bool split = uiSplitTwoLights();
   const bool tapLit = !gTapOnKnown || gTapOn;
@@ -477,6 +848,8 @@ inline void uiPaint() {
     PERF_SCOPE("fillScreen");
     dispFill(t->bg);
   }
+  gRimDrawn = false;  // the canvas no longer holds the rim overlay
+  gRimDirty = true;
 
   if (gUi == UI_UPDATING) {
     otaPaintScreen();
@@ -614,16 +987,6 @@ inline void uiSetLightOn(bool on) {
   }
 }
 
-// A command failed: the button ring flashes the error color; Ready stays and keeps
-// taking touches.
-inline void uiFlashError() {
-  gUiFlashing = true;
-  gUiFlashUntil = millis() + kFlashMs;
-  if (!gScreenIdle && gUi == UI_READY) {
-    uiDrawRings(millis());
-  }
-}
-
 inline void uiRefreshSoon(unsigned long delayMs) {
   gRefreshAt = true;
   gRefreshAtMs = millis() + delayMs;
@@ -633,6 +996,16 @@ inline void uiApplyUserResult(const HueJobResult &r) {
   PERF_HUE_RESULT(r.ok);
   PERF_INPUT("hue result");
   const int pageIdx = pagesIndexOf(r.pageId);
+  // The answer to the command the rim is waiting for: the comet stops here.
+  const bool mine = gFbPending && r.gen == gFbGen;
+  bool slow = false;
+  if (mine) {
+    gFbPending = false;
+    slow = gRimMode == RIM_COMET;
+    if (slow) {
+      uiRimClear();
+    }
+  }
   // Scene cursor bookkeeping runs even when this result is not painted (newer tap, other page).
   if (r.isScene && pageIdx >= 0) {
     const bool cursorOurs = strcmp(pagesSceneRidAt(pageIdx), r.chosenRid) == 0;
@@ -649,13 +1022,23 @@ inline void uiApplyUserResult(const HueJobResult &r) {
     return;
   }
   if (!r.ok) {
-    uiFlashError();
-    if (r.isScene) {
+    if (mine) {
+      // Back to what the face showed before this command (the scene cursor is back too).
+      uiFbRestore(gFbSnap);
+      if (!gScreenIdle) {
+        uiSyncFace();
+      }
+    } else if (r.isScene) {
       uiApplyLastSceneName();
       uiSyncFace();
     }
+    uiFlashError();
     uiRefreshSoon(300);
     return;
+  }
+  if (slow) {
+    gRimMode = RIM_CONFIRM;
+    gRimUntilMs = millis() + kConfirmRingMs;
   }
   const unsigned long now = millis();
   bool paint = false;
@@ -797,6 +1180,7 @@ inline void uiOnPageChanged() {
   gSceneName[0] = 0;
   gRefreshAt = false;
   hueJobClearPending();
+  uiFbCancel();  // the old page's comet or red rim does not follow; uiPaint repaints
   gNeedHueState = true;
   const Page *p = pagesActive();
   LOG("page %u/%u %s\n", gPageIndex + 1, gPageCount, p ? p->name : "");
@@ -827,8 +1211,13 @@ inline bool uiFireEvent(const char *event) {
     stateMs = dbl ? gDblStateMs : gTapStateMs;
   }
   const bool fresh = known && stateMs != 0 && (now - stateMs) < kStateFreshMs;
+  UiFbSnap before;
+  uiFbTake(&before);
   HueArmInfo info;
   const HueArmResult fr = hueJobArmRecipe(pagesActiveId(), event, fresh, known && on, &info);
+  if (fr == HUE_ARM_OK) {
+    uiFbArm(before);
+  }
   if (fr == HUE_ARM_ERR) {
     uiSyncFace();
     uiFlashError();
@@ -869,7 +1258,7 @@ inline bool uiFireEvent(const char *event) {
   return true;
 }
 
-inline void uiTick(unsigned long now) {
+inline void uiTickMain(unsigned long now) {
   uiHueJobPoll();
   if (gDimDragging) {
     return;
@@ -877,12 +1266,6 @@ inline void uiTick(unsigned long now) {
   if (gTapWaitDouble && !gTouchDown && !gSecondTap && (now - gTapWaitMs) >= kDoubleTapMs) {
     gTapWaitDouble = false;
     uiFireEvent("short");
-  }
-  if (gUiFlashing && (long)(now - gUiFlashUntil) >= 0) {
-    gUiFlashing = false;
-    if (!gScreenIdle && gUi == UI_READY) {
-      uiDrawRings(now);
-    }
   }
   if (gUi == UI_ERROR && now >= gUiErrorUntilMs) {
     uiSet(uiFromRecipes());
@@ -942,6 +1325,11 @@ inline void uiTick(unsigned long now) {
   }
 }
 
+inline void uiTick(unsigned long now) {
+  uiTickMain(now);
+  uiRimTick(now);  // last: the overlay goes on top of whatever this pass drew
+}
+
 inline bool uiDimPut(int pct) {
   if (gScreenIdle || gIdleWakeHold) {
     return false;
@@ -958,6 +1346,7 @@ inline bool uiDimPut(int pct) {
     uiFlashError();
     return false;
   }
+  uiFbArm(gDragSnap);
   gRefreshAt = false;
   gBriLastSent = pct;
   gBriPct = pct;
@@ -1191,6 +1580,7 @@ inline void uiPollTouch(unsigned long now) {
     uiIdleNoteTouch(now);
     if (inRing) {
       gTouchMode = TOUCH_RING;
+      uiFbTake(&gDragSnap);
       gDimDragging = true;
       gDimHavePct = false;
       gSecondTap = false;
