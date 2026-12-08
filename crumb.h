@@ -89,21 +89,69 @@ inline const char *crumbStepName(uint8_t s) {
   return s < STEP_COUNT ? k[s] : "?";
 }
 
-// Setup: report where the last run stopped if a watchdog or panic reset it, then start clean.
+// What the last run left, kept for the log: the USB host usually reconnects well after the
+// first boot lines, so the report is repeated for the first minute (crumbReportTick).
+inline bool gCrumbHaveReport = false;
+inline uint8_t gCrumbLastReason = 0;  // 1 task watchdog, 2 other watchdog, 3 panic
+inline uint8_t gCrumbLastStage = 0;
+inline uint8_t gCrumbLastStep = 0;
+inline uint32_t gCrumbLastPass = 0;
+inline bool gCrumbLastValid = false;
+inline unsigned long gCrumbReportMs = 0;
+
+inline void crumbReport() {
+#if SERIAL_DEBUG
+  static const char *const kWhy[] = {"?", "task watchdog", "watchdog", "panic"};
+  if (gCrumbLastValid) {
+    LOG("last reset: %s in loop stage \"%s\", step \"%s\", pass %lu\n", kWhy[gCrumbLastReason & 3],
+        crumbStageName(gCrumbLastStage), crumbStepName(gCrumbLastStep), (unsigned long)gCrumbLastPass);
+  } else {
+    LOG("last reset: %s (no breadcrumb)\n", kWhy[gCrumbLastReason & 3]);
+  }
+#endif
+}
+
+// Setup: note where the last run stopped if a watchdog or a panic reset it, then start clean.
+// The task watchdog resets through a panic, but IDF records ESP_RST_TASK_WDT as the reason, so
+// the two stay apart.
 inline void crumbBoot() {
   const esp_reset_reason_t why = esp_reset_reason();
-  if (gCrumb.magic == kCrumbMagic &&
-      (why == ESP_RST_TASK_WDT || why == ESP_RST_INT_WDT || why == ESP_RST_WDT || why == ESP_RST_PANIC)) {
-    LOG("last reset: %s in loop stage \"%s\", step \"%s\", pass %lu\n",
-        why == ESP_RST_PANIC ? "panic" : "watchdog", crumbStageName(gCrumb.stage), crumbStepName(gCrumb.step),
-        (unsigned long)gCrumb.pass);
-  } else if (why == ESP_RST_TASK_WDT || why == ESP_RST_INT_WDT || why == ESP_RST_WDT) {
-    LOG("last reset: watchdog (no breadcrumb)\n");
+  uint8_t reason = 0;
+  if (why == ESP_RST_TASK_WDT) {
+    reason = 1;
+  } else if (why == ESP_RST_INT_WDT || why == ESP_RST_WDT) {
+    reason = 2;
+  } else if (why == ESP_RST_PANIC) {
+    reason = 3;
+  }
+  if (reason) {
+    gCrumbHaveReport = true;
+    gCrumbLastReason = reason;
+    gCrumbLastValid = gCrumb.magic == kCrumbMagic;
+    gCrumbLastStage = gCrumb.stage;
+    gCrumbLastStep = gCrumb.step;
+    gCrumbLastPass = gCrumb.pass;
+    crumbReport();
   }
   gCrumb.magic = kCrumbMagic;
   gCrumb.pass = 0;
   gCrumb.stage = CRUMB_NONE;
   gCrumb.step = STEP_NONE;
+}
+
+// Loop: repeat the report every 5 s for the first minute, for a monitor that attached late.
+inline void crumbReportTick(unsigned long now) {
+  if (!gCrumbHaveReport) {
+    return;
+  }
+  if (now > 60000UL) {
+    gCrumbHaveReport = false;
+    return;
+  }
+  if (now - gCrumbReportMs >= 5000UL) {
+    gCrumbReportMs = now;
+    crumbReport();
+  }
 }
 
 // End of setup: watch the loop task from now on. The core feeds it after every loop() pass

@@ -5,10 +5,58 @@
 #define SERIAL_DEBUG 0
 #endif
 
+#include <stdint.h>
+
+// Log lines dropped because the USB host was not reading (debug builds; 0 otherwise).
+inline uint32_t gLogDropped = 0;
+
 #if SERIAL_DEBUG
-#define LOG(...) Serial.printf(__VA_ARGS__)
-#define LOGS(s) Serial.print(s)
-#define LOGLN(s) Serial.println(s)
+
+#include <Arduino.h>
+#include <stdarg.h>
+
+// Debug log lines never wait for the USB host. A host that stays plugged in but stops reading
+// (a stalled serial monitor) makes a plain Serial write wait up to 20 x the TX timeout; a few
+// such lines per loop pass stalled the switch. A line is written only when the TX buffer has
+// room for all of it, otherwise it is dropped and counted (gLogDropped, in the [loop] line).
+// availableForWrite only waits for the TX lock, which no gated writer holds for long.
+
+inline void logWrite(const char *s, size_t n, bool newline) {
+  const size_t need = n + (newline ? 1 : 0);
+  if (!need) {
+    return;
+  }
+  const int room = Serial.availableForWrite();
+  if (room < 0 || (size_t)room < need) {
+    gLogDropped++;
+    return;
+  }
+  if (n) {
+    Serial.write((const uint8_t *)s, n);
+  }
+  if (newline) {
+    Serial.write((uint8_t)'\n');
+  }
+}
+
+inline void logPrintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+inline void logPrintf(const char *fmt, ...) {
+  char buf[256];
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n > 0) {
+    logWrite(buf, n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1, false);
+  }
+}
+
+inline void logLine(const char *s) { logWrite(s ? s : "", s ? strlen(s) : 0, true); }
+inline void logLine(const String &s) { logWrite(s.c_str(), s.length(), true); }
+
+#define LOG(...) logPrintf(__VA_ARGS__)
+#define LOGS(s) logPrintf("%s", s)
+#define LOGLN(s) logLine(s)
 #else
 #define LOG(...) ((void)0)
 #define LOGS(s) ((void)0)

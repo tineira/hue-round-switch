@@ -66,6 +66,9 @@ static void usbPump(unsigned long ms) {
 }
 
 void setup() {
+  // 2 KB TX ring (core default 256 B): Improv replies and bursts of log lines fit without
+  // waiting. Must be set before begin.
+  Serial.setTxBufferSize(2048);
   Serial.begin(115200);
   // USB CDC: without a PC, write() waits for the host. 100 ms: 0 dropped writes when tx_lock was busy.
   Serial.setTxTimeoutMs(100);
@@ -125,6 +128,9 @@ void setup() {
 
 static void gestureDrop() {
   gTouchDown = false;
+  gTouchPend = false;
+  gTouchNoPtPasses = 0;
+  gTouchIrqHigh = false;
   gUiPressed = false;
   gTapWaitDouble = false;
   gSecondTap = false;
@@ -296,5 +302,6 @@ void loop() {
   CRUMB(CRUMB_COMMIT);
   dispCommit();
   CRUMB(CRUMB_LOOP_END);
+  crumbReportTick(now);
   PERF_LOOP_END();
 }

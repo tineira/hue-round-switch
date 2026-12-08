@@ -546,7 +546,7 @@ inline void otaUiLeave(unsigned long now) {
   }
   gNeedHueState = true;
   // A finger left on the glass during the update does not start a gesture.
-  gTouchIgnoreUntil = now + 300;
+  uiTouchRearm(now, 300);
   LOG("ota: back to %s\n", asleep ? "sleep" : "the page");
 }
 
