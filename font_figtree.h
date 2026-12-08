@@ -5,7 +5,10 @@
 // Font: Figtree (SemiBold, Medium), SemiBold Version 2.001, Medium Version 2.001.
 // Source: https://github.com/erikdkennedy/figtree, commit 032dfa7fe219ef3a02890d6d3add84eacc9aebfe, fonts/ttf.
 // License: OFL-1.1 (SIL Open Font License 1.1). Copyright 2022 The Figtree Project Authors.
-// These bitmaps are rendered from the font, so they are covered by the same license.
+// These bitmaps are rendered from the font, so they are covered by the same license; its
+// text is in licenses/Figtree-OFL.txt.
+// Rendered with Pillow 12.3.0, FreeType 2.14.3: another
+// version may round a few pixels differently, which shows up as a diff here.
 //
 // Regenerate (TTFs from the source above, not committed):
 //   python scripts/gen-font.py <folder with Figtree-SemiBold.ttf, Figtree-Medium.ttf> --commit 032dfa7fe219ef3a02890d6d3add84eacc9aebfe

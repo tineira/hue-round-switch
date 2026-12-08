@@ -96,8 +96,9 @@ inline int16_t fontMeasure(const DispFont &f, const char *s, int16_t *left = nul
 static const char kFontEllipsis[] = ".";
 
 // Cuts s (font bytes, in place) so its ink fits maxW: the longest prefix, trailing spaces
-// dropped, plus kFontEllipsis. Returns false when even the ellipsis alone does not fit, or
-// when the budget is under minChars average letters (the caller then skips the text).
+// dropped, plus kFontEllipsis. Returns false when even the ellipsis alone does not fit, when
+// a cut is needed but the font has no ellipsis glyph, or when the budget is under minChars
+// average letters (the caller then skips the text).
 inline bool fontFitEllipsis(const DispFont &f, char *s, int16_t maxW, uint8_t minChars = 1) {
   if (!s || !s[0] || maxW <= 0) {
     return false;
@@ -107,6 +108,9 @@ inline bool fontFitEllipsis(const DispFont &f, char *s, int16_t maxW, uint8_t mi
   }
   if (fontMeasure(f, s) <= maxW) {
     return true;
+  }
+  if (!fontGlyph(f, (uint8_t)kFontEllipsis[0])) {
+    return false;  // no glyph to end a cut with (the digits-only atlas): skip the text
   }
   const size_t el = sizeof(kFontEllipsis) - 1;
   size_t n = strlen(s);

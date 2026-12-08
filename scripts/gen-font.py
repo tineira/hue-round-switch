@@ -19,7 +19,7 @@ alpha quantized to 4 bits. Advances are FreeType's, rounded to whole pixels. No 
 Figtree keeps its kerning in GPOS, which only a shaping engine applies.
 
 The output depends only on the inputs: the same TTFs, text_style.h and json_util.h give a
-byte-identical header (with the same Pillow and FreeType versions).
+byte-identical header (with the same Pillow and FreeType versions, which the header names).
 """
 import argparse
 import os
@@ -27,7 +27,8 @@ import re
 import struct
 import sys
 
-from PIL import Image, ImageDraw, ImageFont
+import PIL
+from PIL import Image, ImageDraw, ImageFont, features
 
 WEIGHTS = ("SemiBold", "Medium")
 ATLAS_RE = re.compile(r"\bkFigtree(SemiBold|Medium)(\d+)(Digits)?\b")
@@ -199,7 +200,10 @@ def main():
         + ", ".join(f"{w} {versions[w]}" for w in WEIGHTS) + ".",
         "// Source: https://github.com/erikdkennedy/figtree, commit " + commit + ", fonts/ttf.",
         "// License: OFL-1.1 (SIL Open Font License 1.1). Copyright 2022 The Figtree Project Authors.",
-        "// These bitmaps are rendered from the font, so they are covered by the same license.",
+        "// These bitmaps are rendered from the font, so they are covered by the same license; its",
+        "// text is in licenses/Figtree-OFL.txt.",
+        f"// Rendered with Pillow {PIL.__version__}, FreeType {features.version('freetype2')}: another",
+        "// version may round a few pixels differently, which shows up as a diff here.",
         "//",
         "// Regenerate (TTFs from the source above, not committed):",
         "//   python scripts/gen-font.py <folder with Figtree-SemiBold.ttf, Figtree-Medium.ttf> --commit " + commit,

@@ -1440,7 +1440,9 @@ inline void uiPaint() {
     displayTextCenter(line, 148, kFontStatus, t->ink);
     displayTextCenter(FIRMWARE_VERSION, 176, kFontStatus, t->mute);
   } else if (gUi != UI_READY && gUi != UI_EMPTY) {
-    displayTextCenter(line, 148, kFontStatus, t->ink);
+    // The token screen's second line is the widest: both lines sit 4 px higher so it clears
+    // the ring.
+    displayTextCenter(line, gUi == UI_TOKEN ? 144 : 148, kFontStatus, t->ink);
   }
 
   if (gUi == UI_WIFI_FAIL) {
@@ -1452,7 +1454,7 @@ inline void uiPaint() {
   } else if (gUi == UI_NO_BRIDGE) {
     displayTextCenter("same LAN as Bridge", 166, kFontStatus, t->mute);
   } else if (gUi == UI_TOKEN) {
-    displayTextCenter("Set a new one in Setup", 166, kFontStatus, t->mute);
+    displayTextCenter("Set a new one in Setup", 162, kFontStatus, t->mute);
   }
 
   if (gUi == UI_READY) {

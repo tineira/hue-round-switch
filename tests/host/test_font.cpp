@@ -148,6 +148,12 @@ static void testEllipsis() {
   // Nothing fits.
   strcpy(buf, "Relax");
   CHECK(!fontFitEllipsis(f, buf, 0));
+  // The digits-only atlas has no '.': a level that fits is drawn, one that does not is skipped
+  // rather than cut to nothing.
+  strcpy(buf, "100%");
+  CHECK(fontFitEllipsis(kFontLevelFill, buf, fontMeasure(kFontLevelFill, "100%")));
+  CHECK(!fontFitEllipsis(kFontLevelFill, buf, (int16_t)(fontMeasure(kFontLevelFill, "100%") - 1)));
+  CHECK_STR(buf, "100%");
 }
 
 static void testBlend() {
