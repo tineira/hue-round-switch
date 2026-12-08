@@ -92,7 +92,11 @@ static const int16_t kFillSceneY = 126;
 static const int16_t kFillNumY = 154;
 static const uint8_t kFillNumSize = 4;
 static const int16_t kFillTextR = 116;     // text budget: the chord at this radius
-static const int16_t kFillDimStartPx = 10;  // vertical travel before a Fill drag dims
+// Vertical travel before a Fill touch becomes a dim drag. The CHSC6X steps ~1.9 px, so a
+// still finger jitters several pixels: below this a touch stays a tap. The second touch of a
+// double tap needs much more, so a double tap is never read as a drag.
+static const int16_t kFillDimStartPx = 18;
+static const int16_t kFillDimStartSecondPx = 40;
 // What the rim restore repaints: a band one pixel wider than the halo on each side.
 static const int16_t kRimRestoreOuter = kRimHaloOuter + 1;
 static const int16_t kRimRestoreInner = kRimHaloInner - 1;
@@ -154,6 +158,7 @@ struct UiFillShown {
 };
 inline UiFillShown gFillShown{};
 inline int gFillDragStartPct = 0;
+inline int16_t gFillDragAnchorY = 0;  // where the dim drag began: the level moves from here
 inline bool gRefreshAt = false;
 inline unsigned long gRefreshAtMs = 0;
 inline unsigned long gTouchLastPtMs = 0;
@@ -1068,7 +1073,8 @@ inline void uiFillRimRestore(float s, float e) {
 
 inline void uiFillDimFromPoint(int16_t y) {
   uiIdleNoteTouch(millis());
-  const int pct = uiClampPct(gFillDragStartPct + (int)lroundf((float)(gTouchStartY - y) * 100.0f / (float)kScreenH));
+  const int pct =
+      uiClampPct(gFillDragStartPct + (int)lroundf((float)(gFillDragAnchorY - y) * 100.0f / (float)kScreenH));
   gBriPct = pct;
   gBriKnown = true;
   gDimHavePct = true;
@@ -1096,18 +1102,16 @@ inline void uiFillMove(int16_t x, int16_t y) {
   }
   const int16_t dx = (int16_t)(x - gTouchStartX);
   const int16_t dy = (int16_t)(y - gTouchStartY);
-  if (abs(dy) >= kFillDimStartPx && abs(dy) > abs(dx)) {
+  const int16_t need = gSecondTap ? kFillDimStartSecondPx : kFillDimStartPx;
+  if (abs(dy) >= need && abs(dy) > abs(dx)) {
     if (!uiHasDim()) {
       gSwipeDone = true;  // ends the gesture: no tap on lift, no page change
       gSecondTap = false;
       return;
     }
-    if (gSecondTap) {
-      // The first tap of a double tap was waiting: it was a tap after all.
-      gSecondTap = false;
-      gTapWaitDouble = false;
-      uiFireEvent("short");
-    }
+    // A pending first tap is dropped, never fired: the person wanted to dim, not toggle.
+    gSecondTap = false;
+    gTapWaitDouble = false;
     PERF_INPUT("fill drag");
     uiFbTake(&gDragSnap);
     gFillDragStartPct = uiLightLit() ? (gBriKnown ? uiClampPct(gBriPct) : 100) : 0;
@@ -1115,6 +1119,7 @@ inline void uiFillMove(int16_t x, int16_t y) {
     gUiPressed = false;
     gDimDragging = true;
     gDimHavePct = false;
+    gFillDragAnchorY = y;  // the level starts where it was: no jump by the threshold
     uiFillDimFromPoint(y);
     return;
   }
