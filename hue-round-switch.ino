@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.11.0"
+#define FIRMWARE_VERSION "0.12.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -19,6 +19,7 @@ String gHueAppKey;
 #include "ui.h"
 #include "console.h"
 #include "usb_setup.h"
+#include "battery.h"
 
 // The core would confirm a freshly updated image at startup; this firmware confirms it after
 // its first successful console poll instead (ota.h), so a new image that cannot get that far
@@ -77,6 +78,8 @@ void setup() {
   LOGLN("hue-round-switch");
   LOG("firmware %s\n", FIRMWARE_VERSION);
   crumbBoot();
+  // The battery before Wi-Fi: the first reading has no radio load (battery.h).
+  battBegin();
   // Before the display: a chip restart after 60 min without a network keeps the screen dark.
   wifiNetEarly();
 
@@ -99,6 +102,11 @@ void setup() {
     uiQuietBegin();
   }
   touchBegin();
+  // Started with an empty battery: "Charge battery" (dark after a quiet boot), then sleep. Before
+  // the tasks and Wi-Fi start; never returns unless the battery is back (then it restarts).
+  if (battEmpty()) {
+    battEmptyHalt(!gWifiQuietBoot);
+  }
   hueJobBegin();
   consoleJobBegin();
   usbPoll();
@@ -235,6 +243,30 @@ static void applyScreen(unsigned long now) {
   uiSet(want);
 }
 
+// The battery: a reading every 30 s, the Ready sign repainted when what it shows changes, and
+// the "Charge battery" stop (battery.h).
+static int gBattSignShown = -1;
+
+static void batteryTick(unsigned long now) {
+  const bool touching = gTouchDown || gTouchPend || gDimDragging || touchIrqPressed();
+  const bool radioBusy = consoleJobBusy() || !hueJobUserIdle();
+  battTick(now, touching, radioBusy);
+  if (battEmpty() && gUi != UI_UPDATING) {
+    // Shown only if the screen is awake; asleep, it stays dark until a touch.
+    gestureDrop();
+    battEmptyHalt(!gScreenIdle && !gScreenQuiet);
+  }
+  const int key = battSignKey(gBattShownPct, kBattSignInner);
+  if (key == gBattSignShown || touching) {
+    return;
+  }
+  gBattSignShown = key;
+  LOG("battery sign %s\n", key < 0 ? "hidden" : (battSignWarn(key) ? "error" : "ink"));
+  if ((gUi == UI_READY || gUi == UI_EMPTY) && !gScreenIdle) {
+    gNeedFullPaint = true;
+  }
+}
+
 static void tokenMarkTick() {
   const bool rejected = gConsoleAuthRejected;
   if (rejected == gTokenMarkShown) {
@@ -283,6 +315,7 @@ void loop() {
   uiQuietTick(now);
   CRUMB(CRUMB_TOKEN);
   tokenMarkTick();
+  batteryTick(now);
   CRUMB(CRUMB_TOUCH);
   if (gUi == UI_READY || gUi == UI_EMPTY) {
     uiPollTouch(now);

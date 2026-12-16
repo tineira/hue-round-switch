@@ -1,6 +1,7 @@
 #pragma once
 
 #include <math.h>
+#include "battery_level.h"
 #include "channels.h"
 #include "display.h"
 #include "fill_dim.h"
@@ -85,6 +86,13 @@ static const unsigned long kTouchStuckMs = 60000;
 static const int16_t kSwipeMinPx = 40;
 static const uint16_t kColYellow = 0xFFE0;
 static const int16_t kTokenMarkY = 229;  // In the ring's gap at 6 o'clock
+// Low-battery sign (TIN-1771): a small battery above the page name, at the top of the inner disc,
+// the same on Classic and Fill. Body kBattSignW x kBattSignH, 1 px outline, 1 px gap, then the
+// fill (kBattSignInner px wide at 100%); the nub on the right.
+static const int16_t kBattSignY = 70;
+static const int16_t kBattSignW = 17;
+static const int16_t kBattSignH = 9;
+static const int16_t kBattSignInner = kBattSignW - 4;
 static const unsigned long kStateFreshMs = 5000;  // Older on/off state: a toggle asks the Bridge first
 static const unsigned long kRefreshAfterCmdMs = 1500;
 static const unsigned long kLightPollMs = 20000;
@@ -172,6 +180,7 @@ struct UiFillShown {
   bool drag;
   int num;       // level number while dragging; -1 = none, kFillNumOff = "Off"
   bool token;
+  int batt;      // the battery sign (battSignKey); -1 = hidden
   char scene[49];
 };
 inline UiFillShown gFillShown{};
@@ -985,6 +994,7 @@ inline void uiFillWant(UiFillShown *w) {
     w->line = y < 0 ? 0 : (y >= kScreenH ? (int16_t)(kScreenH - 1) : y);
   }
   w->token = gConsoleAuthRejected;
+  w->batt = battSignKey(gBattShownPct, kBattSignInner);
   if (!w->lit) {
     pageCopyField(w->scene, sizeof(w->scene), "Off");
   } else if (gSceneHave && gSceneName[0]) {
@@ -1045,6 +1055,40 @@ static const UiFillElem kFillElemDots = {
     fontInkTop(kFontStatus, kDotsY) < kDotsY - 6 ? fontInkTop(kFontStatus, kDotsY) : (int16_t)(kDotsY - 6),
     fontInkBottom(kFontStatus, kDotsY) > kDotsY + 6 ? fontInkBottom(kFontStatus, kDotsY) : (int16_t)(kDotsY + 6)};
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
+static const UiFillElem kFillElemBatt = {kBattSignY - kBattSignH / 2 - 1, kBattSignY + kBattSignH / 2 + 1};
+
+// A battery outline centred on (cx, cy): body w x h with a stroke-wide outline, a nub on the right
+// (stroke * 2 wide, about half the height), and inside, after a gap of stroke px, fillPx columns
+// of fill from the left.
+inline void uiBattIcon(int16_t cx, int16_t cy, int16_t w, int16_t h, int16_t stroke, int16_t fillPx,
+                       uint16_t outline, uint16_t fill) {
+  const int16_t nubW = (int16_t)(stroke * 2);
+  int16_t nubH = (int16_t)(h / 2 + 1);
+  if ((nubH & 1) != (h & 1)) {
+    nubH++;  // centred on the body: same parity
+  }
+  const int16_t x0 = (int16_t)(cx - (w + nubW) / 2);
+  const int16_t y0 = (int16_t)(cy - h / 2);
+  dispFillRect(x0, y0, w, stroke, outline);
+  dispFillRect(x0, (int16_t)(y0 + h - stroke), w, stroke, outline);
+  dispFillRect(x0, y0, stroke, h, outline);
+  dispFillRect((int16_t)(x0 + w - stroke), y0, stroke, h, outline);
+  dispFillRect((int16_t)(x0 + w), (int16_t)(y0 + (h - nubH) / 2), nubW, nubH, outline);
+  if (fillPx > 0) {
+    const int16_t in = (int16_t)(stroke * 2);
+    dispFillRect((int16_t)(x0 + in), (int16_t)(y0 + in), fillPx, (int16_t)(h - 2 * in), fill);
+  }
+}
+
+// The Ready sign: hidden above kBattSignPct; the theme's ink, or its error colour at
+// kBattWarnPct and below. No number and no text.
+inline void uiDrawBattSign(const PageTheme *t, int key) {
+  if (key < 0) {
+    return;
+  }
+  const uint16_t c = battSignWarn(key) ? t->error : t->ink;
+  uiBattIcon(kScreenCx, kBattSignY, kBattSignW, kBattSignH, 1, (int16_t)battSignFillPx(key), c, c);
+}
 
 // Draws the Fill face, repainting only the rows that changed since the last draw: the band
 // between the old and new fill edge, plus every text, the dots or the token mark that overlaps
@@ -1108,14 +1152,19 @@ inline void uiFillDraw() {
     if (o.token != w.token) {
       mark(kFillElemToken.y0, kFillElemToken.y1);
     }
+    if (o.batt != w.batt) {
+      mark(kFillElemBatt.y0, kFillElemBatt.y1);
+    }
   }
   // An element touched anywhere is repainted whole. Ranges may overlap (the scene and the
   // level number do; text sizes are tuned in text_style.h), so repeat until nothing new is hit.
-  const UiFillElem *elems[] = {&kFillElemName, &kFillElemScene, &kFillElemNum, &kFillElemDots, &kFillElemToken};
-  bool draw[5] = {false, false, false, false, false};
+  const UiFillElem *elems[] = {&kFillElemName, &kFillElemScene, &kFillElemNum,
+                               &kFillElemDots, &kFillElemToken, &kFillElemBatt};
+  static const int kElems = sizeof(elems) / sizeof(elems[0]);
+  bool draw[kElems] = {};
   for (bool grew = true; grew;) {
     grew = false;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < kElems; i++) {
       if (!draw[i] && marked(*elems[i])) {
         draw[i] = true;
         mark(elems[i]->y0, elems[i]->y1);
@@ -1178,6 +1227,9 @@ inline void uiFillDraw() {
   }
   if (draw[4] && w.token) {
     dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
+  }
+  if (draw[5]) {
+    uiDrawBattSign(t, w.batt);
   }
 }
 
@@ -1436,6 +1488,7 @@ inline void uiDrawReadyFace() {
   const char *name = p && p->name[0] ? p->name : "Page";
   const int16_t nameBudget = uiDiscChord(kNameY, kBtnRadius) - 16;
   displayTextEllipsis(name, kNameY, kFontNameClassic, uiInkCol(t), nameBudget, 1);
+  uiDrawBattSign(t, battSignKey(gBattShownPct, kBattSignInner));
 
   if (!split && gSceneHave && gSceneName[0] && lit) {
     const int16_t sceneBudget = uiDiscChord(kSceneY, kBtnRadius) - 16;
@@ -1555,6 +1608,24 @@ inline void uiPaint() {
 
   gUiPainted = gUi;
   gUiPulseMs = now;
+}
+
+// "Charge battery" (TIN-1771): a system state like "No Wi-Fi", not a page. battery.h paints it
+// and then sleeps; nothing here reads touch.
+inline void uiPaintBatteryEmpty() {
+  if (!gDisplayOk) {
+    return;
+  }
+  const PageTheme *t = uiTheme();
+  dispFill(t->bg);
+  gRimDrawn = false;
+  gFillShown.valid = false;
+  gUiPainted = (UiScreen)255;  // whatever runs next repaints its own screen
+  dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius, t->error);
+  dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 1, t->error);
+  dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, t->error);
+  uiBattIcon(kScreenCx, 112, 48, 24, 2, 4, t->ink, t->error);
+  displayTextCenter("Charge battery", 148, kFontStatus, t->ink);
 }
 
 inline bool uiNeedsPulse(UiScreen s) { return s == UI_PAIRING || s == UI_LOADING; }

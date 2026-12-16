@@ -4,6 +4,11 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.12.0 — 2026-12-16
+
+- The Round can now run on a battery. When the battery is at 20% or less, a small battery appears above the page name; it turns red at 10%.
+- When the battery is nearly empty, the screen shows "Charge battery" for a few seconds and the switch goes to sleep with the screen dark, to protect the battery. Touch the screen to see the message again. Once you charge it over USB, the switch starts again by itself within about 5 minutes.
+
 ### 0.11.0 — 2026-12-08
 
 - The switch can now know up to three Wi-Fi networks for your home: the main one, a second one for a home that needs two, and a backup, such as your phone's hotspot. It keeps the network you set up before this update as the main one.

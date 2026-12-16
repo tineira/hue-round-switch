@@ -1,0 +1,146 @@
+#pragma once
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
+#include "battery_level.h"
+#include "display.h"
+#include "log.h"
+#include "touch.h"
+#include "ui.h"
+
+// Battery (TIN-1771): the level on D0, the Ready sign (drawn by ui.h from gBattShownPct) and the
+// "Charge battery" stop.
+//
+// Charging is the Round Display's own chip; the firmware cannot see or change it. On USB the
+// battery reads full. D0 is connected only while the Round's v1.1 slide switch (the backlight
+// switch) is ON.
+//
+// Empty: "Charge battery" for kBattScreenMs, then sleep with the screen dark. Wake on a touch
+// (D7) or every kBattWakeUs. The touch INT is GPIO44, which is not an RTC pin, so deep sleep
+// cannot wake on it: this is light sleep with Wi-Fi stopped and the panel in sleep mode. A
+// wake with the battery back at kBattBackPct or more restarts the switch; a touch otherwise
+// shows the screen again, a timer wake goes straight back to sleep.
+
+static const int kPinBatt = D0;
+static const int kBattSamples = 20;                    // averaged per reading (Seeed's example)
+static const unsigned long kBattPeriodMs = 30000;      // one reading every 30 s
+static const unsigned long kBattQuietWaitMs = 30000;   // radio busy: wait up to this long more
+static const unsigned long kBattLogMs = 60000;
+static const unsigned long kBattScreenMs = 5000;
+static const unsigned long kBattLiftWaitMs = 2000;     // before sleep, for the finger to leave
+static const uint64_t kBattWakeUs = 5ULL * 60ULL * 1000000ULL;
+
+inline bool gBattHave = false;
+inline float gBattSmoothMv = 0.0f;
+inline int gBattRawMv = 0;
+inline int gBattPct = -1;  // from the smoothed voltage, before hysteresis
+inline unsigned long gBattLastMs = 0;
+inline unsigned long gBattLogMs = 0;
+
+inline int battReadMv() {
+  int32_t sum = 0;
+  for (int i = 0; i < kBattSamples; i++) {
+    sum += (int32_t)analogReadMilliVolts(kPinBatt);
+  }
+  return (int)(sum / kBattSamples);
+}
+
+inline void battLog() {
+  LOG("battery: pin %d mV (smoothed %d mV) = %d%%, shown %d%%\n", gBattRawMv, (int)(gBattSmoothMv + 0.5f),
+      gBattPct, gBattShownPct);
+}
+
+inline void battSample(unsigned long now) {
+  gBattRawMv = battReadMv();
+  gBattSmoothMv = battSmoothMv(gBattSmoothMv, gBattRawMv, !gBattHave);
+  gBattHave = true;
+  gBattPct = battPctFromMv(gBattSmoothMv);
+  gBattShownPct = battHyst(gBattShownPct, gBattPct);
+  gBattLastMs = now;
+}
+
+// Once at boot, before Wi-Fi starts.
+inline void battBegin() {
+  const unsigned long now = millis();
+  battSample(now);
+  gBattLogMs = now;
+  battLog();
+}
+
+// From the loop. Not while a finger is on the glass; while the radio is busy (a console or Hue
+// call), wait for it to finish, but at most kBattQuietWaitMs past the period.
+inline void battTick(unsigned long now, bool touching, bool radioBusy) {
+  if (touching || now - gBattLastMs < kBattPeriodMs) {
+    return;
+  }
+  if (radioBusy && now - gBattLastMs < kBattPeriodMs + kBattQuietWaitMs) {
+    return;
+  }
+  battSample(now);
+  if (now - gBattLogMs >= kBattLogMs) {
+    gBattLogMs = now;
+    battLog();
+  }
+}
+
+inline bool battEmpty() { return battPctEmpty(gBattShownPct); }
+
+// A reading for the wake check: averaged, not smoothed (the radio is off).
+inline bool battBackUp() {
+  delay(20);
+  const int mv = battReadMv();
+  const int pct = battPctFromMv((float)mv);
+  LOG("battery: wake reading pin %d mV = %d%%\n", mv, pct);
+  return pct < 0 || pct >= kBattBackPct;
+}
+
+// Never returns: sleeps until the battery is back, then restarts. show = paint "Charge battery"
+// first (false: the screen was dark, it stays dark until a touch).
+inline void battEmptyHalt(bool show) {
+  LOG("battery empty (%d%%): Charge battery, then sleep\n", gBattShownPct);
+  disableLoopWDT();  // the loop task stays in here; light sleep pauses for minutes
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  for (;;) {
+    if (show && gDisplayOk) {
+      if (gScreenIdle) {
+        displayWakePanel();
+      }
+      gScreenIdle = false;
+      gScreenQuiet = false;
+      uiPaintBatteryEmpty();
+      const unsigned long t0 = millis();
+      while (millis() - t0 < kBattScreenMs) {
+        dispCommit();  // also switches the backlight on once the frame is out
+        delay(20);
+      }
+    }
+    displayIdlePanel();
+    gScreenIdle = true;
+    const unsigned long t1 = millis();
+    while (touchIrqPressed() && millis() - t1 < kBattLiftWaitMs) {
+      delay(10);
+    }
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    esp_sleep_enable_timer_wakeup(kBattWakeUs);
+    // INT still low (a stuck report): timer only, or the touch would wake it at once, again and again.
+    if (!touchIrqPressed()) {
+      gpio_wakeup_enable(static_cast<gpio_num_t>(kPinTouchInt), GPIO_INTR_LOW_LEVEL);
+      esp_sleep_enable_gpio_wakeup();
+    }
+    LOG("battery: sleep\n");
+    delay(20);  // let the log line leave
+    esp_light_sleep_start();
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    gpio_wakeup_disable(static_cast<gpio_num_t>(kPinTouchInt));
+    LOG("battery: wake (%s)\n", cause == ESP_SLEEP_WAKEUP_GPIO ? "touch" : "timer");
+    if (battBackUp()) {
+      LOGLN("battery: back up, restart");
+      delay(20);
+      esp_restart();
+    }
+    show = cause == ESP_SLEEP_WAKEUP_GPIO;
+  }
+}
