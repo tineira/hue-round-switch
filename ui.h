@@ -93,6 +93,19 @@ static const int16_t kBattSignY = 70;
 static const int16_t kBattSignW = 17;
 static const int16_t kBattSignH = 9;
 static const int16_t kBattSignInner = kBattSignW - 4;
+#if SERIAL_DEBUG
+// Debug builds only (TIN-1771 calibration): "2013 mV / 27%" at the top of the circle on Ready,
+// above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
+static const int16_t kBattDbgY = 50;
+inline int uiBattDbgKey() { return gBattDbgMv < 0 ? -1 : gBattDbgMv * 256 + (gBattDbgPct + 1); }
+inline void uiBattDbgText(char *buf, size_t n) {
+  if (gBattDbgPct < 0) {
+    snprintf(buf, n, "%d mV / no batt", gBattDbgMv);
+  } else {
+    snprintf(buf, n, "%d mV / %d%%", gBattDbgMv, gBattDbgPct);
+  }
+}
+#endif
 static const unsigned long kStateFreshMs = 5000;  // Older on/off state: a toggle asks the Bridge first
 static const unsigned long kRefreshAfterCmdMs = 1500;
 static const unsigned long kLightPollMs = 20000;
@@ -181,6 +194,9 @@ struct UiFillShown {
   int num;       // level number while dragging; -1 = none, kFillNumOff = "Off"
   bool token;
   int batt;      // the battery sign (battSignKey); -1 = hidden
+#if SERIAL_DEBUG
+  int battDbg;   // uiBattDbgKey()
+#endif
   char scene[49];
 };
 inline UiFillShown gFillShown{};
@@ -995,6 +1011,9 @@ inline void uiFillWant(UiFillShown *w) {
   }
   w->token = gConsoleAuthRejected;
   w->batt = battSignKey(gBattShownPct, kBattSignInner);
+#if SERIAL_DEBUG
+  w->battDbg = uiBattDbgKey();
+#endif
   if (!w->lit) {
     pageCopyField(w->scene, sizeof(w->scene), "Off");
   } else if (gSceneHave && gSceneName[0]) {
@@ -1056,6 +1075,9 @@ static const UiFillElem kFillElemDots = {
     fontInkBottom(kFontStatus, kDotsY) > kDotsY + 6 ? fontInkBottom(kFontStatus, kDotsY) : (int16_t)(kDotsY + 6)};
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
 static const UiFillElem kFillElemBatt = {kBattSignY - kBattSignH / 2 - 1, kBattSignY + kBattSignH / 2 + 1};
+#if SERIAL_DEBUG
+static const UiFillElem kFillElemBattDbg = uiFillTextElem(kFontSceneClassic, kBattDbgY);
+#endif
 
 // A battery outline centred on (cx, cy): body w x h with a stroke-wide outline, a nub on the right
 // (stroke * 2 wide, about half the height), and inside, after a gap of stroke px, fillPx columns
@@ -1155,11 +1177,20 @@ inline void uiFillDraw() {
     if (o.batt != w.batt) {
       mark(kFillElemBatt.y0, kFillElemBatt.y1);
     }
+#if SERIAL_DEBUG
+    if (o.battDbg != w.battDbg) {
+      mark(kFillElemBattDbg.y0, kFillElemBattDbg.y1);
+    }
+#endif
   }
   // An element touched anywhere is repainted whole. Ranges may overlap (the scene and the
   // level number do; text sizes are tuned in text_style.h), so repeat until nothing new is hit.
   const UiFillElem *elems[] = {&kFillElemName, &kFillElemScene, &kFillElemNum,
-                               &kFillElemDots, &kFillElemToken, &kFillElemBatt};
+                               &kFillElemDots, &kFillElemToken, &kFillElemBatt
+#if SERIAL_DEBUG
+                               , &kFillElemBattDbg
+#endif
+  };
   static const int kElems = sizeof(elems) / sizeof(elems[0]);
   bool draw[kElems] = {};
   for (bool grew = true; grew;) {
@@ -1231,6 +1262,13 @@ inline void uiFillDraw() {
   if (draw[5]) {
     uiDrawBattSign(t, w.batt);
   }
+#if SERIAL_DEBUG
+  if (draw[6] && w.battDbg >= 0) {
+    char buf[24];
+    uiBattDbgText(buf, sizeof(buf));
+    uiFillText(buf, kBattDbgY, kFontSceneClassic, t->mute, t->ink, w, 1);
+  }
+#endif
 }
 
 // Rim restore on Fill: every pixel of the rim band inside [s, e) gets its row's colour (fill,
@@ -1489,6 +1527,13 @@ inline void uiDrawReadyFace() {
   const int16_t nameBudget = uiDiscChord(kNameY, kBtnRadius) - 16;
   displayTextEllipsis(name, kNameY, kFontNameClassic, uiInkCol(t), nameBudget, 1);
   uiDrawBattSign(t, battSignKey(gBattShownPct, kBattSignInner));
+#if SERIAL_DEBUG
+  if (gBattDbgMv >= 0) {
+    char buf[24];
+    uiBattDbgText(buf, sizeof(buf));
+    displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
+  }
+#endif
 
   if (!split && gSceneHave && gSceneName[0] && lit) {
     const int16_t sceneBudget = uiDiscChord(kSceneY, kBtnRadius) - 16;

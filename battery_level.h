@@ -71,3 +71,7 @@ inline bool battSignWarn(int key) { return (key & 0x100) != 0; }
 
 // The level the Ready sign and the empty check use (shown, with hysteresis); -1 = unknown.
 inline int gBattShownPct = -1;
+// The last reading for the debug readout on Ready (SERIAL_DEBUG 1 only): smoothed pin mV and the
+// level before hysteresis (-1 = no battery). -1 mV = no reading yet.
+inline int gBattDbgMv = -1;
+inline int gBattDbgPct = -1;

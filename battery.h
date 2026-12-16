@@ -58,6 +58,8 @@ inline void battSample(unsigned long now) {
   gBattHave = true;
   gBattPct = battPctFromMv(gBattSmoothMv);
   gBattShownPct = battHyst(gBattShownPct, gBattPct);
+  gBattDbgMv = (int)(gBattSmoothMv + 0.5f);
+  gBattDbgPct = gBattPct;
   gBattLastMs = now;
 }
 

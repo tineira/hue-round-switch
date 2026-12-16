@@ -257,6 +257,17 @@ static void batteryTick(unsigned long now) {
     battEmptyHalt(!gScreenIdle && !gScreenQuiet);
   }
   const int key = battSignKey(gBattShownPct, kBattSignInner);
+#if SERIAL_DEBUG
+  // Debug builds: the readout on Ready changes with each reading, so repaint for it too.
+  static int dbgShown = -1;
+  const int dbg = uiBattDbgKey();
+  if (dbg != dbgShown && !touching) {
+    dbgShown = dbg;
+    if ((gUi == UI_READY || gUi == UI_EMPTY) && !gScreenIdle) {
+      gNeedFullPaint = true;
+    }
+  }
+#endif
   if (key == gBattSignShown || touching) {
     return;
   }
