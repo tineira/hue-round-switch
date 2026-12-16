@@ -56,7 +56,7 @@ The Round runs on USB-C or on a **3.7 V single-cell LiPo** plugged into the Roun
 - The Round Display charges the battery from USB-C by itself (its own charge chip, a few tens of mA). The firmware cannot see or change charging; on USB the level reads full.
 - The firmware reads the battery level on `D0`. On v1.1 that pin is connected only while the **backlight slide switch** (`D6`) is **ON**, which is required anyway.
 - At 20% and below a small battery shows above the page name, red at 10%. At 3% the screen shows *Charge battery* and the switch goes to sleep with the screen dark. A touch shows the message again. Every 5 minutes it checks the battery: back at 8% or more (on USB), it starts again by itself.
-- The empty and full voltages are calibrated in `battery_level.h` (`kBattEmptyMv`, `kBattFullMv`, in mV at the pin). With `SERIAL_DEBUG` 1 the log prints the pin voltage and the level once a minute (`battery: pin ... mV`): measure the battery with a multimeter when it is full off the charger and when it is nearly empty, and set the two values from the log.
+- The level comes from the cell voltage on a standard LiPo curve (`kBattCurve` in `battery_level.h`). The pin reads about half the cell (the Round's 470K + 470K divider); `kBattPinPerCell` holds the measured ratio. To recalibrate: flash a debug build (`SERIAL_DEBUG` 1), run the switch on battery, read the pin mV on Ready (or in the log, `battery: pin ... mV`), measure the cell with a multimeter right after you disconnect it, and set `kBattPinPerCell` to pin mV divided by cell mV (for example 1995 / 4020 = 0.4963).
 
 `config.h` is not committed.
 

@@ -1,4 +1,4 @@
-// Host tests for the battery level (battery_level.h): pin mV to percent, smoothing, the hysteresis
+// Host tests for the battery level (battery_level.h): pin mV to cell mV to percent (LiPo curve), smoothing, the hysteresis
 // and what the Ready sign shows. Plain C++ on a PC, no board: see run.sh.
 
 #include "battery_level.h"
@@ -30,13 +30,33 @@ static int gChecks = 0;
 
 static const int kInner = 13;  // the Ready sign's fill width at 100% (ui.h kBattSignInner)
 
+// Pin mV for a cell voltage, through the calibrated divider.
+static float pinFor(float cellMv) { return cellMv * kBattPinPerCell; }
+
 static void testPct() {
-  CHECK_EQ(battPctFromMv(kBattEmptyMv), 0);
-  CHECK_EQ(battPctFromMv(kBattFullMv), 100);
-  CHECK_EQ(battPctFromMv(kBattEmptyMv - 100), 0);
-  CHECK_EQ(battPctFromMv(kBattFullMv + 300), 100);  // on USB: full
-  CHECK_EQ(battPctFromMv((kBattEmptyMv + kBattFullMv) / 2.0f), 50);
-  CHECK_EQ(battPctFromMv(kBattEmptyMv + 0.2f * (kBattFullMv - kBattEmptyMv)), 20);
+  // Tomas's board: 1995 mV at the pin, 4.02 V on the multimeter.
+  CHECK_EQ(battPctFromMv(1995), 80);
+  // The curve's points read as their percent.
+  for (int i = 0; i < kBattCurvePts; i++) {
+    CHECK_EQ(battPctFromCellMv((float)kBattCurve[i].cellMv), kBattCurve[i].pct);
+  }
+  // Between points: linear (3.84 V = 50, 3.85 V = 55).
+  CHECK_EQ(battPctFromCellMv(3845.0f), 53);
+  // Clamped at both ends.
+  CHECK_EQ(battPctFromCellMv(4350.0f), 100);
+  CHECK_EQ(battPctFromCellMv(3000.0f), 0);
+  CHECK_EQ(battPctFromMv(pinFor(4250.0f)), 100);  // on USB, charging: full
+  CHECK_EQ(battPctFromMv(pinFor(3200.0f)), 0);
+  // The thresholds land on the curve: 3.73 V shows the sign, 3.69 V turns it red.
+  CHECK_EQ(battPctFromMv(pinFor(3730.0f)), 20);
+  CHECK_EQ(battPctFromMv(pinFor(3690.0f)), 10);
+  // Monotonic from empty to full.
+  int last = 0;
+  for (int mv = 3200; mv <= 4250; mv += 5) {
+    const int p = battPctFromCellMv((float)mv);
+    CHECK(p >= last);
+    last = p;
+  }
   // No battery on the pin (switch OFF, floating): unknown, never empty.
   CHECK_EQ(battPctFromMv(0), -1);
   CHECK_EQ(battPctFromMv(kBattNoneMv - 1), -1);

@@ -6,10 +6,22 @@
 // Round's divider. Pure: no Arduino or hardware headers, so the host tests include it
 // (tests/host/test_battery.cpp). The reading itself is battery.h.
 
-// Calibration, in mV at the pin (after the divider). Seeed's example values; calibrate on the
-// real cell with a multimeter: the serial log prints the averaged pin mV once a minute.
-inline constexpr int kBattEmptyMv = 1850;  // 0%
-inline constexpr int kBattFullMv = 2450;   // 100%
+// Calibration. The Round's divider is 470K + 470K (Seeed's schematic, R28/R29), so the pin
+// reads half the cell; the ADC reads a little low on top of that. Measured on Tomas's board:
+// 1995 mV at the pin with 4.02 V at the cell. To recalibrate: read the pin mV (the debug
+// readout on Ready or the serial log), measure the cell with a multimeter at once, and set
+// this to pin mV / cell mV.
+inline constexpr float kBattPinPerCell = 0.4963f;
+// A standard LiPo resting curve, cell mV to percent, highest first; linear between points.
+struct BattCurvePt {
+  int cellMv;
+  int pct;
+};
+inline constexpr BattCurvePt kBattCurve[] = {
+    {4200, 100}, {4150, 95}, {4110, 90}, {4080, 85}, {4020, 80}, {3980, 75}, {3950, 70},
+    {3910, 65},  {3870, 60}, {3850, 55}, {3840, 50}, {3820, 45}, {3800, 40}, {3790, 35},
+    {3770, 30},  {3750, 25}, {3730, 20}, {3710, 15}, {3690, 10}, {3610, 5},  {3270, 0}};
+inline constexpr int kBattCurvePts = sizeof(kBattCurve) / sizeof(kBattCurve[0]);
 // Below this the pin is not connected to a battery (the Round's switch OFF, or a floating pad):
 // no level is known, so nothing is shown and the switch never stops for an empty battery.
 inline constexpr int kBattNoneMv = 1000;
@@ -22,19 +34,31 @@ inline constexpr int kBattBackPct = 8;    // asleep: start again only at this le
 // Each new sample moves the smoothed voltage this far toward it (the voltage sags under Wi-Fi).
 inline constexpr float kBattSmooth = 0.25f;
 
+inline float battCellMv(float pinMv) { return pinMv / kBattPinPerCell; }
+
+// 0..100 from cell mV on kBattCurve, clamped.
+inline int battPctFromCellMv(float cell) {
+  if (cell >= (float)kBattCurve[0].cellMv) {
+    return 100;
+  }
+  for (int i = 1; i < kBattCurvePts; i++) {
+    const BattCurvePt &hi = kBattCurve[i - 1];
+    const BattCurvePt &lo = kBattCurve[i];
+    if (cell >= (float)lo.cellMv) {
+      const float p = (float)lo.pct + (cell - (float)lo.cellMv) * (float)(hi.pct - lo.pct) /
+                                          (float)(hi.cellMv - lo.cellMv);
+      return (int)(p + 0.5f);
+    }
+  }
+  return 0;
+}
+
 // 0..100 from pin mV; -1 when no battery is connected (below kBattNoneMv).
 inline int battPctFromMv(float mv) {
   if (mv < (float)kBattNoneMv) {
     return -1;
   }
-  const float p = (mv - (float)kBattEmptyMv) * 100.0f / (float)(kBattFullMv - kBattEmptyMv);
-  if (p <= 0.0f) {
-    return 0;
-  }
-  if (p >= 100.0f) {
-    return 100;
-  }
-  return (int)(p + 0.5f);
+  return battPctFromCellMv(battCellMv(mv));
 }
 
 inline float battSmoothMv(float smooth, int mv, bool first) {

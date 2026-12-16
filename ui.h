@@ -94,15 +94,17 @@ static const int16_t kBattSignW = 17;
 static const int16_t kBattSignH = 9;
 static const int16_t kBattSignInner = kBattSignW - 4;
 #if SERIAL_DEBUG
-// Debug builds only (TIN-1771 calibration): "2013 mV / 27%" at the top of the circle on Ready,
+// Debug builds only (TIN-1771 calibration): "1995mV 4.02V 80%" (smoothed pin mV, the cell
+// voltage from kBattPinPerCell, the level before hysteresis) at the top of the circle on Ready,
 // above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
 static const int16_t kBattDbgY = 50;
 inline int uiBattDbgKey() { return gBattDbgMv < 0 ? -1 : gBattDbgMv * 256 + (gBattDbgPct + 1); }
 inline void uiBattDbgText(char *buf, size_t n) {
   if (gBattDbgPct < 0) {
-    snprintf(buf, n, "%d mV / no batt", gBattDbgMv);
+    snprintf(buf, n, "%dmV no batt", gBattDbgMv);
   } else {
-    snprintf(buf, n, "%d mV / %d%%", gBattDbgMv, gBattDbgPct);
+    const int cell = (int)(battCellMv((float)gBattDbgMv) + 5.0f) / 10;  // centivolts
+    snprintf(buf, n, "%dmV %d.%02dV %d%%", gBattDbgMv, cell / 100, cell % 100, gBattDbgPct);
   }
 }
 #endif
