@@ -25,6 +25,23 @@ arduino-cli compile --profile xiao-s3 .
 arduino-cli upload  --profile xiao-s3 -p COMx .
 ```
 
+`scripts/build-firmware.ps1` runs the same compile and puts the outputs (`hue-round-switch.ino.bin`, `.bootloader.bin`, `.partitions.bin`, `.merged.bin`, `.elf`, `.map`) in `build/esp32.esp32.XIAO_ESP32S3`. It copies `config.example.h` to `config.h` if there is none. `-SerialDebug 0|1` overrides `config.h` for one build.
+
+### Remote build (maintainer)
+
+`scripts/remote-build.ps1` compiles on a build PC, so a build does not slow down this one, and copies the outputs back into `build/esp32.esp32.XIAO_ESP32S3`:
+
+```
+pwsh -NoProfile -File scripts/remote-build.ps1               # the last commit
+pwsh -NoProfile -File scripts/remote-build.ps1 -WorkingTree  # uncommitted changes too
+```
+
+- Hosts, in order (`$BuildHosts` at the top of the script): `inv-build` (LAN, 20 threads / 31 GB), then `zenbooktom-build` (Tailscale, 8 GB). They are SSH aliases in `~/.ssh/config` with key auth. A host that does not answer within 5 s is skipped. `-HostAlias <alias>` uses only that host.
+- What is sent: the last commit (or, with `-WorkingTree`, a snapshot of the tracked and new, not ignored files) to the bare repo `D:/hue-build/hue-round-switch.git` on the build PC. `config.h` is not sent; the build uses this PC's `SERIAL_DEBUG` (`-SerialDebug` to choose).
+- There it builds in `D:\hue-build\work\<name>\hue-round-switch`, where `<name>` is the folder that holds this sketch folder (the worktree's branch folder). It runs `scripts/build-firmware.ps1`, so a remote build is the local build.
+- One Round build at a time per PC (lock `D:\hue-build\hue-round-switch.lock`). It can run beside a `hue-simple-switch` build and beside GigaDash's builds on `inv-build`: they have their own locks and folders. Installs into the shared Hue data folder (below) take `D:\hue-build\install.lock`, which both Hue firmwares' scripts hold while the profile is not installed yet, so two installs never run at once. If every PC is busy, it waits for the first one; `-NoWait` exits with code 3 instead. Code 4: no PC reachable.
+- Arduino data folder: `D:\a15h` on each PC (shared by the Hue firmwares, apart from GigaDash's), set for the build process only (`ARDUINO_DIRECTORIES_DATA`); arduino-cli's own config is not changed. The short path keeps GCC's include paths under Windows' 260 characters. The first build in it downloads the ESP32 core 3.3.12 and the libraries of `sketch.yaml`.
+
 Display library: `GFX Library for Arduino` 1.6.8, pinned in `sketch.yaml` (arduino-cli installs it; with the IDE, use the Library Manager). This sketch does not use TFT_eSPI.
 
 On the Round Display v1.1, the backlight slide switch (`D6`) must be **ON**. The XIAO's USB-C points away from the circle.

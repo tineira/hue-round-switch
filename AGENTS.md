@@ -64,6 +64,8 @@ arduino-cli upload  --profile xiao-s3 -p COMx .
 arduino-cli monitor -p COMx -c baudrate=115200
 ```
 
+`scripts/build-firmware.ps1` is that compile with outputs in `build/esp32.esp32.XIAO_ESP32S3`. To build on a build PC instead and copy the outputs back: `scripts/remote-build.ps1` (`-WorkingTree` for uncommitted changes; README, "Remote build"). Never change arduino-cli's global config on a build PC.
+
 Host tests: `bash tests/host/run.sh` (g++, no board) builds `tests/host/test_json.cpp` against `json_util.h`, `pages.h` and `recipes.h`, `tests/host/test_font.cpp` against `font.h` and the atlases, and `tests/host/test_fill_dim.cpp` against `fill_dim.h` (the Fill dim level mapping), with minimal Arduino stubs in `tests/host/stubs/` (`String`, `Stream`, an in-memory `Preferences`). `build.yml` runs it inside the `compile` job. Extend the stubs only as far as a header under test needs; do not include hardware headers there.
 
 Replace `COMx` with the XIAO port (`arduino-cli board list`, typically COM4 on HWCDC). First flash on a new S3 may need BOOT held while plugging USB. After HWCDC is on the chip, later uploads use DTR on that same COM — no BOOT.
