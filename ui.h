@@ -109,18 +109,32 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 // above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
 static const int16_t kBattDbgY = 50;
 // TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test). Light sleep
-// builds show "87% w0 s93 u121" instead: level, drops, % of the last minute in light sleep, and
-// minutes since boot (the test needs the sleep to have run, for long enough, without a restart).
+// builds show "87% w0 s93 u121 aw4 ww2" instead: level, drops, % of the dark time on battery spent
+// in light sleep, minutes since boot, then the two reasons that kept the switch awake most while
+// dark, with their % of that time (TIN-1792; codes in power_policy.h PowerWhy). The shares count
+// from the moment the switch went on battery and are refreshed once a minute.
 #if defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP
 inline int uiBattDbgKey() {
   if (gBattDbgMv < 0) {
     return -1;
   }
-  const int up = (int)(millis() / 60000UL);
-  return (((gBattDbgPct + 1) * 64 + (gPowerDbgWifiDrops & 63)) * 128 + gPowerDbgSleepPct) * 1024 + (up & 1023);
+  // A hash of everything the text shows: a collision only skips one repaint.
+  uint32_t h = 2166136261u;
+  const int parts[] = {gBattDbgPct,       gPowerDbgWifiDrops, gPowerDbgSleepPct, (int)(millis() / 60000UL),
+                       gPowerDbgTopWhy[0], gPowerDbgTopPct[0], gPowerDbgTopWhy[1], gPowerDbgTopPct[1]};
+  for (int v : parts) {
+    h = (h ^ (uint32_t)v) * 16777619u;
+  }
+  return (int)(h & 0x7fffffffu);
 }
 inline void uiBattDbgText(char *buf, size_t n) {
-  snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
+  int len = snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct,
+                     millis() / 60000UL);
+  for (int i = 0; i < 2 && len > 0 && (size_t)len < n; i++) {
+    if (gPowerDbgTopWhy[i] < POWER_WHY_COUNT) {
+      len += snprintf(buf + len, n - len, " %s%d", kPowerWhyCode[gPowerDbgTopWhy[i]], gPowerDbgTopPct[i]);
+    }
+  }
 }
 #else
 inline int uiBattDbgKey() {

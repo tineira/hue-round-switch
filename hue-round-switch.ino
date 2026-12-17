@@ -326,12 +326,12 @@ static void powerLoopTick(unsigned long now) {
   in.otaWaiting = gWifiOtaWaiting.load();
   in.touch = gTouchDown || gTouchPend || gDimDragging || gUiPressed || gTapWaitDouble || touchIrqPressed();
   in.consoleBusy = consoleJobBusy();
-  in.hueBusy = !hueJobWorkerIdle();  // any worker activity or deadline, not only user jobs
+  in.hueBits = hueJobBusyBits();  // any worker activity or deadline, not only user jobs
   in.battEmpty = battEmpty();
   in.lightSleepBuilt = POWER_LIGHT_SLEEP != 0;
   in.modemOnly = POWER_MODEM_ONLY != 0;
   // The Hue worker is not woken after a slice: it sleeps only when idle with no deadline
-  // (hueJobWorkerIdle), and its own wait wakes it.
+  // (hueJobBusyBits), and its own wait wakes it.
   (void)powerTick(in, now, gBattPct, gBattDbgMv);
 }
 

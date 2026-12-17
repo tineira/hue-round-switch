@@ -29,10 +29,19 @@ struct PowerIn {
   bool otaWaiting;       // the running image waits for its confirmation
   bool touch;            // a finger on the glass, the touch INT low, or a gesture in flight
   bool consoleBusy;      // a console call in flight or queued
-  bool hueBusy;          // the Hue worker runs, has a job queued, or waits for a link deadline
+  uint8_t hueBits;       // what keeps the Hue worker busy (POWER_HUE_*), 0 when idle
   bool battEmpty;        // "Charge battery" comes next
   bool lightSleepBuilt;  // POWER_LIGHT_SLEEP
   bool modemOnly;        // POWER_MODEM_ONLY: a measuring build with Wi-Fi power saving alone
+};
+
+// The Hue worker's parts that keep light sleep off (hue_job.h hueJobBusyBits). Each is read
+// separately so the debug readout can say which one held the switch awake.
+enum : uint8_t {
+  POWER_HUE_PASS = 1,    // inside a pass (a request, a link step, a snapshot)
+  POWER_HUE_QUEUED = 2,  // a user or refresh job queued, or a user job running
+  POWER_HUE_SNAP = 4,    // a register snapshot asked for and not built yet
+  POWER_HUE_LINK = 8,    // the link is not READY (setup, pairing, or a probe deadline)
 };
 
 enum PowerWait : uint8_t {
@@ -73,18 +82,154 @@ inline PowerOut powerDecide(const PowerIn &in) {
   o.wait = POWER_WAIT_LOOP;
   // Light sleep stops every task for the slice: only with nothing in flight, on a network that
   // is up and not changing, and never in the way of an update's confirmation or "Charge battery".
-  if (in.lightSleepBuilt && !in.quietBoot && in.wifiUp && !in.wifiJoining && !in.consoleBusy && !in.hueBusy &&
+  if (in.lightSleepBuilt && !in.quietBoot && in.wifiUp && !in.wifiJoining && !in.consoleBusy && in.hueBits == 0 &&
       !in.otaWaiting && !in.battEmpty) {
     o.wait = POWER_WAIT_SLEEP;
   }
   return o;
 }
 
+// ---------------------------------------------------------------- debug readout (TIN-1792)
+// Why a loop pass, dark on battery, did not light-sleep: the first gate that held, in
+// powerDecide's order, then the awake window after a slice. The debug build adds each pass's time
+// to its reason, so the readout says where the dark time went. Codes are two letters (Ready, log).
+
+enum PowerWin : uint8_t {
+  POWER_WIN_NONE = 0,
+  POWER_WIN_SLICE,  // the short window after a slice that ended on its timer
+  POWER_WIN_EVERY,  // the long window that comes round now and then (IDLE0, a computer's USB)
+  POWER_WIN_WIFI,   // after the Wi-Fi MAC woke the chip
+  POWER_WIN_TOUCH,  // after the touch INT woke the chip
+  POWER_WIN_OTHER,  // after another wake, or a sleep the chip refused
+};
+
+enum PowerWhy : uint8_t {
+  POWER_WHY_SLEPT = 0,   // "sl" in light sleep
+  POWER_WHY_MODEM_ONLY,  // "mo" a POWER_MODEM_ONLY build (no wait, no light sleep)
+  POWER_WHY_TOUCH,       // "tc" a finger, the touch INT low, or a gesture in flight
+  POWER_WHY_USB_WIFI,    // "ub" Improv scans or joins
+  POWER_WHY_UPDATING,    // "up" an update over Wi-Fi
+  POWER_WHY_NOT_BUILT,   // "nb" POWER_LIGHT_SLEEP 0 (the loop only waits)
+  POWER_WHY_QUIET,       // "qb" a quiet boot keeps the screen dark
+  POWER_WHY_WIFI_DOWN,   // "wd" no network
+  POWER_WHY_JOINING,     // "jn" the join state machine joins or scans
+  POWER_WHY_CONSOLE,     // "cn" a console call in flight or queued
+  POWER_WHY_HUE_PASS,    // "hp" the Hue worker inside a pass
+  POWER_WHY_HUE_QUEUED,  // "hq" a Hue job queued or a user job running
+  POWER_WHY_HUE_SNAP,    // "hs" a register snapshot pending
+  POWER_WHY_HUE_LINK,    // "hl" the Hue link not READY
+  POWER_WHY_HUE_DUE,     // "hd" the Hue link's next probe is due within a slice's minimum
+  POWER_WHY_OTA_WAIT,    // "ot" the running image waits for its confirmation
+  POWER_WHY_EMPTY,       // "be" "Charge battery" comes next
+  POWER_WHY_WIN_SLICE,   // "aw" awake window after a timer slice
+  POWER_WHY_WIN_EVERY,   // "al" the long window that comes round
+  POWER_WHY_WIN_WIFI,    // "ww" awake window after a Wi-Fi wake
+  POWER_WHY_WIN_TOUCH,   // "wt" awake window after a touch wake
+  POWER_WHY_WIN_OTHER,   // "wo" awake window after another wake or a refused sleep
+  POWER_WHY_REFUSED,     // "rf" esp_light_sleep_start() did not sleep
+  POWER_WHY_LOOP,        // "lp" the loop pass itself, before a slice
+  POWER_WHY_COUNT
+};
+
+static const char *const kPowerWhyCode[POWER_WHY_COUNT] = {
+    "sl", "mo", "tc", "ub", "up", "nb", "qb", "wd", "jn", "cn", "hp", "hq",
+    "hs", "hl", "hd", "ot", "be", "aw", "al", "ww", "wt", "wo", "rf", "lp"};
+
+inline PowerWhy powerWhyWin(PowerWin w) {
+  switch (w) {
+    case POWER_WIN_SLICE:
+      return POWER_WHY_WIN_SLICE;
+    case POWER_WIN_EVERY:
+      return POWER_WHY_WIN_EVERY;
+    case POWER_WIN_WIFI:
+      return POWER_WHY_WIN_WIFI;
+    case POWER_WIN_TOUCH:
+      return POWER_WHY_WIN_TOUCH;
+    default:
+      return POWER_WHY_WIN_OTHER;
+  }
+}
+
+// For a pass dark on battery: why it did not light-sleep, or POWER_WHY_SLEPT when powerDecide
+// chose light sleep and no awake window held it. The order is powerDecide's, so the reason given
+// is a gate that really held. win: the awake window still running (POWER_WIN_NONE if none).
+inline PowerWhy powerWhy(const PowerIn &in, PowerWin win) {
+  if (in.modemOnly) return POWER_WHY_MODEM_ONLY;
+  if (in.touch) return POWER_WHY_TOUCH;
+  if (in.usbWifiBusy) return POWER_WHY_USB_WIFI;
+  if (in.updating) return POWER_WHY_UPDATING;
+  if (!in.lightSleepBuilt) return POWER_WHY_NOT_BUILT;
+  if (in.quietBoot) return POWER_WHY_QUIET;
+  if (!in.wifiUp) return POWER_WHY_WIFI_DOWN;
+  if (in.wifiJoining) return POWER_WHY_JOINING;
+  if (in.consoleBusy) return POWER_WHY_CONSOLE;
+  if (in.hueBits & POWER_HUE_PASS) return POWER_WHY_HUE_PASS;
+  if (in.hueBits & POWER_HUE_QUEUED) return POWER_WHY_HUE_QUEUED;
+  if (in.hueBits & POWER_HUE_SNAP) return POWER_WHY_HUE_SNAP;
+  if (in.hueBits & POWER_HUE_LINK) return POWER_WHY_HUE_LINK;
+  if (in.otaWaiting) return POWER_WHY_OTA_WAIT;
+  if (in.battEmpty) return POWER_WHY_EMPTY;
+  if (win != POWER_WIN_NONE) return powerWhyWin(win);
+  return POWER_WHY_SLEPT;
+}
+
+// Time per reason, dark on battery. add: one pass's time, split into the part spent asleep and
+// the rest (the pass's own reason; a pass that slept gives its rest to POWER_WHY_LOOP).
+struct PowerWhyTimes {
+  uint64_t us[POWER_WHY_COUNT];
+};
+
+inline void powerWhyAdd(PowerWhyTimes *t, PowerWhy why, uint64_t passUs, uint64_t sleptUs) {
+  if (sleptUs > passUs) {
+    sleptUs = passUs;
+  }
+  t->us[POWER_WHY_SLEPT] += sleptUs;
+  const PowerWhy rest = (why == POWER_WHY_SLEPT || sleptUs > 0) ? POWER_WHY_LOOP : why;
+  t->us[rest] += passUs - sleptUs;
+}
+
+inline uint64_t powerWhyTotal(const PowerWhyTimes &t) {
+  uint64_t sum = 0;
+  for (int i = 0; i < POWER_WHY_COUNT; i++) {
+    sum += t.us[i];
+  }
+  return sum;
+}
+
+inline int powerWhyPct(const PowerWhyTimes &t, int why) {
+  const uint64_t total = powerWhyTotal(t);
+  return total ? static_cast<int>(t.us[why] * 100ULL / total) : 0;
+}
+
+// The reasons other than sleep, largest first: out[0..n) (fewer if fewer have any time).
+inline int powerWhyTop(const PowerWhyTimes &t, PowerWhy *out, int n) {
+  int got = 0;
+  bool used[POWER_WHY_COUNT] = {};
+  used[POWER_WHY_SLEPT] = true;
+  while (got < n) {
+    int best = -1;
+    for (int i = 0; i < POWER_WHY_COUNT; i++) {
+      if (!used[i] && t.us[i] > 0 && (best < 0 || t.us[i] > t.us[best])) {
+        best = i;
+      }
+    }
+    if (best < 0) {
+      break;
+    }
+    used[best] = true;
+    out[got++] = static_cast<PowerWhy>(best);
+  }
+  return got;
+}
+
 // Debug readout on Ready (SERIAL_DEBUG 1): Wi-Fi drops since boot (connected, then down; a roam,
 // a driver restart or an access point reboot counts too) and, in POWER_LIGHT_SLEEP builds, the
-// share of the last minute spent in light sleep. Written by the loop.
+// share of the dark time on battery spent in light sleep, and the two reasons that held it awake
+// most, with their shares (since the switch went on battery). Written by the loop once a minute.
 inline int gPowerDbgWifiDrops = 0;
 inline int gPowerDbgSleepPct = 0;
+inline uint8_t gPowerDbgTopWhy[2] = {POWER_WHY_COUNT, POWER_WHY_COUNT};  // COUNT: none
+inline int gPowerDbgTopPct[2] = {0, 0};
 
 // A USB host is "seen" while frames arrive, and for kPowerUsbHoldMs after (the core's check reads
 // the start-of-frame counter and can miss one now and then).

@@ -49,6 +49,7 @@ static const unsigned long kPowerAwakeLongMs = 1500;  // battery.h's kBattHostWa
 static const uint8_t kPowerLongAwakeEvery = 10;
 inline unsigned long gPowerAwakeUntilMs = 0;
 inline uint8_t gPowerSlicesSinceLong = 0;
+inline PowerWin gPowerAwakeWin = POWER_WIN_NONE;  // which window gPowerAwakeUntilMs belongs to
 
 inline wifi_ps_type_t gPowerPs = WIFI_PS_NONE;  // what this firmware last asked the driver for
 inline bool gPowerPsKnown = false;
@@ -60,6 +61,15 @@ inline uint64_t gPowerWaitUs = 0;
 inline uint64_t gPowerSleepUs = 0;
 inline uint32_t gPowerSleeps = 0;
 inline uint32_t gPowerTouchWakes = 0;
+// TIN-1792: wakes by cause this minute, refused sleeps, and the dark time per reason (this minute
+// for the log; since the switch went on battery for Ready).
+inline uint32_t gPowerWifiWakes = 0;
+inline uint32_t gPowerTimerWakes = 0;
+inline uint32_t gPowerOtherWakes = 0;
+inline uint32_t gPowerRefused = 0;
+inline PowerWhyTimes gPowerWhyMin = {};
+inline PowerWhyTimes gPowerWhyRun = {};
+inline uint64_t gPowerPassEndUs = 0;  // end of the last powerTick
 inline unsigned long gPowerWindowMs = 0;
 inline bool gPowerBattRun = false;  // on battery since gPowerBattMs at gPowerBattPct
 inline unsigned long gPowerBattMs = 0;
@@ -155,20 +165,68 @@ inline void powerDbgTick(unsigned long now, const PowerOut &o, int battPct, int 
   const uint64_t spanUs = static_cast<uint64_t>(span) * 1000ULL;
   const int sleepPct = static_cast<int>(gPowerSleepUs * 100ULL / spanUs);
   const int waitPct = static_cast<int>(gPowerWaitUs * 100ULL / spanUs);
-  gPowerDbgSleepPct = sleepPct;
   const unsigned long onBattMin = gPowerBattRun ? (now - gPowerBattMs) / 60000UL : 0;
   const int estMa = gPowerBattRun ? powerEstMa(gPowerBattPct, battPct, now - gPowerBattMs, kPowerDbgCapMah) : -1;
-  LOG("power: %s, wifi ps %s, cpu %lu MHz, asleep %d%% (%lu sleeps, %lu touch wakes), loop waits %d%%, "
-      "wifi drops %d; on battery %lu min, %d -> %d mV, %d -> %d%%, est %d mA\n",
+  const unsigned long avgSleepMs =
+      gPowerSleeps ? static_cast<unsigned long>(gPowerSleepUs / 1000ULL / gPowerSleeps) : 0;
+  LOG("power: %s, wifi ps %s, cpu %lu MHz, asleep %d%% (%lu sleeps, avg %lu ms; wakes: %lu timer, %lu touch, "
+      "%lu wifi, %lu other; %lu refused), loop waits %d%%, wifi drops %d; on battery %lu min, %d -> %d mV, "
+      "%d -> %d%%, est %d mA\n",
       o.onBattery ? "battery" : "usb", gPowerPs == WIFI_PS_NONE ? "off" : "min modem",
       static_cast<unsigned long>(getCpuFrequencyMhz()), sleepPct, static_cast<unsigned long>(gPowerSleeps),
-      static_cast<unsigned long>(gPowerTouchWakes), waitPct, gPowerDbgWifiDrops, onBattMin, gPowerBattMv, battMv,
+      avgSleepMs, static_cast<unsigned long>(gPowerTimerWakes), static_cast<unsigned long>(gPowerTouchWakes),
+      static_cast<unsigned long>(gPowerWifiWakes), static_cast<unsigned long>(gPowerOtherWakes),
+      static_cast<unsigned long>(gPowerRefused), waitPct, gPowerDbgWifiDrops, onBattMin, gPowerBattMv, battMv,
       gPowerBattPct, battPct, estMa);
+  // Where the dark time on battery went this minute, largest first (TIN-1792).
+  const uint64_t darkUs = powerWhyTotal(gPowerWhyMin);
+  if (darkUs > 0) {
+    char line[200];
+    int len = snprintf(line, sizeof(line), "power: dark %lu s: sl %d%%",
+                       static_cast<unsigned long>(darkUs / 1000000ULL), powerWhyPct(gPowerWhyMin, POWER_WHY_SLEPT));
+    PowerWhy top[POWER_WHY_COUNT];
+    const int n = powerWhyTop(gPowerWhyMin, top, POWER_WHY_COUNT);
+    for (int i = 0; i < n && len > 0 && len < static_cast<int>(sizeof(line)); i++) {
+      len += snprintf(line + len, sizeof(line) - len, ", %s %d%%", kPowerWhyCode[top[i]],
+                      powerWhyPct(gPowerWhyMin, top[i]));
+    }
+    LOG("%s\n", line);
+  }
+  // Ready: the run since the switch went on battery.
+  gPowerDbgSleepPct = powerWhyPct(gPowerWhyRun, POWER_WHY_SLEPT);
+  PowerWhy top2[2];
+  const int n2 = powerWhyTop(gPowerWhyRun, top2, 2);
+  for (int i = 0; i < 2; i++) {
+    gPowerDbgTopWhy[i] = i < n2 ? static_cast<uint8_t>(top2[i]) : static_cast<uint8_t>(POWER_WHY_COUNT);
+    gPowerDbgTopPct[i] = i < n2 ? powerWhyPct(gPowerWhyRun, top2[i]) : 0;
+  }
   gPowerWindowMs = now;
   gPowerSleepUs = 0;
   gPowerWaitUs = 0;
   gPowerSleeps = 0;
   gPowerTouchWakes = 0;
+  gPowerWifiWakes = 0;
+  gPowerTimerWakes = 0;
+  gPowerOtherWakes = 0;
+  gPowerRefused = 0;
+  gPowerWhyMin = PowerWhyTimes{};
+}
+
+// One pass's time (from the end of the last powerTick to the end of this one) to its reason,
+// when the pass was dark on battery.
+inline void powerDbgPass(const PowerIn &in, const PowerOut &o, PowerWhy why, uint64_t sleptUs) {
+  const uint64_t nowUs = esp_timer_get_time();
+  const uint64_t passUs = gPowerPassEndUs ? nowUs - gPowerPassEndUs : 0;
+  gPowerPassEndUs = nowUs;
+  if (!o.onBattery) {
+    gPowerWhyRun = PowerWhyTimes{};  // a new run starts at the next unplug
+    return;
+  }
+  if (!in.screenDark) {
+    return;
+  }
+  powerWhyAdd(&gPowerWhyMin, why, passUs, sleptUs);
+  powerWhyAdd(&gPowerWhyRun, why, passUs, sleptUs);
 }
 #endif
 
@@ -189,6 +247,9 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
 #endif
   // Inside the awake window after a slice, light sleep waits like the loop does.
   const bool awakeWindow = static_cast<long>(gPowerAwakeUntilMs - now) > 0;
+  const PowerWin win = awakeWindow ? gPowerAwakeWin : POWER_WIN_NONE;
+  PowerWhy why = powerWhy(in, win);
+  uint64_t sleptUs = 0;
   if (o.wait == POWER_WAIT_LOOP || (o.wait == POWER_WAIT_SLEEP && awakeWindow)) {
     const uint64_t t0 = esp_timer_get_time();
     delay(kPowerLoopWaitMs);
@@ -199,11 +260,21 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
     const esp_sleep_wakeup_cause_t cause =
         powerLightSleep(static_cast<uint64_t>(kPowerSliceMs) * 1000ULL, true, true, &slept);
     if (slept) {  // a refused sleep is not counted
-      gPowerSleepUs += esp_timer_get_time() - t0;
+      sleptUs = esp_timer_get_time() - t0;
+      gPowerSleepUs += sleptUs;
       gPowerSleeps++;
+    } else {
+      gPowerRefused++;
+      why = POWER_WHY_REFUSED;
     }
     if (cause == ESP_SLEEP_WAKEUP_GPIO) {
       gPowerTouchWakes++;
+    } else if (cause == ESP_SLEEP_WAKEUP_WIFI) {
+      gPowerWifiWakes++;
+    } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+      gPowerTimerWakes++;
+    } else if (slept) {
+      gPowerOtherWakes++;
     }
     const bool timer = cause == ESP_SLEEP_WAKEUP_TIMER;
     const bool longWindow = !timer || ++gPowerSlicesSinceLong >= kPowerLongAwakeEvery;
@@ -211,6 +282,16 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
       gPowerSlicesSinceLong = 0;
     }
     gPowerAwakeUntilMs = millis() + (longWindow ? kPowerAwakeLongMs : kPowerAwakeMs);
+    gPowerAwakeWin = timer ? (longWindow ? POWER_WIN_EVERY : POWER_WIN_SLICE)
+                           : (cause == ESP_SLEEP_WAKEUP_WIFI    ? POWER_WIN_WIFI
+                              : cause == ESP_SLEEP_WAKEUP_GPIO ? POWER_WIN_TOUCH
+                                                               : POWER_WIN_OTHER);
   }
+#if SERIAL_DEBUG
+  powerDbgPass(in, o, why, sleptUs);
+#else
+  (void)why;
+  (void)sleptUs;
+#endif
   return o;
 }

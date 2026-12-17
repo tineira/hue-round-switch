@@ -6,6 +6,7 @@
 #include "hue.h"
 #include "log.h"
 #include "pages.h"
+#include "power_policy.h"
 #include "recipes.h"
 #include "hue_discover.h"
 #include "snapshot.h"
@@ -1063,15 +1064,28 @@ inline uint32_t hueWorkerWaitMs() {
   return 5000;
 }
 
-// Any task: the worker has nothing to do and nothing scheduled (no pass running, no user,
-// refresh or snapshot job queued, the link ready, so no setup or probe deadline). Only then may
-// the loop light-sleep (POWER_LIGHT_SLEEP builds).
-inline bool hueJobWorkerIdle() {
+// Any task: what keeps the worker busy (power_policy.h POWER_HUE_*), 0 when it has nothing to do
+// and nothing scheduled (no pass running, no user, refresh or snapshot job queued, the link
+// ready, so no setup or probe deadline). Only at 0 may the loop light-sleep (POWER_LIGHT_SLEEP
+// builds); the parts are separate for the debug readout (TIN-1792).
+inline uint8_t hueJobBusyBits() {
   portENTER_CRITICAL(&gHueJobMux);
   const bool queued = gHueUserSet || gHueBgSet;
   portEXIT_CRITICAL(&gHueJobMux);
-  return !queued && !gHueUserRunning && !gHueWorkerBusy && gHueSnapReqSeq == gHueSnapDoneSeq &&
-         hueLinkUsable() && gHueLink != LINK_UNREACHABLE;
+  uint8_t bits = 0;
+  if (gHueWorkerBusy) {
+    bits |= POWER_HUE_PASS;
+  }
+  if (queued || gHueUserRunning) {
+    bits |= POWER_HUE_QUEUED;
+  }
+  if (gHueSnapReqSeq != gHueSnapDoneSeq) {
+    bits |= POWER_HUE_SNAP;
+  }
+  if (!hueLinkUsable() || gHueLink == LINK_UNREACHABLE) {
+    bits |= POWER_HUE_LINK;
+  }
+  return bits;
 }
 
 inline void hueJobTask(void * /*arg*/) {

@@ -134,7 +134,7 @@ static void testLightSleepGates() {
   for (int k = 0; k < 5; k++) {
     PowerIn in = idleOnBattery(true);
     if (k == 0) in.consoleBusy = true;
-    if (k == 1) in.hueBusy = true;
+    if (k == 1) in.hueBits = POWER_HUE_PASS;
     if (k == 2) in.otaWaiting = true;
     if (k == 3) in.battEmpty = true;
     if (k == 4) in.quietBoot = true;
@@ -180,6 +180,91 @@ static void testEstimate() {
   CHECK_EQ(powerEstMa(-1, 60, h, 800), -1);
 }
 
+// Every Hue worker part closes light sleep on its own.
+static void testHueBits() {
+  const uint8_t bits[] = {POWER_HUE_PASS, POWER_HUE_QUEUED, POWER_HUE_SNAP, POWER_HUE_LINK};
+  const PowerWhy whys[] = {POWER_WHY_HUE_PASS, POWER_WHY_HUE_QUEUED, POWER_WHY_HUE_SNAP, POWER_WHY_HUE_LINK};
+  for (int k = 0; k < 4; k++) {
+    PowerIn in = idleOnBattery(true);
+    in.hueBits = bits[k];
+    CHECK_EQ(powerDecide(in).wait, POWER_WAIT_LOOP);
+    CHECK_EQ(powerWhy(in, POWER_WIN_NONE), whys[k]);
+  }
+  // Several at once: the readout names the first in the gate order.
+  PowerIn in = idleOnBattery(true);
+  in.hueBits = POWER_HUE_SNAP | POWER_HUE_QUEUED;
+  CHECK_EQ(powerWhy(in, POWER_WIN_NONE), POWER_WHY_HUE_QUEUED);
+}
+
+// The readout's reason agrees with the policy: POWER_WHY_SLEPT exactly when powerDecide chose
+// light sleep and no awake window holds, for every combination of the gates (dark, on battery).
+static void testWhyMatchesDecide() {
+  const int kBits = 13;
+  int mismatches = 0;
+  for (uint32_t m = 0; m < (1u << kBits); m++) {
+    PowerIn in = idleOnBattery(false);
+    in.touch = m & 1;
+    in.usbWifiBusy = m & 2;
+    in.updating = m & 4;
+    in.lightSleepBuilt = m & 8;
+    in.quietBoot = m & 16;
+    in.wifiUp = m & 32;
+    in.wifiJoining = m & 64;
+    in.consoleBusy = m & 128;
+    in.hueBits = (m & 256) ? POWER_HUE_PASS : 0;
+    in.otaWaiting = m & 512;
+    in.battEmpty = m & 1024;
+    in.modemOnly = m & 2048;
+    in.hueBits |= (m & 4096) ? POWER_HUE_LINK : 0;
+    const PowerOut o = powerDecide(in);
+    const bool sleeps = o.wait == POWER_WAIT_SLEEP;
+    const PowerWhy why = powerWhy(in, POWER_WIN_NONE);
+    if (sleeps != (why == POWER_WHY_SLEPT)) {
+      mismatches++;
+    }
+    // An awake window never reads as asleep, and never hides a gate that holds.
+    const PowerWhy inWin = powerWhy(in, POWER_WIN_SLICE);
+    if (inWin == POWER_WHY_SLEPT || (!sleeps && inWin != why)) {
+      mismatches++;
+    }
+  }
+  CHECK_EQ(mismatches, 0);
+}
+
+static void testWhyWindows() {
+  const PowerIn in = idleOnBattery(true);
+  CHECK_EQ(powerWhy(in, POWER_WIN_SLICE), POWER_WHY_WIN_SLICE);
+  CHECK_EQ(powerWhy(in, POWER_WIN_EVERY), POWER_WHY_WIN_EVERY);
+  CHECK_EQ(powerWhy(in, POWER_WIN_WIFI), POWER_WHY_WIN_WIFI);
+  CHECK_EQ(powerWhy(in, POWER_WIN_TOUCH), POWER_WHY_WIN_TOUCH);
+  CHECK_EQ(powerWhy(in, POWER_WIN_OTHER), POWER_WHY_WIN_OTHER);
+}
+
+static void testWhyTimes() {
+  PowerWhyTimes t = {};
+  powerWhyAdd(&t, POWER_WHY_SLEPT, 1000000, 950000);  // a slice: 950 ms asleep, the pass 50 ms
+  powerWhyAdd(&t, POWER_WHY_WIN_SLICE, 200000, 0);
+  powerWhyAdd(&t, POWER_WHY_CONSOLE, 2000000, 0);
+  powerWhyAdd(&t, POWER_WHY_SLEPT, 1000, 5000);  // slept longer than the pass: capped
+  CHECK_EQ(t.us[POWER_WHY_SLEPT], 951000);
+  CHECK_EQ(t.us[POWER_WHY_LOOP], 50000);
+  CHECK_EQ(powerWhyTotal(t), 3201000);
+  CHECK_EQ(powerWhyPct(t, POWER_WHY_CONSOLE), 62);
+  CHECK_EQ(powerWhyPct(t, POWER_WHY_SLEPT), 29);
+  PowerWhy top[3];
+  CHECK_EQ(powerWhyTop(t, top, 3), 3);
+  CHECK_EQ(top[0], POWER_WHY_CONSOLE);
+  CHECK_EQ(top[1], POWER_WHY_WIN_SLICE);
+  CHECK_EQ(top[2], POWER_WHY_LOOP);
+  const PowerWhyTimes empty = {};
+  CHECK_EQ(powerWhyTop(empty, top, 2), 0);
+  CHECK_EQ(powerWhyPct(empty, POWER_WHY_SLEPT), 0);
+  // Every reason has a two-letter code.
+  for (int i = 0; i < POWER_WHY_COUNT; i++) {
+    CHECK_EQ(strlen(kPowerWhyCode[i]), 2);
+  }
+}
+
 int main() {
   testIdle();
   testUsbAndNoBattery();
@@ -191,6 +276,10 @@ int main() {
   testModemOnly();
   testUsbDebounce();
   testEstimate();
+  testHueBits();
+  testWhyMatchesDecide();
+  testWhyWindows();
+  testWhyTimes();
   if (gFailures) {
     fprintf(stderr, "test_power: %d of %d checks failed\n", gFailures, gChecks);
     return 1;
