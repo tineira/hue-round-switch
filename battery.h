@@ -8,6 +8,7 @@
 #include "battery_level.h"
 #include "display.h"
 #include "log.h"
+#include "power.h"
 #include "touch.h"
 #include "ui.h"
 
@@ -187,21 +188,14 @@ inline void battEmptyHalt(bool show) {
     const bool released = battTouchRelease([] { return touchIrqPressed(); }, [] { touchDiscardReport(); },
                                            [](unsigned long ms) { delay(ms); }, [] { return millis(); },
                                            kBattLiftWaitMs, kBattIntHighMs, &reads);
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-    esp_sleep_enable_timer_wakeup(kBattWakeUs);
     // INT still low (a stuck report): timer only, or the touch would wake it at once, again and
     // again. The next pass, after the timer wake, tries again.
-    if (released) {
-      gpio_wakeup_enable(static_cast<gpio_num_t>(kPinTouchInt), GPIO_INTR_LOW_LEVEL);
-      esp_sleep_enable_gpio_wakeup();
-    }
     LOG("battery: sleep, touch wake %s (INT %s before, %d report reads); timer wake in %d min\n",
         released ? "armed" : "NOT armed", intLowBefore ? "low" : "high", reads,
         (int)(kBattWakeUs / 60000000ULL));
     delay(20);  // let the log line leave
-    esp_light_sleep_start();
-    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-    gpio_wakeup_disable(static_cast<gpio_num_t>(kPinTouchInt));
+    // The wake setup the loop's light sleep shares (power.h, TIN-1774).
+    const esp_sleep_wakeup_cause_t cause = powerLightSleep(kBattWakeUs, released);
     if (cause == ESP_SLEEP_WAKEUP_GPIO) {
       gBattTouchWakes++;
     } else {

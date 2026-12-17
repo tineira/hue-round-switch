@@ -32,6 +32,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
 #include "log.h"
+#include "power.h"
 #include "hue_discover.h"
 #include "touch.h"
 #include "ui.h"
@@ -372,7 +373,7 @@ inline void wifiNetBegin() {
   // Core 3.3.12 reads persistent() only at its low-level init: before the first WiFi.mode().
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
+  powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
   WiFi.setAutoReconnect(false);  // this firmware's own cycle decides (wifi_join.h)
   WiFi.onEvent(wifiNetOnEvent);
   {
@@ -880,7 +881,7 @@ inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy) {
       WiFi.disconnect(true, false);
       WiFi.mode(WIFI_OFF);
       WiFi.mode(WIFI_STA);
-      WiFi.setSleep(false);
+      powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
       WiFi.setAutoReconnect(false);
       break;
     case JOIN_RESTART_CHIP:

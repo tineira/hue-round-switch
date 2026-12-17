@@ -478,7 +478,10 @@ inline void displayIdlePanel() {
 // Sleep out without the library's 120 ms wait: the next commit writes the frame kLcdWakeSettleMs
 // later, and dispBlTick switches the backlight on kLcdWakeBlMs after the wake, so the page
 // appears finished and the panel is stable when it is lit.
+inline void powerCpuFull();  // power.h: full CPU speed again before any wake (TIN-1774)
+
 inline void displayWakePanel() {
+  powerCpuFull();
   if (!gDisplayOk) {
     displayBl(true);
     return;

@@ -3,6 +3,7 @@
 #include <math.h>
 #include "battery_level.h"
 #include "channels.h"
+#include "power_policy.h"
 #include "display.h"
 #include "fill_dim.h"
 #include "hue_job.h"
@@ -104,13 +105,17 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 // voltage from kBattPinPerCell, the level before hysteresis) at the top of the circle on Ready,
 // above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
 static const int16_t kBattDbgY = 50;
-inline int uiBattDbgKey() { return gBattDbgMv < 0 ? -1 : gBattDbgMv * 256 + (gBattDbgPct + 1); }
+// TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test).
+inline int uiBattDbgKey() {
+  return gBattDbgMv < 0 ? -1 : (gBattDbgMv * 256 + (gBattDbgPct + 1)) * 64 + (gPowerDbgWifiDrops & 63);
+}
 inline void uiBattDbgText(char *buf, size_t n) {
   if (gBattDbgPct < 0) {
-    snprintf(buf, n, "%dmV no batt", gBattDbgMv);
+    snprintf(buf, n, "%dmV no batt w%d", gBattDbgMv, gPowerDbgWifiDrops);
   } else {
     const int cell = (int)(battCellMv((float)gBattDbgMv) + 5.0f) / 10;  // centivolts
-    snprintf(buf, n, "%dmV %d.%02dV %d%%", gBattDbgMv, cell / 100, cell % 100, gBattDbgPct);
+    snprintf(buf, n, "%dmV %d.%02dV %d%% w%d", gBattDbgMv, cell / 100, cell % 100, gBattDbgPct,
+             gPowerDbgWifiDrops);
   }
 }
 #endif
@@ -1285,7 +1290,7 @@ inline void uiFillDraw() {
   }
 #if SERIAL_DEBUG
   if (draw[6] && w.battDbg >= 0) {
-    char buf[24];
+    char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     uiFillText(buf, kBattDbgY, kFontSceneClassic, t->mute, t->ink, w, 1);
   }
@@ -1563,7 +1568,7 @@ inline void uiDrawReadyFace() {
   }
 #if SERIAL_DEBUG
   if (gBattDbgMv >= 0) {
-    char buf[24];
+    char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
   }

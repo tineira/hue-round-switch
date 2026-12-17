@@ -49,9 +49,13 @@ inline const char *gPerfInputWhat = nullptr;
 // loop noticed it. Armed again after each lift, so a held finger does not move it.
 inline volatile uint32_t gPerfEdgeUs = 0;
 inline volatile bool gPerfEdgeArmed = true;
+// Every falling edge, armed or not: the press that led to the last tap, for "touch -> hue result"
+// (TIN-1774: the latency to compare with and without power saving).
+inline volatile uint32_t gPerfLastEdgeUs = 0;
 // When the last tap or double tap was sent to the Hue job, to split network time from
 // display time.
 inline uint32_t gPerfFireUs = 0;
+inline uint32_t gPerfFireEdgeUs = 0;  // gPerfLastEdgeUs when the tap fired
 // Main loop stalls, reported every kPerfLoopWindowMs.
 static const uint32_t kPerfLoopWindowMs = 5000;
 inline uint32_t gPerfLoopWindowStartMs = 0;
@@ -63,6 +67,7 @@ inline uint64_t gPerfDrawSumUs = 0;
 // static, not inline: an inline IRAM function puts its literals in flash after the code
 // ("dangerous relocation: l32r") and the link fails. One translation unit includes this.
 static void IRAM_ATTR perfTouchEdgeIsr() {
+  gPerfLastEdgeUs = micros();
   if (gPerfEdgeArmed) {
     gPerfEdgeUs = micros();
     gPerfEdgeArmed = false;
@@ -96,6 +101,7 @@ inline void perfRearmEdge() {
 
 inline void perfMarkFire(const char *event) {
   gPerfFireUs = micros();
+  gPerfFireEdgeUs = gPerfLastEdgeUs;
   perfPrintf("[disp] fire %s\n", event);
 }
 
@@ -103,7 +109,11 @@ inline void perfHueResult(bool ok) {
   if (gPerfFireUs == 0) {
     return;
   }
-  perfLogMs("[disp]", ok ? "fire -> hue result (ok)" : "fire -> hue result (fail)", micros() - gPerfFireUs);
+  const uint32_t now = micros();
+  perfLogMs("[disp]", ok ? "fire -> hue result (ok)" : "fire -> hue result (fail)", now - gPerfFireUs);
+  if (gPerfFireEdgeUs != 0 && gPerfFireUs - gPerfFireEdgeUs < 5000000UL) {
+    perfLogMs("[disp]", ok ? "touch -> hue result (ok)" : "touch -> hue result (fail)", now - gPerfFireEdgeUs);
+  }
   gPerfFireUs = 0;
 }
 

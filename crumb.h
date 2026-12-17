@@ -37,6 +37,7 @@ enum CrumbStage : uint8_t {
   CRUMB_TICK,
   CRUMB_COMMIT,
   CRUMB_LOOP_END,
+  CRUMB_POWER,
   CRUMB_STAGE_COUNT
 };
 
@@ -76,7 +77,7 @@ RTC_NOINIT_ATTR inline CrumbState gCrumb;
 inline const char *crumbStageName(uint8_t s) {
   static const char *const k[] = {"none",          "loop start", "usb",    "boot button", "wifi",
                                   "hue bind",      "console",    "pages flush", "ota", "screen",
-                                  "token",         "touch",      "ui tick", "commit", "loop end"};
+                                  "token",         "touch",      "ui tick", "commit", "loop end", "power"};
   return s < CRUMB_STAGE_COUNT ? k[s] : "?";
 }
 

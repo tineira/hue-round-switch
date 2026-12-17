@@ -20,6 +20,7 @@ String gHueAppKey;
 #include "console.h"
 #include "usb_setup.h"
 #include "battery.h"
+#include "power.h"
 
 // The core would confirm a freshly updated image at startup; this firmware confirms it after
 // its first successful console poll instead (ota.h), so a new image that cannot get that far
@@ -52,6 +53,10 @@ static void usbPump(unsigned long ms) {
 }
 
 void setup() {
+  // Before anything can touch the radio (an Improv scan below is served from the first usbPoll):
+  // the driver keeps its settings in RAM only, so no join this boot is stored in its NVS copy
+  // (core 3.3.12 reads this once, at the first WiFi.mode(); TIN-1537 N1).
+  WiFi.persistent(false);
   // The chip restart after an hour without a network: backlight off before anything else.
   wifiNetQuietCheck();
   // 2 KB TX ring (core default 256 B): Improv replies and bursts of log lines fit without
@@ -60,6 +65,10 @@ void setup() {
   Serial.begin(115200);
   // USB CDC: without a PC, write() waits for the host. 100 ms: 0 dropped writes when tx_lock was busy.
   Serial.setTxTimeoutMs(100);
+  // The home Wi-Fi list from NVS before USB is served, so a HUENET or Improv write in the first
+  // seconds plans from the stored list, not an empty one (TIN-1537 N1). NVS only, never the radio:
+  // the battery's first reading below still has no radio load.
+  wifiNetEarly();
   improvHello();
   usbPoll();
   usbPump(200);
@@ -80,8 +89,6 @@ void setup() {
   crumbBoot();
   // The battery before Wi-Fi: the first reading has no radio load (battery.h).
   battBegin();
-  // Before the display: a chip restart after 60 min without a network keeps the screen dark.
-  wifiNetEarly();
 
   consoleLoadNvs();
   otaBootCheck();
@@ -171,6 +178,7 @@ static void wifiTick(unsigned long now) {
   if (gWifiWasUp) {
     gWifiWasUp = false;
     gWifiDownMs = now;
+    gPowerDbgWifiDrops++;  // debug readout: the light sleep test counts these (TIN-1774)
     digitalWrite(LED_BUILTIN, LOW);
     LOGLN("WiFi down");
   }
@@ -301,6 +309,32 @@ static void batteryTick(unsigned long now) {
   }
 }
 
+// Battery life (TIN-1774): the state power.h decides from, at the end of each pass. It may wait
+// (the CPU idles) or light-sleep (POWER_LIGHT_SLEEP builds) before the next pass.
+static void powerLoopTick(unsigned long now) {
+  PowerIn in;
+  memset(&in, 0, sizeof(in));
+  in.usbHost = powerUsbHostNow(now);
+  in.battery = gBattHave && gBattPct >= 0;
+  in.forceBattery = POWER_ON_USB != 0;
+  in.screenDark = gScreenIdle;
+  in.quietBoot = gScreenQuiet;
+  in.wifiUp = gWifiWasUp && !gWifiStaForgotten;
+  in.wifiJoining = gWifiJoin.joining() || gWifiJoin.scanning() || gWifiScanOurs;
+  in.usbWifiBusy = usbWifiBusy();
+  in.updating = gUi == UI_UPDATING || gOtaUiPhase.load() != OTA_UI_NONE;
+  in.otaWaiting = gWifiOtaWaiting.load();
+  in.touch = gTouchDown || gTouchPend || gDimDragging || gUiPressed || gTapWaitDouble || touchIrqPressed();
+  in.consoleBusy = consoleJobBusy();
+  in.hueBusy = !hueJobUserIdle();
+  in.battEmpty = battEmpty();
+  in.lightSleepBuilt = POWER_LIGHT_SLEEP != 0;
+  const PowerOut o = powerTick(in, now, gBattPct, gBattDbgMv);
+  if (o.wait == POWER_WAIT_SLEEP) {
+    hueJobNotify();  // its timeouts did not run while the chip slept
+  }
+}
+
 static void tokenMarkTick() {
   const bool rejected = gConsoleAuthRejected;
   if (rejected == gTokenMarkShown) {
@@ -363,4 +397,6 @@ void loop() {
   CRUMB(CRUMB_LOOP_END);
   crumbReportTick(now);
   PERF_LOOP_END();
+  CRUMB(CRUMB_POWER);
+  powerLoopTick(now);
 }
