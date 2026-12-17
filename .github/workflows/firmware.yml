@@ -34,6 +34,13 @@ jobs:
             '#define SERIAL_DEBUG 0' \
             '#endif' > config.h
 
+      # arduino-cli keeps the profile's core and libraries under ~/.arduino15 (internal/). The key
+      # holds sketch.yaml, which pins them, so a new core or library version installs fresh.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.arduino15
+          key: arduino-${{ runner.os }}-${{ hashFiles('sketch.yaml') }}
+
       - name: Compile and export binaries
         run: arduino-cli compile --profile xiao-s3 --export-binaries .
 
