@@ -9,6 +9,7 @@
 #include <openssl/hmac.h>
 
 #include <stdio.h>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -738,6 +739,14 @@ static void testEraseRules() {
   CHECK(byId(none, "u2") != nullptr);
   wifiPlanJoined(rebooted, "u1", &after);
   CHECK_EQ(byId(after, "u2") == nullptr, kEraseDroppedWithoutSameRole);
+  // TIN-1537 item 9: after a reboot the switch is on nothing yet (null held id): "unknown", so
+  // nothing goes at once; the next join of another credential erases it.
+  wifiPlanApply(rebooted, noBackup, pass, nullptr, &none);
+  CHECK(byId(none, "u2") != nullptr);
+  wifiPlanApply(rebooted, noBackup, pass, "", &none);
+  CHECK(byId(none, "u2") != nullptr);
+  wifiPlanJoined(none, "u1", &after);
+  CHECK_EQ(byId(after, "u2") == nullptr, kEraseDroppedWithoutSameRole);
   // The same-role rule is untouched by the constant: a dropped primary waits for a primary join.
   const NetList promoted2 = netList(10, {item("c4", WIFI_PRIMARY, false, "Casa")});
   WifiList h7 = list({cred("u1", WIFI_PRIMARY, false, "Casa", "old"), cred("c4", WIFI_PRIMARY, true, "Casa", "new")}, 9, 1);
@@ -768,7 +777,7 @@ static void testEraseRules() {
   const NetList onlyPrimary = netList(12, {item("c9", WIFI_PRIMARY, false, "Casa")});
   wifiPlanApply(h5, onlyPrimary, pw, "u2", &next);  // on the backup: it stays
   CHECK_STR(ids(next), kEraseDroppedWithoutSameRole ? "c9,u1+kept,u2+kept" : "c9,u3+kept,u2+kept");
-  wifiPlanApply(h5, onlyPrimary, pw, nullptr, &next);  // on none of them: the backup goes first
+  wifiPlanApply(h5, onlyPrimary, pw, "x0", &next);  // on none of them ("x0": not held): the backup goes first
   CHECK_STR(ids(next), kEraseDroppedWithoutSameRole ? "c9,u1+kept" : "c9,u1+kept,u3+kept");
   if (!kEraseDroppedWithoutSameRole) {
     // Same roles: the one never joined goes before the one joined, even if it is newer.
@@ -780,7 +789,7 @@ static void testEraseRules() {
       h8.c[i].joined = strcmp(h8.c[i].id, "u3") == 0;
     }
     // Kept candidates: u1 (primary), u3 (secondary, joined) and the newest backup: the backup goes.
-    wifiPlanApply(h8, onlyPrimary, pw, nullptr, &next);
+    wifiPlanApply(h8, onlyPrimary, pw, "x0", &next);
     CHECK_STR(ids(next), "c9,u1+kept,u3+kept");
   }
   // A listed id that had been dropped comes back unmarked.
@@ -875,6 +884,221 @@ static void testStoreRoundTrip() {
   CHECK_STR(ids(loadList()), "u1,u2+kept");
 }
 
+// ---------------------------------------------------------------- TIN-1537
+
+// The console's validList (lib/wifi.ts) over what wifi_list reports.
+static bool consoleValid(const WifiList &l) {
+  std::set<std::string> idsSeen, slots;
+  for (uint8_t i = 0; i < l.n; i++) {
+    const WifiCred &c = l.c[i];
+    if (c.dropped) {
+      continue;
+    }
+    if (!idsSeen.insert(c.id).second || (c.role == WIFI_BACKUP && c.next)) {
+      return false;
+    }
+    if (!slots.insert(std::to_string(c.role) + (c.next ? ":n" : ":c")).second) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Item 1: a 0.10.0 driver's SSID with control bytes migrates (and only migration takes it).
+static void testMigrationCtl() {
+  WifiList empty;
+  wifiListClear(&empty);
+  WifiList next;
+  char id[9];
+  WifiUsbResult r;
+  CHECK(wifiPlanMigrate(empty, "Ca\x01sa", "pw", &next, id, sizeof(id), &r));
+  CHECK_STR(id, "u1");
+  CHECK_STR(next.c[0].ssid, "Ca\x01sa");
+  // Improv and HUENET keep refusing it.
+  CHECK_EQ(wifiPlanUsbWrite(empty, WIFI_PRIMARY, "Ca\x01sa", "pw", &next, id, sizeof(id)), WIFI_USB_BAD);
+  CHECK_EQ(wifiPlanUsbWrite(empty, WIFI_SECONDARY, "Ca\x01sa", "pw", &next, id, sizeof(id)), WIFI_USB_BAD);
+  // wifi_list reports it as \u0001, and that reads back as the same bytes.
+  WifiList held;
+  CHECK(wifiPlanMigrate(empty, "Ca\x01sa", "pw", &held, id, sizeof(id), &r));
+  String js;
+  wifiListJson(held, js);
+  CHECK_STR(js.c_str(), "[{\"id\":\"u1\",\"role\":\"primary\",\"next\":false,\"ssid\":\"Ca\\u0001sa\"}]");
+  // The console echoes it back in a list: accepted (same id, role and bytes).
+  std::string body = std::string("{\"networks\":{\"rev\":4,\"items\":") + js.c_str() + "}}";
+  NetList parsed;
+  CHECK_EQ(wifiParseNetworks(body.c_str(), &parsed), NET_OK);
+  CHECK_STR(parsed.items[0].ssid, "Ca\x01sa");
+  char err[17] = "";
+  CHECK(wifiCheckNetworks(held, parsed, err, sizeof(err)));
+  // A new id with the same bytes: `list` (a typed SSID never holds control bytes).
+  NetList fresh = netList(5, {item("u1", WIFI_PRIMARY, false, "Ca\x01sa"), item("c2", WIFI_SECONDARY, false, "Ca\x01sa", "s")});
+  CHECK(!wifiCheckNetworks(held, fresh, err, sizeof(err)));
+  CHECK_STR(err, "list");
+  // The echo with another role is still `list`.
+  NetList moved = netList(5, {item("c3", WIFI_PRIMARY, false, "Casa", "s"), item("u1", WIFI_SECONDARY, false, "Ca\x01sa")});
+  CHECK(!wifiCheckNetworks(held, moved, err, sizeof(err)));
+  // Other control bytes, quote and backslash in the JSON.
+  WifiList odd = list({cred("u1", WIFI_PRIMARY, false, "a\x1f\"\\\tb", "p")}, 0, 1);
+  String js2;
+  wifiListJson(odd, js2);
+  CHECK_STR(js2.c_str(), "[{\"id\":\"u1\",\"role\":\"primary\",\"next\":false,\"ssid\":\"a\\u001f\\\"\\\\\\u0009b\"}]");
+}
+
+// Item 5: the boot repair. A normal board: nothing changes. A USB write cut at every step on a
+// full board: what loads is a valid wifi_list with the new `u` id current, nothing is written at
+// load, and the next ordinary commit stores the repair.
+static void testRepair() {
+  resetNvs();
+  seed(kHeld0);
+  WifiList l = loadList();
+  CHECK(!wifiRepairLoaded(&l));
+  for (uint8_t i = 0; i < l.n; i++) {
+    CHECK(!l.c[i].stale);
+  }
+  CHECK_STR(ids(l), ids(kHeld0));
+
+  const WifiList full = list({cred("u1", WIFI_PRIMARY, false, "Casa", "a"), cred("c4", WIFI_PRIMARY, true, "Casa", "b"),
+                              cred("c5", WIFI_SECONDARY, false, "Of", "c"), cred("c6", WIFI_SECONDARY, true, "Of", "d"),
+                              cred("u2", WIFI_BACKUP, false, "Phone", "e"), cred("c3", WIFI_PRIMARY, false, "Old", "f", true),
+                              cred("c2", WIFI_SECONDARY, false, "Of0", "g", true)},
+                             9, 2);
+  WifiList next;
+  char id[9];
+  CHECK_EQ(wifiPlanUsbWrite(full, WIFI_BACKUP, "Phone2", "h", &next, id, sizeof(id)), WIFI_USB_OK);
+  CHECK_STR(id, "u3");
+  // Writes of a whole USB commit.
+  resetNvs();
+  seed(full);
+  {
+    Preferences p;
+    p.begin("wifi", false);
+    CHECK(wifiStoreUsbCommit(p, full, next));
+    p.end();
+  }
+  const size_t total = Preferences::writeLog().size();
+  CHECK(total >= 4);
+  for (size_t cut = 0; cut <= total; cut++) {
+    resetNvs();
+    seed(full);
+    Preferences::powerCutAfter(static_cast<long>(cut));
+    {
+      Preferences p;
+      p.begin("wifi", false);
+      CHECK_EQ(wifiStoreUsbCommit(p, full, next), cut >= total);
+      p.end();
+    }
+    Preferences::powerCutAfter(-1);
+    Preferences::writeLog().clear();
+    WifiList got = loadList();
+    CHECK(Preferences::writeLog().empty());  // the repair writes nothing
+    CHECK(consoleValid(got));
+    CHECK(got.n <= kWifiMaxCreds);
+    CHECK(wifiCurrentPrimary(got) != nullptr);
+    const WifiCred *u3 = byId(got, "u3");
+    if (u3) {
+      CHECK(!u3->dropped);  // the last USB write's id is the current one of its role
+      CHECK_EQ(got.last, 3);
+    }
+    // The next ordinary commit (a join) stores the repair; then a load has nothing to repair.
+    WifiList joined;
+    wifiPlanJoined(got, "u1", &joined);
+    {
+      Preferences p;
+      p.begin("wifi", false);
+      CHECK(wifiStoreCommit(p, got, joined));
+      p.end();
+    }
+    wifiClearStale(&joined);
+    WifiList again = loadList();
+    CHECK(consoleValid(again));
+    CHECK_STR(ids(again), ids(joined));
+    CHECK(!wifiRepairLoaded(&again));
+  }
+  // Two currents of one role in NVS (the cut between adding the new blob and erasing the old):
+  // the id the last USB write gave out wins; the other is kept, stale, at the end.
+  resetNvs();
+  WifiList dup = list({cred("u2", WIFI_BACKUP, false, "Phone", "e"), cred("u1", WIFI_PRIMARY, false, "Casa", "a"),
+                       cred("u3", WIFI_BACKUP, false, "Phone2", "h")},
+                      0, 3);
+  seed(dup);
+  WifiList r = loadList();
+  CHECK_STR(ids(r), "u1,u3,u2+kept");
+  CHECK(byId(r, "u2")->stale);
+  CHECK(!byId(r, "u3")->stale);
+  // Without the last id among them: the newest console id, then the highest `u` id.
+  WifiList a = list({cred("c9", WIFI_PRIMARY, false, "A", "a"), cred("ca", WIFI_PRIMARY, false, "B", "b"),
+                     cred("u4", WIFI_PRIMARY, false, "C", "c")},
+                    0, 7);
+  CHECK(wifiRepairLoaded(&a));
+  CHECK_STR(ids(a), "ca,c9+kept,u4+kept");
+  WifiList b = list({cred("u4", WIFI_SECONDARY, true, "A", "a"), cred("u5", WIFI_SECONDARY, true, "B", "b")}, 0, 9);
+  CHECK(wifiRepairLoaded(&b));
+  CHECK_STR(ids(b), "u5+next,u4+next+kept");
+  // A stale credential always differs from its NVS copy: the commit rewrites its blob.
+  WifiCred x = cred("u1", WIFI_PRIMARY, false, "Casa", "a");
+  WifiCred y = x;
+  CHECK(wifiCredSame(x, y));
+  y.stale = true;
+  CHECK(!wifiCredSame(x, y));
+  // u<last> past slot 7 of the index is read (more blobs than fit after a cut write).
+  resetNvs();
+  {
+    Preferences p;
+    p.begin("wifi", false);
+    WifiList big = list({cred("c1", WIFI_PRIMARY, false, "A", "a"), cred("c2", WIFI_PRIMARY, true, "A", "a"),
+                         cred("c3", WIFI_SECONDARY, false, "B", "b"), cred("c4", WIFI_SECONDARY, true, "B", "b"),
+                         cred("c5", WIFI_BACKUP, false, "P", "p"), cred("c6", WIFI_PRIMARY, false, "O", "o", true),
+                         cred("c7", WIFI_SECONDARY, false, "O", "o", true)},
+                        0, 7);
+    WifiList empty2;
+    wifiListClear(&empty2);
+    CHECK(wifiStoreCommit(p, empty2, big));
+    // A cut USB write: index superset with u8 last, its blob, `last` = 8.
+    WifiCred u8 = cred("u8", WIFI_BACKUP, false, "P2", "q");
+    CHECK(wifiStoreWriteCred(p, u8));
+    p.putString("ids", "c1,c2,c3,c4,c5,c6,c7,u8");
+    p.putUInt("last", 8);
+    p.end();
+  }
+  WifiList big2 = loadList();
+  CHECK(byId(big2, "u8") != nullptr && !byId(big2, "u8")->dropped);
+  CHECK(byId(big2, "c5") != nullptr && byId(big2, "c5")->dropped);  // the old backup, repaired to kept
+  CHECK(consoleValid(big2));
+  CHECK_EQ(big2.n, kWifiMaxCreds);
+  // Kept ones stay after the listed ones.
+  bool seenKept = false, order = true;
+  for (uint8_t i = 0; i < big2.n; i++) {
+    order = order && !(seenKept && !big2.c[i].dropped);
+    seenKept = seenKept || big2.c[i].dropped;
+  }
+  CHECK(order);
+}
+
+// Item 7: making room for a USB write never evicts the held credential.
+static void testHeldEviction() {
+  WifiList h = list({cred("u1", WIFI_PRIMARY, false, "Casa", "a"), cred("c4", WIFI_PRIMARY, true, "Casa", "b"),
+                     cred("c5", WIFI_SECONDARY, false, "Of", "c"), cred("c6", WIFI_SECONDARY, true, "Of", "d"),
+                     cred("c1", WIFI_PRIMARY, false, "Old", "e", true), cred("c2", WIFI_PRIMARY, false, "Old2", "f", true),
+                     cred("c3", WIFI_SECONDARY, false, "Of0", "g", true)},
+                    0, 1);
+  WifiList next;
+  char id[9];
+  CHECK_EQ(wifiPlanUsbWrite(h, WIFI_BACKUP, "Phone", "p", &next, id, sizeof(id), false, "c1"), WIFI_USB_OK);
+  CHECK(byId(next, "c1") != nullptr);
+  CHECK(byId(next, "c2") == nullptr);
+  CHECK_EQ(wifiPlanUsbWrite(h, WIFI_BACKUP, "Phone", "p", &next, id, sizeof(id), false, nullptr), WIFI_USB_OK);
+  CHECK(byId(next, "c1") == nullptr);
+  // While leaving the backup (on nothing, held u2), an apply that drops it keeps it.
+  WifiList hb = list({cred("c1", WIFI_PRIMARY, false, "Casa", "a"), cred("u2", WIFI_BACKUP, false, "Phone", "b")}, 3, 2);
+  char pass[kWifiMaxItems][kWifiPassMax + 1] = {};
+  WifiList after;
+  wifiPlanApply(hb, netList(4, {item("c1", WIFI_PRIMARY, false, "Casa")}), pass, "u2", &after);
+  CHECK(byId(after, "u2") != nullptr);
+  WifiList joined;
+  wifiPlanJoined(after, "c1", &joined);
+  CHECK_EQ(byId(joined, "u2") == nullptr, kEraseDroppedWithoutSameRole);
+}
+
 int main() {
   testIds();
   testUsbWrites();
@@ -889,6 +1113,9 @@ int main() {
   testEraseRules();
   testStoreRoundTrip();
   testReviewFixes();
+  testMigrationCtl();
+  testRepair();
+  testHeldEviction();
   if (gFailures) {
     fprintf(stderr, "test_wifi_list (erase dropped %d): %d of %d checks failed\n", kEraseDroppedWithoutSameRole,
             gFailures, gChecks);

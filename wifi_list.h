@@ -55,6 +55,7 @@ struct WifiCred {
   bool next;
   bool dropped;  // left out of the list by the console, kept until it may be erased
   bool joined;   // the switch has joined it at least once (ranks kept credentials)
+  bool stale;    // RAM only: its NVS blob is out of date (the boot repair changed it); rewrite it
   char ssid[kWifiSsidMax + 1];
   char pass[kWifiPassMax + 1];
 };
@@ -115,6 +116,16 @@ inline bool wifiIdValid(const char *s) {
     }
   }
   return true;
+}
+
+// 1-32 bytes, control bytes (below 0x20) allowed: only a network a 0.10.0 driver stored can hold
+// one (TIN-1537 item 1). It can never get a new password; it is replaced over USB.
+inline bool wifiSsidValidCtl(const char *s) {
+  if (!s) {
+    return false;
+  }
+  const size_t n = strlen(s);
+  return n >= 1 && n <= kWifiSsidMax;
 }
 
 // 1-32 bytes of raw UTF-8, no control byte (below 0x20), so wifi_list reports what is stored.
@@ -287,7 +298,125 @@ bool wifiStoreWriteIndex(P &p, char (*ids)[kWifiIdMax + 1], uint8_t n) {
   return p.putString("ids", buf) == o;
 }
 
-// Loads the list. A missing or broken blob is skipped; so is a credential past the cap.
+// "c" + base 36 of the console's sequence: its value, or -1 for any other id.
+inline long wifiConsoleSeq(const char *id) {
+  if (!id || id[0] != 'c' || !id[1]) {
+    return -1;
+  }
+  long v = 0;
+  for (const char *p = id + 1; *p; p++) {
+    const char c = *p;
+    const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'z') ? c - 'a' + 10 : -1;
+    if (d < 0) {
+      return -1;
+    }
+    v = v * 36 + d;
+  }
+  return v;
+}
+
+// "u" + decimal: its value, or -1.
+inline long wifiUsbSeq(const char *id) {
+  if (!id || id[0] != 'u' || !id[1]) {
+    return -1;
+  }
+  long v = 0;
+  for (const char *p = id + 1; *p; p++) {
+    if (*p < '0' || *p > '9') {
+      return -1;
+    }
+    v = v * 10 + (*p - '0');
+  }
+  return v;
+}
+
+// Which of two credentials of one (role, next) slot a boot keeps (TIN-1537 item 5): the id the
+// last USB write gave out, then the newest console id, then the highest `u` id. true: a wins.
+inline bool wifiSlotWins(const WifiCred &a, const WifiCred &b, uint32_t last) {
+  char lastId[kWifiIdMax + 1] = "";
+  if (last) {
+    snprintf(lastId, sizeof(lastId), "u%lu", static_cast<unsigned long>(last));
+  }
+  const bool aLast = lastId[0] && strcmp(a.id, lastId) == 0;
+  const bool bLast = lastId[0] && strcmp(b.id, lastId) == 0;
+  if (aLast != bLast) {
+    return aLast;
+  }
+  const long ac = wifiConsoleSeq(a.id), bc = wifiConsoleSeq(b.id);
+  if (ac != bc) {
+    return ac > bc;
+  }
+  return wifiUsbSeq(a.id) > wifiUsbSeq(b.id);
+}
+
+// The boot repair (TIN-1537 item 5), RAM only: a power cut during a USB write can leave two
+// current (or two next) credentials of one role. One stays listed (wifiSlotWins); the others are
+// marked kept and stale and move to the end, as the newest kept ones. Nothing is erased or
+// written here; the next ordinary commit rewrites their blobs (stale), and a boot before that
+// repairs again. true: something changed.
+inline bool wifiRepairLoaded(WifiList *l) {
+  bool changed = false;
+  for (uint8_t role = WIFI_PRIMARY; role <= WIFI_BACKUP; role++) {
+    for (int nx = 0; nx < 2; nx++) {
+      int win = -1;
+      int count = 0;
+      for (uint8_t i = 0; i < l->n; i++) {
+        const WifiCred &c = l->c[i];
+        if (c.dropped || c.role != role || c.next != (nx == 1)) {
+          continue;
+        }
+        count++;
+        if (win < 0 || wifiSlotWins(c, l->c[win], l->last)) {
+          win = i;
+        }
+      }
+      if (count <= 1) {
+        continue;
+      }
+      char keep[kWifiIdMax + 1];
+      wifiCopyStr(keep, sizeof(keep), l->c[win].id);
+      // Losers to the end, in their order, marked kept and stale. Static: callers hold gWifiMx,
+      // and one of them is the console task, whose stack is small.
+      static WifiCred moved[kWifiMaxCreds];
+      uint8_t m = 0;
+      for (uint8_t i = 0; i < l->n;) {
+        WifiCred &c = l->c[i];
+        if (!c.dropped && c.role == role && c.next == (nx == 1) && strcmp(c.id, keep) != 0) {
+          moved[m] = c;
+          moved[m].dropped = true;
+          moved[m].stale = true;
+          m++;
+          for (uint8_t j = i; j + 1 < l->n; j++) {
+            l->c[j] = l->c[j + 1];
+          }
+          l->n--;
+        } else {
+          i++;
+        }
+      }
+      for (uint8_t k = 0; k < m; k++) {
+        l->c[l->n++] = moved[k];
+      }
+      wifiWipe(moved, sizeof(moved));
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// After a commit that succeeded: every blob is what RAM holds.
+inline void wifiClearStale(WifiList *l) {
+  for (uint8_t i = 0; i < l->n; i++) {
+    l->c[i].stale = false;
+  }
+}
+
+// Loads the list. A missing or broken blob is skipped. Every indexed blob is read (a power cut
+// during a write can leave up to kWifiIndexMax); when more than kWifiMaxCreds decode, the ones
+// kept are chosen in this order (TIN-1537 item 5): the id the last USB write gave out, then the
+// listed ones, then the kept ones, each in index order; they stay in index order, listed before
+// kept (kept ones oldest first, as wifiEvictOldestKept and wifiTrimKept expect). Then the RAM
+// repair (wifiRepairLoaded).
 template <class P>
 void wifiStoreLoad(P &p, WifiList *l) {
   wifiListClear(l);
@@ -296,7 +425,9 @@ void wifiStoreLoad(P &p, WifiList *l) {
   char ids[kWifiIndexMax][kWifiIdMax + 1];
   const String s = p.getString("ids", "");
   const uint8_t n = wifiParseIds(s.c_str(), ids, kWifiIndexMax);
-  for (uint8_t i = 0; i < n && l->n < kWifiMaxCreds; i++) {
+  static WifiCred all[kWifiIndexMax];  // one caller at a time (gWifiMx), off the loop's stack
+  uint8_t got = 0;
+  for (uint8_t i = 0; i < n; i++) {
     char key[16];
     wifiCredKey(ids[i], key, sizeof(key));
     if (!p.isKey(key)) {
@@ -307,11 +438,47 @@ void wifiStoreLoad(P &p, WifiList *l) {
     if (!len || len > sizeof(b) || p.getBytes(key, b, sizeof(b)) != len) {
       continue;
     }
-    if (wifiCredDecode(ids[i], b, len, &l->c[l->n])) {
-      l->n++;
+    if (wifiCredDecode(ids[i], b, len, &all[got])) {
+      got++;
     }
     wifiWipe(b, sizeof(b));
   }
+  bool take[kWifiIndexMax] = {false};
+  if (got <= kWifiMaxCreds) {
+    // The usual case: everything, in index order, as before.
+    for (uint8_t i = 0; i < got; i++) {
+      l->c[l->n++] = all[i];
+    }
+  } else {
+    char lastId[kWifiIdMax + 1] = "";
+    if (l->last) {
+      snprintf(lastId, sizeof(lastId), "u%lu", static_cast<unsigned long>(l->last));
+    }
+    uint8_t picked = 0;
+    for (int pass = 0; pass < 3; pass++) {
+      for (uint8_t i = 0; i < got && picked < kWifiMaxCreds; i++) {
+        if (take[i]) {
+          continue;
+        }
+        const bool isLast = lastId[0] && strcmp(all[i].id, lastId) == 0;
+        const bool want = pass == 0 ? isLast : pass == 1 ? !all[i].dropped : all[i].dropped;
+        if (want) {
+          take[i] = true;
+          picked++;
+        }
+      }
+    }
+    // Listed first, then kept, each in index order.
+    for (int pass2 = 0; pass2 < 2; pass2++) {
+      for (uint8_t i = 0; i < got; i++) {
+        if (take[i] && all[i].dropped == (pass2 == 1) && l->n < kWifiMaxCreds) {
+          l->c[l->n++] = all[i];
+        }
+      }
+    }
+  }
+  wifiWipe(all, sizeof(all));
+  wifiRepairLoaded(l);
 }
 
 template <class P>
@@ -333,7 +500,7 @@ bool wifiStoreEraseCred(P &p, const char *id) {
 }
 
 inline bool wifiCredSame(const WifiCred &a, const WifiCred &b) {
-  return a.role == b.role && a.next == b.next && a.dropped == b.dropped && a.joined == b.joined &&
+  return !a.stale && !b.stale && a.role == b.role && a.next == b.next && a.dropped == b.dropped && a.joined == b.joined &&
          strcmp(a.ssid, b.ssid) == 0 &&
          strcmp(a.pass, b.pass) == 0;
 }
@@ -416,10 +583,10 @@ inline void wifiRemoveAt(WifiList *l, uint8_t i) {
 }
 
 // Kept credentials sit after the listed ones, oldest first. Removes the oldest one that is not
-// the one in use. false: none.
+// the one in use (or last joined: the sticky held id). false: none.
 inline bool wifiEvictOldestKept(WifiList *l, const char *onId) {
   for (uint8_t i = 0; i < l->n; i++) {
-    if (l->c[i].dropped && !(onId && strcmp(l->c[i].id, onId) == 0)) {
+    if (l->c[i].dropped && !(onId && onId[0] && strcmp(l->c[i].id, onId) == 0)) {
       wifiRemoveAt(l, i);
       return true;
     }
@@ -501,9 +668,12 @@ inline bool wifiHasListedRole(const WifiList &l, uint8_t role) {
   return false;
 }
 
-// Whether a dropped credential may go now. onId: the credential the switch is on (or nullptr).
+// Whether a dropped credential may go now. onId: the credential the switch is on, or last joined
+// (the sticky held id). nullptr or "": unknown (after a reboot, before any join), so nothing goes
+// "at once" (TIN-1537 items 7 and 9); it goes at the next join of another credential.
 inline bool wifiMayErase(const WifiList &l, const WifiCred &d, const char *onId) {
-  const bool onIt = onId && strcmp(onId, d.id) == 0;
+  const bool known = onId && onId[0];
+  const bool onIt = known && strcmp(onId, d.id) == 0;
   if (wifiRoleIsHome(d.role) && wifiHasListedRole(l, d.role)) {
     // Only once the switch has joined a listed credential of the same role (never `backup`).
     const int k = onId ? wifiFind(l, onId) : -1;
@@ -511,7 +681,7 @@ inline bool wifiMayErase(const WifiList &l, const WifiCred &d, const char *onId)
   }
   // A dropped `backup`, or a role the list no longer has (P2-2): at once if the switch is not on
   // it; if it is, at its next join of another credential (wifiPlanJoined with that id).
-  return kEraseDroppedWithoutSameRole && !onIt;
+  return kEraseDroppedWithoutSameRole && known && !onIt;
 }
 
 // Erases every dropped credential that may go now. true: the list changed.
@@ -534,12 +704,15 @@ enum WifiUsbResult : uint8_t { WIFI_USB_OK = 0, WIFI_USB_COUNTER, WIFI_USB_BAD }
 
 // Improv (primary) or HUENET (secondary, backup): the role's credentials (current, next and kept)
 // are replaced by one current with the next `u` id. An empty ssid removes the role. The caller
-// writes `last` first, then `nrev` = 0, then commits. newId: "" on a removal.
+// writes `last` first, then `nrev` = 0, then commits. newId: "" on a removal. allowCtl: only the
+// migration of a driver's network (control bytes in the SSID). heldId: the credential the switch
+// is on or last joined; making room never evicts it.
 inline WifiUsbResult wifiPlanUsbWrite(const WifiList &held, uint8_t role, const char *ssid, const char *pass,
-                                      WifiList *next, char *newId, size_t newIdCap) {
+                                      WifiList *next, char *newId, size_t newIdCap, bool allowCtl = false,
+                                      const char *heldId = nullptr) {
   if (role > WIFI_BACKUP || !ssid || !pass || strlen(ssid) > kWifiSsidMax || strlen(pass) > kWifiPassMax ||
-      (!ssid[0] && pass[0]) || (ssid[0] && !wifiSsidValid(ssid))) {
-    return WIFI_USB_BAD;  // a control byte in the SSID is refused too
+      (!ssid[0] && pass[0]) || (ssid[0] && !(allowCtl ? wifiSsidValidCtl(ssid) : wifiSsidValid(ssid)))) {
+    return WIFI_USB_BAD;  // a control byte in the SSID is refused too (but at migration)
   }
   *next = held;
   if (newIdCap) {
@@ -567,7 +740,7 @@ inline WifiUsbResult wifiPlanUsbWrite(const WifiList &held, uint8_t role, const 
   wifiCopyStr(c.pass, sizeof(c.pass), pass);
   next->last = held.last + 1;
   // Other roles hold at most 4 listed plus 2 kept, so there is room; if not, the oldest kept goes.
-  while (next->n >= kWifiMaxCreds && wifiEvictOldestKept(next, nullptr)) {
+  while (next->n >= kWifiMaxCreds && wifiEvictOldestKept(next, heldId)) {
   }
   if (next->n >= kWifiMaxCreds) {
     *next = held;
@@ -581,22 +754,43 @@ inline WifiUsbResult wifiPlanUsbWrite(const WifiList &held, uint8_t role, const 
 
 // The driver's stored network on the first boot of this firmware: a USB write of the `primary`,
 // unless the current primary already holds exactly this SSID and password (no new id then).
-// false: nothing to write.
+// A 0.10.0 driver refused only a zero byte, so its SSID may hold control bytes: accepted here and
+// only here (TIN-1537 item 1). false: nothing to write.
 inline bool wifiPlanMigrate(const WifiList &held, const char *ssid, const char *pass, WifiList *next, char *newId,
-                            size_t newIdCap, WifiUsbResult *res) {
+                            size_t newIdCap, WifiUsbResult *res, const char *heldId = nullptr) {
   *res = WIFI_USB_OK;
-  if (!wifiSsidValid(ssid) || !pass || strlen(pass) > kWifiPassMax) {
+  if (!wifiSsidValidCtl(ssid) || !pass || strlen(pass) > kWifiPassMax) {
     return false;
   }
   const WifiCred *p = wifiCurrentPrimary(held);
   if (p && strcmp(p->ssid, ssid) == 0 && strcmp(p->pass, pass) == 0) {
     return false;
   }
-  *res = wifiPlanUsbWrite(held, WIFI_PRIMARY, ssid, pass, next, newId, newIdCap);
+  *res = wifiPlanUsbWrite(held, WIFI_PRIMARY, ssid, pass, next, newId, newIdCap, true, heldId);
   return *res == WIFI_USB_OK;
 }
 
 // ---------------------------------------------------------------- register: wifi_list
+
+// A JSON string of raw bytes: quote, backslash and every control byte escaped (\u00XX), the rest
+// as is. The console reads \u00XX back as the same byte (TIN-1537 item 1: a migrated SSID).
+inline void wifiJsonStr(String &out, const char *s) {
+  static const char kHex[] = "0123456789abcdef";
+  out += '"';
+  for (const uint8_t *p = reinterpret_cast<const uint8_t *>(s ? s : ""); *p; p++) {
+    const uint8_t c = *p;
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += static_cast<char>(c);
+    } else if (c < 0x20) {
+      char e[7] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 15], 0};
+      out += e;
+    } else {
+      out += static_cast<char>(c);
+    }
+  }
+  out += '"';
+}
 
 // [{"id","role","next","ssid"}] of the listed credentials (kept ones are not reported).
 inline void wifiListJson(const WifiList &l, String &out) {
@@ -612,13 +806,13 @@ inline void wifiListJson(const WifiList &l, String &out) {
     }
     first = false;
     out += "{\"id\":";
-    jsonAppendEscaped(out, c.id);
+    wifiJsonStr(out, c.id);
     out += ",\"role\":\"";
     out += wifiRoleName(c.role);
     out += "\",\"next\":";
     out += c.next ? "true" : "false";
     out += ",\"ssid\":";
-    jsonAppendEscaped(out, c.ssid);
+    wifiJsonStr(out, c.ssid);
     out += '}';
   }
   out += ']';
@@ -1093,7 +1287,11 @@ inline bool wifiCheckNetworks(const WifiList &held, const NetList &nl, char *err
   bool nxt[3] = {false, false, false};
   for (uint8_t i = 0; i < nl.n; i++) {
     const NetItem &it = nl.items[i];
-    if (!wifiIdValid(it.id) || it.role > WIFI_BACKUP || !wifiSsidValid(it.ssid)) {
+    // A control byte in the SSID: only as the echo of a held id with that exact SSID (a migrated
+    // 0.10.0 network); never on a new id (TIN-1537 item 1).
+    const int h = wifiIdValid(it.id) ? wifiFind(held, it.id) : -1;
+    const bool echo = h >= 0 && held.c[h].role == it.role && strcmp(held.c[h].ssid, it.ssid) == 0;
+    if (!wifiIdValid(it.id) || it.role > WIFI_BACKUP || !(wifiSsidValid(it.ssid) || (echo && wifiSsidValidCtl(it.ssid)))) {
       wifiErrSet(err, cap, "list", nullptr);
       return false;
     }

@@ -58,11 +58,17 @@ inline std::atomic<uint32_t> gWifiRegisteredSeq{0};
 // The running image is a fresh update that waits for otaConfirm(): the driver's copy of the
 // network is kept for a rollback, and the chip restart is suspended.
 inline std::atomic<bool> gWifiOtaWaiting{false};
-inline bool gWifiDriverErasePending = false;
+// The driver's copy waits to be erased until the update confirms. Atomic, with a store before
+// each load on both sides (TIN-1537 N2): wifiDriverEraseWhenSafe (loop) and wifiNetOtaConfirmed
+// (console task) can run at the same moment, and exactly one of them erases.
+inline std::atomic<bool> gWifiDriverErasePending{false};
 inline std::atomic<uint32_t> gStaGotIp{0};
 inline std::atomic<uint32_t> gStaDisc{0};
 inline portMUX_TYPE gWifiIdMux = portMUX_INITIALIZER_UNLOCKED;
 inline char gWifiOnIdPub[kWifiIdMax + 1] = "";  // gWifiIdMux: the credential in use, for `wifi`
+// gWifiIdMux: the credential last joined, kept while leaving it (WifiJoin::heldId). What a
+// `networks` apply and a USB write must never erase (TIN-1537 item 7).
+inline char gWifiHoldIdPub[kWifiIdMax + 1] = "";
 
 // Loop only.
 inline WifiJoin gWifiJoin;
@@ -191,6 +197,31 @@ inline void wifiNetSelfTest() {
 
 // ---------------------------------------------------------------- helpers
 
+// An SSID for a log line: printable bytes as they are, anything below 0x20 as \xNN (a migrated
+// 0.10.0 network can hold control bytes, TIN-1537 item 1). Use as wifiLogSsid(s).s in one LOG.
+struct WifiLogSsid {
+  char s[kWifiSsidMax * 4 + 1];
+};
+inline WifiLogSsid wifiLogSsid(const char *ssid) {
+  WifiLogSsid o;
+  size_t k = 0;
+  for (const uint8_t *p = reinterpret_cast<const uint8_t *>(ssid ? ssid : ""); *p && k + 5 <= sizeof(o.s); p++) {
+    if (*p < 0x20) {
+      k += static_cast<size_t>(snprintf(o.s + k, sizeof(o.s) - k, "\\x%02X", *p));
+    } else {
+      o.s[k++] = static_cast<char>(*p);
+    }
+  }
+  o.s[k] = 0;
+  return o;
+}
+
+inline void wifiHoldId(char *out, size_t cap) {
+  portENTER_CRITICAL(&gWifiIdMux);
+  wifiCopyStr(out, cap, gWifiHoldIdPub);
+  portEXIT_CRITICAL(&gWifiIdMux);
+}
+
 inline String wifiMacHex() {
   uint8_t mac[6];
   WiFi.macAddress(mac);
@@ -274,6 +305,7 @@ inline bool wifiUsbCommitLocked(const WifiList &next) {
   const bool ok = wifiStoreUsbCommit(p, gWifiList, next);
   if (ok) {
     gWifiList = next;
+    wifiClearStale(&gWifiList);
   } else {
     wifiStoreLoad(p, &gWifiList);
   }
@@ -295,14 +327,41 @@ inline void wifiNetQuietCheck() {
   }
 }
 
-// Early in setup, before the display starts.
+// Right after Serial.begin, before USB is served (TIN-1537 N1): the lock, the update state and
+// the home Wi-Fi list from NVS (with the boot repair, wifi_list.h), so a HUENET or Improv write in
+// setup's first seconds plans from the stored list. NVS only, never the radio.
 inline void wifiNetEarly() {
   if (!gWifiMx) {
     gWifiMx = xSemaphoreCreateMutex();
   }
   gWifiOtaWaiting = wifiOtaPendingVerify();
+  {
+    WifiLock l;
+    Preferences p;
+    if (p.begin("wifi", true)) {
+      wifiStoreLoad(p, &gWifiList);
+      p.end();
+    } else {
+      wifiListClear(&gWifiList);
+    }
+    gWifiGen++;
+  }
   if (gWifiQuietBoot) {
     LOG("wifi: restarted after 60 min without a network, screen stays dark\n");
+  }
+}
+
+// Erases the driver's copy now, or once the update confirms (N2: store, then check; the confirm
+// does the same in the other order, and exchange() lets exactly one of them erase). A failed
+// erase stays pending.
+inline void wifiDriverEraseWhenSafe() {
+  gWifiDriverErasePending.store(true);
+  if (gWifiOtaWaiting.load()) {
+    LOGLN("wifi: driver copy kept until the update confirms");
+    return;
+  }
+  if (gWifiDriverErasePending.exchange(false) && !wifiEraseDriverCopy()) {
+    gWifiDriverErasePending.store(true);
   }
 }
 
@@ -346,13 +405,15 @@ inline void wifiMigrateDriverCopy() {
     WifiUsbResult r = WIFI_USB_OK;
     if (wifiPlanMigrate(gWifiList, ssid, pass, &next, id, sizeof(id), &r)) {
       safe = wifiUsbCommitLocked(next);
-      LOG("wifi: driver network %s migrated as primary %s%s\n", ssid, id, safe ? "" : " (NVS write FAILED)");
+      LOG("wifi: driver network %s migrated as primary %s%s%s\n", wifiLogSsid(ssid).s, id,
+          wifiSsidValid(ssid) ? "" : " (control bytes in the name: accepted at migration only)",
+          safe ? "" : " (NVS write FAILED)");
     } else if (r == WIFI_USB_OK) {
       const WifiCred *p = wifiCurrentPrimary(gWifiList);
       safe = p && strcmp(p->ssid, ssid) == 0 && strcmp(p->pass, pass) == 0;
-      LOG("wifi: driver network %s %s\n", ssid, safe ? "already the primary" : "not migrated");
+      LOG("wifi: driver network %s %s\n", wifiLogSsid(ssid).s, safe ? "already the primary" : "not migrated");
     } else {
-      LOG("wifi: driver network %s not migrated (%d)\n", ssid, static_cast<int>(r));
+      LOG("wifi: driver network %s not migrated (%d)\n", wifiLogSsid(ssid).s, static_cast<int>(r));
     }
     wifiZero(&next, sizeof(next));
   }
@@ -360,33 +421,18 @@ inline void wifiMigrateDriverCopy() {
   if (!safe) {
     return;  // never erase the only copy
   }
-  if (gWifiOtaWaiting) {
-    gWifiDriverErasePending = true;
-    LOGLN("wifi: driver copy kept until the update confirms");
-  } else {
-    wifiEraseDriverCopy();
-  }
+  wifiDriverEraseWhenSafe();
 }
 
-// Where setup used to start Wi-Fi.
+// Where setup used to start Wi-Fi. The list was loaded by wifiNetEarly().
 inline void wifiNetBegin() {
-  // Core 3.3.12 reads persistent() only at its low-level init: before the first WiFi.mode().
+  // Core 3.3.12 reads persistent() only at its low-level init, the first WiFi.mode(); setup()
+  // already called it first thing (N1). Again here, harmless, for any other caller.
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
   WiFi.setAutoReconnect(false);  // this firmware's own cycle decides (wifi_join.h)
   WiFi.onEvent(wifiNetOnEvent);
-  {
-    WifiLock l;
-    Preferences p;
-    if (p.begin("wifi", true)) {
-      wifiStoreLoad(p, &gWifiList);
-      p.end();
-    } else {
-      wifiListClear(&gWifiList);
-    }
-    gWifiGen++;
-  }
 #if SERIAL_DEBUG
   wifiNetSelfTest();
 #endif
@@ -397,8 +443,8 @@ inline void wifiNetBegin() {
         wifiKeyEnsureLocked() ? "ok" : "MISSING");
     for (uint8_t i = 0; i < gWifiList.n; i++) {
       const WifiCred &c = gWifiList.c[i];
-      LOG("wifi:   %s %s%s%s %s\n", c.id, wifiRoleName(c.role), c.next ? " next" : "", c.dropped ? " kept" : "",
-          c.ssid);
+      LOG("wifi:   %s %s%s%s%s %s\n", c.id, wifiRoleName(c.role), c.next ? " next" : "", c.dropped ? " kept" : "",
+          c.stale ? " (repaired at boot)" : "", wifiLogSsid(c.ssid).s);
     }
   }
   gWifiJoin.begin(millis(), gWifiQuietBoot);
@@ -406,10 +452,9 @@ inline void wifiNetBegin() {
 
 // otaConfirm(): this image works; the driver's copy is no longer needed for a rollback.
 inline void wifiNetOtaConfirmed() {
-  gWifiOtaWaiting = false;
-  if (gWifiDriverErasePending) {
-    gWifiDriverErasePending = false;
-    wifiEraseDriverCopy();
+  gWifiOtaWaiting.store(false);
+  if (gWifiDriverErasePending.exchange(false) && !wifiEraseDriverCopy()) {
+    gWifiDriverErasePending.store(true);
   }
 }
 
@@ -433,12 +478,14 @@ inline WifiNetUsb wifiNetUsbWrite(uint8_t role, const char *ssid, const char *pa
     return WIFI_NET_USB_KEY;
   }
   WifiList &next = gWifiScratch;
-  const WifiUsbResult r = wifiPlanUsbWrite(gWifiList, role, ssid, pass, &next, newId, cap);
+  char hold[kWifiIdMax + 1];
+  wifiHoldId(hold, sizeof(hold));
+  const WifiUsbResult r = wifiPlanUsbWrite(gWifiList, role, ssid, pass, &next, newId, cap, false, hold);
   const bool ok = r == WIFI_USB_OK && wifiUsbCommitLocked(next);
   wifiZero(&next, sizeof(next));
   if (ok) {
-    LOG("wifi: usb set %s %s%s%s\n", wifiRoleName(role), ssid[0] ? ssid : "(removed)", newId[0] ? " as " : "",
-        newId);
+    LOG("wifi: usb set %s %s%s%s\n", wifiRoleName(role), ssid[0] ? wifiLogSsid(ssid).s : "(removed)",
+        newId[0] ? " as " : "", newId);
   }
   return ok ? WIFI_NET_USB_OK : WIFI_NET_USB_NVS;
 }
@@ -463,8 +510,9 @@ inline bool wifiNetImprovJoined() {
   if (r != WIFI_NET_USB_OK || !id[0]) {
     return false;
   }
-  gWifiDriverErasePending = false;
-  wifiEraseDriverCopy();
+  // While a fresh update waits for its confirmation, the driver's copy stays for a rollback to
+  // 0.10.0 or older; the confirmation erases it (TIN-1537 item 4, N2).
+  wifiDriverEraseWhenSafe();
   {
     WifiLock l;
     const int k = wifiFind(gWifiList, id);
@@ -485,6 +533,7 @@ inline bool wifiNetImprovJoined() {
   gWifiJoin.adopt(id, millis());
   portENTER_CRITICAL(&gWifiIdMux);
   wifiCopyStr(gWifiOnIdPub, sizeof(gWifiOnIdPub), id);
+  wifiCopyStr(gWifiHoldIdPub, sizeof(gWifiHoldIdPub), id);
   portEXIT_CRITICAL(&gWifiIdMux);
   gWifiStaForgotten = false;
   return true;
@@ -511,11 +560,12 @@ inline bool wifiNetClear() {
     gWifiGen++;
     gWifiUsbSeq++;
   }
-  gWifiDriverErasePending = false;
+  gWifiDriverErasePending.store(false);
   const bool driverErased = wifiEraseDriverCopy();
   wifiNetImprovAbandon();
   portENTER_CRITICAL(&gWifiIdMux);
   gWifiOnIdPub[0] = 0;
+  gWifiHoldIdPub[0] = 0;
   portEXIT_CRITICAL(&gWifiIdMux);
   LOG("wifi: list and key %s, driver copy %s\n", erased ? "cleared" : "NOT cleared",
       driverErased ? "erased" : "NOT erased");
@@ -644,10 +694,10 @@ inline void wifiNetApplyFromBody(const char *body, bool complete, bool https) {
   }
   wifiZero(sk, sizeof(sk));
   if (ok) {
+    // The held id, not the one in use: while leaving it (P_LEAVE, P_MOVE) the switch is on
+    // nothing, and the credential it may go back to must survive (TIN-1537 item 7).
     char on[kWifiIdMax + 1];
-    portENTER_CRITICAL(&gWifiIdMux);
-    memcpy(on, gWifiOnIdPub, sizeof(on));
-    portEXIT_CRITICAL(&gWifiIdMux);
+    wifiHoldId(on, sizeof(on));
     WifiLock l;
     if (gWifiGen != gen) {
       LOGLN("wifi: list changed during the apply, next poll");
@@ -660,6 +710,7 @@ inline void wifiNetApplyFromBody(const char *body, bool complete, bool https) {
         saved = wifiStoreApplyCommit(p, gWifiList, next);
         if (saved) {
           gWifiList = next;
+          wifiClearStale(&gWifiList);
         } else {
           wifiStoreLoad(p, &gWifiList);
         }
@@ -716,6 +767,7 @@ inline void wifiNetJoined(const char *id) {
     if (p.begin("wifi", false)) {
       if (wifiStoreCommit(p, gWifiList, next)) {
         gWifiList = next;
+        wifiClearStale(&gWifiList);
       } else {
         wifiStoreLoad(p, &gWifiList);
       }
@@ -773,8 +825,14 @@ inline void wifiNetDoJoin(const JoinAction &a) {
     gWifiJoinGone = true;  // erased since the plan: counts as a failed join
     return;
   }
-  LOG("wifi: join %s role=%s%s%s rssi=%d reason=%s\n", c.ssid, wifiRoleName(c.role), c.next ? " next" : "",
-      c.dropped ? " kept" : "", static_cast<int>(a.rssi), a.reason ? a.reason : "");
+  // The access point's last two BSSID bytes, so the log shows rotation (TIN-1537 item 2).
+  char ap[8] = "any";
+  if (a.hasBssid) {
+    snprintf(ap, sizeof(ap), "%02x:%02x", a.bssid[4], a.bssid[5]);
+  }
+  LOG("wifi: join %s role=%s%s%s rssi=%d ap=%s reason=%s\n", wifiLogSsid(c.ssid).s, wifiRoleName(c.role),
+      c.next ? " next" : "", c.dropped ? " kept" : "", static_cast<int>(a.rssi), ap, a.reason ? a.reason : "");
+  (void)ap;
   if (gWifiScanOurs) {
     esp_wifi_scan_stop();
     WiFi.scanDelete();
@@ -840,9 +898,34 @@ inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy) {
   in.now = static_cast<uint32_t>(now);
   const wl_status_t st = WiFi.status();
   // Associated, and with the network the state machine expects (a join is credited only to its
-  // own SSID).
+  // own SSID). WiFi.SSID() builds a String: compared on every pass only while joining; otherwise
+  // the last good answer is reused until the IP, the expected SSID or the status changes, or 5 s
+  // pass (TIN-1537 item 8). A failed read is never cached.
   const char *want = gWifiJoin.expectSsid();
-  const bool staUp = st == WL_CONNECTED && (!want || WiFi.SSID() == want);
+  static bool ssidOk = false;
+  static uint32_t ssidGotIp = 0;
+  static wl_status_t ssidSt = WL_IDLE_STATUS;
+  static char ssidWant[kWifiSsidMax + 1] = "";
+  static unsigned long ssidAt = 0;
+  bool match = false;
+  if (st == WL_CONNECTED && want) {
+    const uint32_t gotIp = gStaGotIp.load();
+    const bool reuse = !gWifiJoin.joining() && ssidOk && ssidGotIp == gotIp && ssidSt == st &&
+                       strcmp(ssidWant, want) == 0 && now - ssidAt < 5000;
+    if (reuse) {
+      match = true;
+    } else {
+      match = WiFi.SSID() == want;
+      ssidOk = match;
+      ssidGotIp = gotIp;
+      ssidSt = st;
+      wifiCopyStr(ssidWant, sizeof(ssidWant), want);
+      ssidAt = now;
+    }
+  } else {
+    ssidOk = false;
+  }
+  const bool staUp = st == WL_CONNECTED && (!want || match);
   if (gWifiJoin.joining()) {
     in.connected = staUp && gStaGotIp.load() != gWifiJoinGotIp;
     in.joinFailed = gWifiJoinGone || (gStaDisc.load() != gWifiJoinDisc && now - gWifiJoinAt >= kWifiJoinFailMinMs &&
@@ -853,6 +936,7 @@ inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy) {
   if (staUp) {
     in.rssi = static_cast<int8_t>(WiFi.RSSI());
     WiFi.BSSID(in.bssid);
+    in.channel = static_cast<uint8_t>(WiFi.channel());
   }
   in.lastInputMs = static_cast<uint32_t>(gWifiLastInputMs);
   in.inputEdge = edge;
@@ -900,7 +984,7 @@ inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy) {
     uint8_t role = WIFI_ROLE_NONE;
     bool nx = false;
     wifiNetLookup(id, ssid, sizeof(ssid), &role, &nx);
-    LOG("wifi: on %s (%s%s, %s) rssi=%d\n", ssid, wifiRoleName(role), nx ? " next" : "", id,
+    LOG("wifi: on %s (%s%s, %s) rssi=%d\n", wifiLogSsid(ssid).s, wifiRoleName(role), nx ? " next" : "", id,
         static_cast<int>(WiFi.RSSI()));
     wifiNetJoined(id);
   }
@@ -909,12 +993,16 @@ inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy) {
     uint8_t role = WIFI_ROLE_NONE;
     bool nx = false;
     wifiNetLookup(id, ssid, sizeof(ssid), &role, &nx);
-    LOG("wifi: join failed %s (%s, %s)\n", ssid, wifiRoleName(role), id);
+    LOG("wifi: join failed %s (%s, %s)\n", wifiLogSsid(ssid).s, wifiRoleName(role), id);
   }
   const char *on = gWifiJoin.connectedId();
+  const char *hold = gWifiJoin.heldId();
   portENTER_CRITICAL(&gWifiIdMux);
   if (strcmp(gWifiOnIdPub, on) != 0) {
     wifiCopyStr(gWifiOnIdPub, sizeof(gWifiOnIdPub), on);
+  }
+  if (strcmp(gWifiHoldIdPub, hold) != 0) {
+    wifiCopyStr(gWifiHoldIdPub, sizeof(gWifiHoldIdPub), hold);
   }
   portEXIT_CRITICAL(&gWifiIdMux);
 }

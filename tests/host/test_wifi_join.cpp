@@ -76,6 +76,8 @@ struct Sim {
   std::vector<JoinCred> creds;
   uint32_t nrev = 1;
   std::set<std::string> avail;
+  std::set<int> refuseAp;  // access points (bssid[5]) that refuse every join (TIN-1537)
+  int joinAp = 0;          // the access point the join in flight asked for (0: any)
   uint32_t joinDelay = 2 * kSec;  // how long an available network takes to connect
   std::vector<JoinSeen> visible;
   bool connected = false;
@@ -116,15 +118,11 @@ struct Sim {
       j.onScan(visible.data(), static_cast<uint8_t>(visible.size()));
       scanPending = false;
     }
-    if (!joining.empty() && !connected && avail.count(joining) && now - joinAt >= joinDelay) {
+    if (!joining.empty() && !connected && avail.count(joining) && !refuseAp.count(joinAp) &&
+        now - joinAt >= joinDelay) {
       connected = true;
       on = joining;
-      ap = 1;
-      for (const JoinAction &a : joinActs) {
-        if (joining == a.id && a.hasBssid) {
-          ap = a.bssid[5];
-        }
-      }
+      ap = joinAp ? joinAp : 1;
     }
     JoinIn in;
     memset(&in, 0, sizeof(in));
@@ -132,6 +130,7 @@ struct Sim {
     in.connected = connected;
     in.rssi = rssi;
     in.bssid[5] = ap;
+    in.channel = 6;
     in.lastInputMs = lastInput;
     in.inputEdge = edge;
     edge = false;
@@ -151,6 +150,7 @@ struct Sim {
       case JOIN_CONNECT:
         drop();
         joining = a.id;
+        joinAp = a.hasBssid ? a.bssid[5] : 0;
         joinAt = now;
         joins.push_back({now, a.id});
         joinActs.push_back(a);
@@ -585,6 +585,196 @@ static void testLateJoin() {
   CHECK_STR(id, "u1");
 }
 
+static uint8_t *apb(uint8_t n) {
+  static uint8_t b[6];
+  memset(b, 0, 6);
+  b[5] = n;
+  return b;
+}
+
+// TIN-1537 item 2: a refused access point is passed over in the next round (rotation), whatever
+// the reason; every round still tries the credential once.
+static void testRotation() {
+  {
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {1, 2};
+    s.visible = {js("Casa", -60, 1), js("Casa", -65, 2), js("Casa", -70, 3)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 3 * kMin));
+    CHECK_EQ(s.joinActs.size(), 3);
+    if (s.joinActs.size() == 3) {
+      CHECK_EQ(s.joinActs[0].bssid[5], 1);
+      CHECK_EQ(s.joinActs[1].bssid[5], 2);
+      CHECK_EQ(s.joinActs[2].bssid[5], 3);
+    }
+    CHECK_EQ(s.ap, 3);
+    CHECK_EQ(s.j.apJoinFails("u1", apb(1)), 1);
+    CHECK_EQ(s.j.apJoinFails("u1", apb(2)), 1);
+    CHECK_EQ(s.j.apJoinFails("u1", apb(3)), 0);
+    // Rotation failures never feed the roam window (F1).
+    CHECK_EQ(s.j.apRoamFails("u1", apb(1)), 0);
+  }
+  {
+    // Joining an access point clears its record.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {1};
+    s.visible = {js("Casa", -60, 1)};
+    s.begin();
+    s.runFor(18 * kSec);  // one failed round (the join times out after 15 s)
+    CHECK_EQ(s.j.apJoinFails("u1", apb(1)), 1);
+    s.refuseAp.clear();
+    CHECK(s.runUntilOn("u1", 2 * kMin));
+    CHECK_EQ(s.j.apJoinFails("u1", apb(1)), 0);
+  }
+  {
+    // Four refusing access points: three records per credential, the oldest goes.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {1, 2, 3, 4};
+    s.visible = {js("Casa", -60, 1), js("Casa", -61, 2), js("Casa", -62, 3), js("Casa", -63, 4)};
+    s.begin();
+    while (s.joinActs.size() < 4 && s.now < 10 * kMin) {
+      s.step();
+    }
+    s.runFor(kWifiJoinTimeoutMs + kSec);  // the fourth join fails too
+    CHECK_EQ(s.joinActs.size(), 4);
+    CHECK_EQ(s.j.apJoinFails("u1", apb(1)), 0);  // evicted
+    CHECK_EQ(s.j.apJoinFails("u1", apb(2)), 1);
+    CHECK_EQ(s.j.apJoinFails("u1", apb(4)), 1);
+  }
+}
+
+// TIN-1537 item 3: a refused move waits 15, 30, 60, 120, 120 min before that access point is a
+// roam target again; the switch goes back to the exact access point it left, without a scan.
+static void testRoamBackoff() {
+  {
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {2};
+    s.visible = {js("Casa", -80, 1)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 30 * kSec));
+    s.rssi = -80;
+    s.visible = {js("Casa", -80, 1), js("Casa", -62, 2)};
+    const uint32_t t0 = s.now;
+    s.runFor(7 * 60 * kMin);
+    std::vector<uint32_t> tries;
+    bool backDirect = true;
+    for (size_t i = 0; i < s.joinActs.size(); i++) {
+      const JoinAction &a = s.joinActs[i];
+      if (a.bssid[5] == 2) {
+        tries.push_back(s.joins[i].first);
+        // The next join is back to access point 1 of u1, with its BSSID.
+        backDirect = backDirect && i + 1 < s.joinActs.size() && s.joinActs[i + 1].hasBssid &&
+                     s.joinActs[i + 1].bssid[5] == 1 && strcmp(s.joinActs[i + 1].id, "u1") == 0;
+      }
+    }
+    CHECK(backDirect);
+    CHECK(tries.size() >= 6);
+    if (tries.size() >= 6) {
+      CHECK(tries[0] > t0);
+      const uint32_t want[5] = {15 * kMin, 30 * kMin, 60 * kMin, 120 * kMin, 120 * kMin};
+      for (int i = 0; i < 5; i++) {
+        const uint32_t gap = tries[i + 1] - tries[i];
+        if (gap < want[i] || gap > want[i] + 2 * kMin) {
+          fprintf(stderr, "  roam retry %d after %lu s, want about %lu s\n", i + 1, (unsigned long)(gap / kSec),
+                  (unsigned long)(want[i] / kSec));
+        }
+        CHECK(gap >= want[i]);
+        CHECK(gap <= want[i] + 2 * kMin);
+      }
+    }
+    CHECK(s.j.apRoamFails("u1", apb(2)) >= 6);
+    CHECK_EQ(s.j.apJoinFails("u1", apb(2)), 0);  // F1: apart from rotation
+    // The access point works again: the next try moves there and the record goes.
+    s.refuseAp.clear();
+    s.runFor(125 * kMin);
+    CHECK_EQ(s.ap, 2);
+    CHECK_EQ(s.j.apRoamFails("u1", apb(2)), 0);
+  }
+  {
+    // A mesh: the best access point is in its window; the next one that qualifies is taken.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {2};
+    s.visible = {js("Casa", -80, 1)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 30 * kSec));
+    s.rssi = -80;
+    s.visible = {js("Casa", -80, 1), js("Casa", -55, 2), js("Casa", -66, 3)};
+    // Two failed moves to 2 (the second window is 30 min), then the next roam scan.
+    while (s.j.apRoamFails("u1", apb(2)) < 2 && s.now < 3 * 60 * kMin) {
+      s.step();
+    }
+    CHECK_EQ(s.j.apRoamFails("u1", apb(2)), 2);
+    const size_t n = s.joinActs.size();
+    s.runFor(16 * kMin);
+    CHECK(s.joinActs.size() > n);
+    if (s.joinActs.size() > n) {
+      // After the rejoin to 1, the move goes to 3.
+      CHECK_EQ(s.joinActs.back().bssid[5], 3);
+      CHECK_EQ(s.ap, 3);
+    }
+  }
+  {
+    // A day without a new failure: the record is forgotten (escalation starts over).
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {2};
+    s.visible = {js("Casa", -80, 1)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 30 * kSec));
+    s.rssi = -80;
+    s.visible = {js("Casa", -80, 1), js("Casa", -62, 2)};
+    s.runFor(16 * kMin);
+    CHECK_EQ(s.j.apRoamFails("u1", apb(2)), 1);
+    s.rssi = -60;  // good signal: no roam scans
+    s.runFor(25 * 60 * kMin);
+    CHECK_EQ(s.j.apRoamFails("u1", apb(2)), 0);
+  }
+}
+
+// TIN-1537 item 7: the held id stays while the switch leaves it.
+static void testHeldId() {
+  Sim s;
+  s.creds = {jc("c1", WIFI_PRIMARY, false, "Casa"), jc("u2", WIFI_BACKUP, false, "Phone")};
+  s.avail = {"u2"};
+  s.visible = {js("Phone", -50)};
+  s.begin(true);
+  CHECK_STR(s.j.heldId(), "");
+  CHECK(s.runUntilOn("u2", 60 * kSec));
+  CHECK_STR(s.j.heldId(), "u2");
+  s.visible.push_back(js("Casa", -60, 3));
+  bool sawLeave = false;
+  for (int i = 0; i < 400 && !sawLeave; i++) {
+    s.step();
+    if (s.j.phase() == WifiJoin::P_LEAVE) {
+      sawLeave = true;
+      CHECK_STR(s.j.connectedId(), "");
+      CHECK_STR(s.j.heldId(), "u2");
+    }
+  }
+  CHECK(sawLeave);
+  s.runFor(30 * kSec);  // the leave fails: back on the backup
+  CHECK_STR(s.j.heldId(), "u2");
+  s.avail.insert("c1");
+  s.setCreds(2);  // a new revision: no backoff
+  CHECK(s.runUntilOn("c1", 3 * kMin));
+  CHECK_STR(s.j.heldId(), "c1");
+  // Its id goes from the list: no held id.
+  s.creds = {jc("u2", WIFI_BACKUP, false, "Phone")};
+  s.setCreds(3);
+  CHECK_STR(s.j.heldId(), "");
+}
+
 int main() {
   testContractValues();
   testLateJoin();
@@ -594,6 +784,9 @@ int main() {
   testIdleScans();
   testRoaming();
   testRestarts();
+  testRotation();
+  testRoamBackoff();
+  testHeldId();
   if (gFailures) {
     fprintf(stderr, "test_wifi_join: %d of %d checks failed\n", gFailures, gChecks);
     return 1;
