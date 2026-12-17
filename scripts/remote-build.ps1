@@ -18,9 +18,9 @@
   - Arduino data folder: the host's DataDir, for the build process only (arduino-cli's config is not changed).
     The first build in a new data folder downloads the indexes, the ESP32 core and the libraries of sketch.yaml.
   - Prunes old builds at the end of a successful build, while it still holds the slot lock: of this firmware's work
-    folders (D:\hue-build\work\*\<sketch>), build folders (D:\hue-build\obj\*-<sketch>) and build refs
-    (refs/heads/build/* in the bare repo), it keeps the newest 3 builds (this one included) and anything used in the
-    last 14 days; the rest is deleted. A failed prune only warns. Refs with no folder are left alone.
+    folders (D:\hue-build\work\*\<sketch>) and build folders (D:\hue-build\obj\*-<sketch>; never the
+    refs in the bare repo), it keeps the newest 3 builds (this one included) and anything used in the
+    last 14 days; the rest is deleted. A failed prune only warns.
   - Copies hue-round-switch.ino.bin, .bootloader.bin, .partitions.bin, .merged.bin, .elf and .map back into
     build/esp32.esp32.XIAO_ESP32S3, where scripts/build-firmware.ps1 (and --export-binaries) put them locally.
   Needs the SSH host aliases in ~/.ssh/config (key auth) and the Windows OpenSSH client.
@@ -124,10 +124,10 @@ try {
     }
 
     # Runs on the build PC at the end of a successful build, still under the slot lock. Keeps the newest 3 builds of
-    # this firmware (this one included) and any used in the last 14 days; deletes the rest: work folder, build
-    # folder and ref. Used = time of the .last-build marker in the work folder (else the folder), or the build
-    # folder's time. A ref with no folder is left alone (a build that is waiting for the lock has pushed its ref
-    # but has no folder yet). A prune error is a warning, never a build failure.
+    # this firmware (this one included) and any used in the last 14 days; deletes the rest: work folder and build
+    # folder only. Used = time of the .last-build marker in the work folder (else the folder), or the build
+    # folder's time. It never deletes refs: a build waiting for the lock has already pushed its ref, and a later
+    # build just clones and checks out again. A prune error is a warning, never a build failure.
     $pruneTemplate = @'
 try {
     $keepNewest = 3
@@ -136,7 +136,6 @@ try {
     $suffix = '-__SKETCH__'
     $workRoot = '__WORK__'
     $objRoot = '__OBJ__'
-    $bare = '__REPO__'
     $used = @{}
     foreach ($d in Get-ChildItem -LiteralPath $workRoot -Directory -ErrorAction SilentlyContinue) {
         $w = Join-Path $d.FullName '__SKETCH__'
@@ -158,15 +157,14 @@ try {
         if ($n -eq $mine -or $used[$n] -ge $minAge) { continue }
         Remove-Item -LiteralPath (Join-Path (Join-Path $workRoot $n) '__SKETCH__') -Recurse -Force -ErrorAction SilentlyContinue
         $parent = Join-Path $workRoot $n
-        if ((Test-Path -LiteralPath $parent) -and -not (Get-ChildItem -LiteralPath $parent -Force)) { Remove-Item -LiteralPath $parent -Force }
+        if ((Test-Path -LiteralPath $parent) -and -not (Get-ChildItem -LiteralPath $parent -Force)) { Remove-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath (Join-Path $objRoot ($n + $suffix)) -Recurse -Force -ErrorAction SilentlyContinue
-        git -C $bare update-ref -d "refs/heads/build/$n" 2>$null
         $pruned++
     }
     Write-Host "remote-build: pruned $pruned old build(s); $($order.Count - $pruned) kept"
 } catch { Write-Host "remote-build: prune skipped: $($_.Exception.Message)" }
 '@
-    $pruneCmd = $pruneTemplate.Replace('__NAME__', $name.Replace("'", "''")).Replace('__SKETCH__', $sketch).Replace('__WORK__', $RemoteWork).Replace('__OBJ__', (Join-Path (Split-Path -Parent $RemoteWork) 'obj')).Replace('__REPO__', ($RemoteRepo -replace '/', '\'))
+    $pruneCmd = $pruneTemplate.Replace('__NAME__', $name.Replace("'", "''")).Replace('__SKETCH__', $sketch).Replace('__WORK__', $RemoteWork).Replace('__OBJ__', (Join-Path (Split-Path -Parent $RemoteWork) 'obj'))
 
     # Runs the build on one host. Returns the remote exit code (3: the slot did not get free in time) and the
     # remote work folder.
