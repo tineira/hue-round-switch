@@ -238,6 +238,28 @@ static void testWakeBack() {
   CHECK(battWakeBack(battPctFromMv(500.0f)));  // under kBattNoneMv: no battery, restart
 }
 
+static void testFillLook() {
+  const uint16_t white = 0xFFFF, red = rgb(0xE5302A), yellow = rgb(0xF2B21B);
+  // A yellow Fill page: a black chip, white icon at 20%, red at 10% and below. The look takes only
+  // the fill colour, so it is the same with the dim edge above, below or across the icon.
+  const BattSignLook ink = battFillSignLook(false, white, red, yellow);
+  CHECK(ink.chip);
+  CHECK_EQ(ink.chipCol, kBattChipBlack);
+  CHECK_EQ(ink.iconCol, white);
+  const BattSignLook warn = battFillSignLook(true, white, red, yellow);
+  CHECK(warn.chip);
+  CHECK_EQ(warn.chipCol, kBattChipBlack);
+  CHECK_EQ(warn.iconCol, red);
+  // Red on the black chip still reads (WCAG 3:1 or more).
+  CHECK(battContrast(red, kBattChipBlack) >= kBattMinContrast);
+  // The edge-row rule this replaces flipped the chip to white with dark unfilled rows above the
+  // edge; the fill-only look does not see them.
+  CHECK_EQ(battSignLook(false, white, red, rgb(0x141414), yellow).chipCol, kBattChipWhite);
+  CHECK_EQ(battFillSignLook(false, white, red, yellow).chipCol, kBattChipBlack);
+  // A dark fill: no chip for white ink.
+  CHECK(!battFillSignLook(false, white, red, rgb(0x202020)).chip);
+}
+
 int main() {
   testPct();
   testSmooth();
@@ -249,6 +271,7 @@ int main() {
   testTouchRelease();
   testRunHalt();
   testWakeBack();
+  testFillLook();
   if (gFailures) {
     fprintf(stderr, "test_battery: %d of %d checks failed\n", gFailures, gChecks);
     return 1;

@@ -195,6 +195,12 @@ inline BattSignLook battSignLook(bool warn, uint16_t ink, uint16_t error, uint16
   const uint16_t chip = black ? kBattChipBlack : kBattChipWhite;
   return {true, chip, warn ? error : (black ? kBattChipWhite : kBattChipBlack)};
 }
+// On a Fill page: from the page's fill colour only (what covers the icon at full level), never
+// from where the dim edge is, so the chip does not change while dimming (Tomas, 2026-12-17). Over
+// the unfilled area a dark chip blends in.
+inline BattSignLook battFillSignLook(bool warn, uint16_t ink, uint16_t error, uint16_t fill) {
+  return battSignLook(warn, ink, error, fill, fill);
+}
 // Folded into the sign key so a frame compare sees a look change.
 inline int battSignKeyLook(int key, const BattSignLook &l) {
   if (key < 0 || !l.chip) {

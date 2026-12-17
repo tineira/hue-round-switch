@@ -1020,18 +1020,8 @@ inline void uiFillWant(UiFillShown *w) {
   w->token = gConsoleAuthRejected;
   w->batt = battSignKey(gBattShownPct, kBattSignInner);
   if (w->batt >= 0) {
-    // The colour of a row as uiFillRowCol gives it (defined below).
     const PageTheme *t = uiTheme();
-    auto rowCol = [&](int16_t y) -> uint16_t {
-      if (w->lit && y >= w->top) {
-        return t->fillOn;
-      }
-      return y == w->line ? t->ringTrack : t->bg;
-    };
-    const BattSignLook l = battSignLook(battSignWarn(w->batt), t->ink, t->error,
-                                        rowCol((int16_t)(kBattSignY - kBattChipH / 2)),
-                                        rowCol((int16_t)(kBattSignY + kBattChipH / 2)));
-    w->batt = battSignKeyLook(w->batt, l);
+    w->batt = battSignKeyLook(w->batt, battFillSignLook(battSignWarn(w->batt), t->ink, t->error, t->fillOn));
   }
 #if SERIAL_DEBUG
   w->battDbg = uiBattDbgKey();
@@ -1290,8 +1280,8 @@ inline void uiFillDraw() {
     dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
   }
   if (draw[5]) {
-    uiDrawBattSign(t, w.batt, uiFillRowCol(t, w, (int16_t)(kBattSignY - kBattChipH / 2)),
-                   uiFillRowCol(t, w, (int16_t)(kBattSignY + kBattChipH / 2)));
+    // The page's fill colour, not the rows under the sign: the chip stays the same while dimming.
+    uiDrawBattSign(t, w.batt, t->fillOn, t->fillOn);
   }
 #if SERIAL_DEBUG
   if (draw[6] && w.battDbg >= 0) {
