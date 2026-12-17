@@ -34,22 +34,31 @@ static const int kInner = 13;  // the Ready sign's fill width at 100% (ui.h kBat
 static float pinFor(float cellMv) { return cellMv * kBattPinPerCell; }
 
 static void testPct() {
-  // Tomas's board: 1995 mV at the pin, 4.02 V on the multimeter.
-  CHECK_EQ(battPctFromMv(1995), 80);
-  // The curve's points read as their percent.
+  // The curve measured on Tomas's board: its points read as their percent.
   for (int i = 0; i < kBattCurvePts; i++) {
     CHECK_EQ(battPctFromCellMv((float)kBattCurve[i].cellMv), kBattCurve[i].pct);
   }
-  // Between points: linear (3.84 V = 50, 3.85 V = 55).
-  CHECK_EQ(battPctFromCellMv(3845.0f), 53);
-  // Clamped at both ends.
+  CHECK_EQ(battPctFromCellMv(3900.0f), 57);
+  CHECK_EQ(battPctFromCellMv(3750.0f), 19);
+  CHECK_EQ(battPctFromCellMv(3660.0f), 9);
+  // Between points: linear (3.99 V = 83, 4.12 V = 100: 4.02 V is about 87).
+  CHECK_EQ(battPctFromCellMv(4020.0f), 87);
+  CHECK_EQ(battPctFromMv(1995), 87);  // 1995 mV at the pin is 4.02 V at the cell
+  // Clamped at both ends; full on USB reads 100.
+  CHECK_EQ(battPctFromCellMv(4120.0f), 100);
   CHECK_EQ(battPctFromCellMv(4350.0f), 100);
+  CHECK_EQ(battPctFromCellMv(3470.0f), 0);
   CHECK_EQ(battPctFromCellMv(3000.0f), 0);
-  CHECK_EQ(battPctFromMv(pinFor(4250.0f)), 100);  // on USB, charging: full
+  CHECK_EQ(battPctFromMv(pinFor(4250.0f)), 100);
   CHECK_EQ(battPctFromMv(pinFor(3200.0f)), 0);
-  // The thresholds land on the curve: 3.73 V shows the sign, 3.69 V turns it red.
-  CHECK_EQ(battPctFromMv(pinFor(3730.0f)), 20);
-  CHECK_EQ(battPctFromMv(pinFor(3690.0f)), 10);
+  // The thresholds on this curve: the sign at about 3.75 V, red at about 3.67 V, "Charge
+  // battery" at about 3.55 V.
+  CHECK_EQ(battPctFromCellMv(3753.0f), kBattSignPct);
+  CHECK(battPctFromCellMv(3740.0f) < kBattSignPct);
+  CHECK_EQ(battPctFromCellMv(3670.0f), kBattWarnPct);
+  CHECK(battPctFromCellMv(3680.0f) > kBattWarnPct);
+  CHECK_EQ(battPctFromCellMv(3548.0f), kBattEmptyPct);
+  CHECK(battPctFromCellMv(3560.0f) > kBattEmptyPct);
   // Monotonic from empty to full.
   int last = 0;
   for (int mv = 3200; mv <= 4250; mv += 5) {

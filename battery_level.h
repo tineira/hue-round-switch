@@ -13,15 +13,18 @@
 // readout on Ready or the serial log), measure the cell with a multimeter at once, and set
 // this to pin mV / cell mV.
 inline constexpr float kBattPinPerCell = 0.4963f;
-// A standard LiPo resting curve, cell mV to percent, highest first; linear between points.
+// Cell mV (as read under load) to percent, highest first; linear between points. Measured on
+// Tomas's board in a full discharge on battery (2026-12-17): constant draw, so the real charge is
+// the share of active time left (353 min from 4.12 V off the charger to "Charge battery", about
+// 3.57 V at rest by then). Measured at a ~130 mA draw: measure it again after TIN-1774 lowers the
+// draw, as less sag shifts the curve up. At or above the first point is 100%.
 struct BattCurvePt {
   int cellMv;
   int pct;
 };
 inline constexpr BattCurvePt kBattCurve[] = {
-    {4200, 100}, {4150, 95}, {4110, 90}, {4080, 85}, {4020, 80}, {3980, 75}, {3950, 70},
-    {3910, 65},  {3870, 60}, {3850, 55}, {3840, 50}, {3820, 45}, {3800, 40}, {3790, 35},
-    {3770, 30},  {3750, 25}, {3730, 20}, {3710, 15}, {3690, 10}, {3610, 5},  {3270, 0}};
+    {4120, 100}, {3990, 83}, {3900, 57}, {3830, 45}, {3790, 33}, {3760, 23}, {3750, 19},
+    {3710, 14},  {3690, 12}, {3660, 9},  {3570, 6},  {3540, 2},  {3470, 0}};
 inline constexpr int kBattCurvePts = sizeof(kBattCurve) / sizeof(kBattCurve[0]);
 // Below this the pin is not connected to a battery (the Round's switch OFF, or a floating pad):
 // no level is known, so nothing is shown and the switch never stops for an empty battery.
