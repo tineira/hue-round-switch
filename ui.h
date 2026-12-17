@@ -1715,6 +1715,21 @@ inline void uiPaintBatteryEmpty() {
   dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, t->error);
   uiBattIcon(kScreenCx, 112, 48, 24, 2, 4, t->ink, t->error);
   displayTextCenter("Charge battery", 148, kFontStatus, t->ink);
+#if SERIAL_DEBUG
+  // Debug builds: what the halt read at the last wake, and the wakes since it began.
+  if (gBattWakeMv >= 0) {
+    char buf[40];
+    const int cell = (int)(battCellMv((float)gBattWakeMv) + 5.0f) / 10;  // centivolts
+    if (gBattWakePct < 0) {
+      snprintf(buf, sizeof(buf), "%dmV no batt", gBattWakeMv);
+    } else {
+      snprintf(buf, sizeof(buf), "%dmV %d.%02dV %d%%", gBattWakeMv, cell / 100, cell % 100, gBattWakePct);
+    }
+    displayTextCenter(buf, 172, kFontSceneClassic, t->mute);
+    snprintf(buf, sizeof(buf), "1st %dmV t%d g%d", gBattWakeFirstMv, gBattTimerWakes, gBattTouchWakes);
+    displayTextCenter(buf, 188, kFontSceneClassic, t->mute);
+  }
+#endif
 }
 
 inline bool uiNeedsPulse(UiScreen s) { return s == UI_PAIRING || s == UI_LOADING; }

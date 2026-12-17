@@ -126,6 +126,10 @@ inline bool battRunHalt(bool empty, bool hostSeen, unsigned long now, unsigned l
   return !hostSeen || now - lastHostMs >= goneMs;
 }
 
+// In the halt, a wake reading that ends it: the battery is back (kBattBackPct or more), or no
+// battery is read at all (pct -1: the power switch OFF on USB, say), so the switch restarts.
+inline bool battWakeBack(int pct) { return pct < 0 || pct >= kBattBackPct; }
+
 inline bool battPctEmpty(int shown) { return shown >= 0 && shown <= kBattEmptyPct; }
 
 // What the Ready sign draws, as one value to compare frames by: -1 = hidden, else the fill width
@@ -205,3 +209,11 @@ inline int gBattShownPct = -1;
 // level before hysteresis (-1 = no battery). -1 mV = no reading yet.
 inline int gBattDbgMv = -1;
 inline int gBattDbgPct = -1;
+// The halt's wake readings, for the log and the debug lines under "Charge battery": the first
+// read right after the wake, the settled average the decision uses, its level, and how many
+// timer and touch wakes there were since the halt began.
+inline int gBattWakeFirstMv = -1;
+inline int gBattWakeMv = -1;
+inline int gBattWakePct = -1;
+inline int gBattTimerWakes = 0;
+inline int gBattTouchWakes = 0;

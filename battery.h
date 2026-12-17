@@ -100,12 +100,27 @@ inline void battTick(unsigned long now, bool touching, bool radioBusy) {
 inline bool battEmpty() { return battPctEmpty(gBattShownPct); }
 
 // A reading for the wake check: averaged, not smoothed (the radio is off).
+// After light sleep the ADC may not read right at once (TIN-1771: a halt on a charger never
+// restarted, while the boot reading was well above kBattBackPct). So: one read as it comes (kept
+// for the log and the debug lines), the pin's ADC channel set up again, a settle time, a few
+// reads dropped, then the usual average.
+static const unsigned long kBattWakeSettleMs = 50;
+static const int kBattWakeDrop = 4;
 inline bool battBackUp() {
-  delay(20);
+  const int first = (int)analogReadMilliVolts(kPinBatt);
+  analogSetPinAttenuation(kPinBatt, ADC_11db);
+  delay(kBattWakeSettleMs);
+  for (int i = 0; i < kBattWakeDrop; i++) {
+    (void)analogReadMilliVolts(kPinBatt);
+  }
   const int mv = battReadMv();
   const int pct = battPctFromMv((float)mv);
-  LOG("battery: wake reading pin %d mV = %d%%\n", mv, pct);
-  return pct < 0 || pct >= kBattBackPct;
+  gBattWakeFirstMv = first;
+  gBattWakeMv = mv;
+  gBattWakePct = pct;
+  LOG("battery: wake reading pin %d mV (first %d mV) = cell %d mV = %d%%; %d timer, %d touch wakes\n", mv, first,
+      (int)battCellMv((float)mv), pct, gBattTimerWakes, gBattTouchWakes);
+  return battWakeBack(pct);
 }
 
 // Shows "Charge battery" for kBattScreenMs.
@@ -149,6 +164,8 @@ inline void battEmptyHalt(bool show) {
   disableLoopWDT();  // the loop task stays in here; light sleep pauses for minutes
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
+  gBattTimerWakes = 0;
+  gBattTouchWakes = 0;
   for (;;) {
     if (show) {
       battShowEmpty();
@@ -183,7 +200,12 @@ inline void battEmptyHalt(bool show) {
     esp_light_sleep_start();
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     gpio_wakeup_disable(static_cast<gpio_num_t>(kPinTouchInt));
-    LOG("battery: wake (%s), INT %s\n", cause == ESP_SLEEP_WAKEUP_GPIO ? "touch" : "timer",
+    if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+      gBattTouchWakes++;
+    } else {
+      gBattTimerWakes++;
+    }
+    LOG("battery: wake (%s, cause %d), INT %s\n", cause == ESP_SLEEP_WAKEUP_GPIO ? "touch" : "timer", (int)cause,
         touchIrqPressed() ? "low" : "high");
     if (battBackUp()) {
       LOGLN("battery: back up, restart");

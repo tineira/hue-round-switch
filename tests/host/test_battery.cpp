@@ -225,6 +225,19 @@ static void testRunHalt() {
   CHECK(!battRunHalt(true, true, 100, 0xFFFFFF00UL, gone));
 }
 
+static void testWakeBack() {
+  // The halt ends at kBattBackPct or more, or with no battery read; not below.
+  CHECK(battWakeBack(-1));
+  CHECK(battWakeBack(kBattBackPct));
+  CHECK(battWakeBack(17));
+  CHECK(!battWakeBack(kBattBackPct - 1));
+  CHECK(!battWakeBack(3));
+  // From pin mV: 17% (about 3.73 V at the cell, Tomas's reading after the reset) ends it.
+  CHECK(battWakeBack(battPctFromMv(pinFor(3730.0f))));
+  CHECK(!battWakeBack(battPctFromMv(pinFor(3560.0f))));
+  CHECK(battWakeBack(battPctFromMv(500.0f)));  // under kBattNoneMv: no battery, restart
+}
+
 int main() {
   testPct();
   testSmooth();
@@ -235,6 +248,7 @@ int main() {
   testLook();
   testTouchRelease();
   testRunHalt();
+  testWakeBack();
   if (gFailures) {
     fprintf(stderr, "test_battery: %d of %d checks failed\n", gFailures, gChecks);
     return 1;
