@@ -80,6 +80,54 @@ inline PowerOut powerDecide(const PowerIn &in) {
   return o;
 }
 
+// PM core spike (TIN-1793, POWER_PM 1): the same decision, carried out with power management
+// locks instead of setCpuFrequencyMhz() and manual slices. The IDF light-sleeps by itself when
+// every task is blocked and no lock is held.
+// - cpuMax (ESP_PM_CPU_FREQ_MAX): the loop needs full speed (screen lit, touch, USB, an update,
+//   Improv). Released: the CPU runs at kPowerPmMinMhz when awake.
+// - awake (ESP_PM_NO_LIGHT_SLEEP): the loop forbids light sleep (anything but POWER_WAIT_SLEEP).
+// - waitMs: how the loop task waits at the end of the pass. In POWER_WAIT_SLEEP it blocks up to
+//   kPowerPmWaitMs (a touch wakes it at once), so the chip can sleep the whole time.
+static const uint32_t kPowerPmMaxMhz = 240;   // as the lit screen runs today
+static const uint32_t kPowerPmMinMhz = 40;    // XTAL: the lowest the PM accepts with Wi-Fi on
+static const uint32_t kPowerPmWaitMs = 1000;  // the loop's longest block while it may sleep
+
+struct PowerPmPlan {
+  bool cpuMax;
+  bool awake;
+  uint32_t waitMs;  // 0: no wait
+  bool touchWake;   // arm the touch INT as a wake source and an interrupt for the wait
+};
+
+inline PowerPmPlan powerPmPlan(const PowerOut &o) {
+  PowerPmPlan p = {true, true, 0, false};
+  p.cpuMax = !o.slowCpu;
+  switch (o.wait) {
+    case POWER_WAIT_NONE:
+      break;
+    case POWER_WAIT_LOOP:
+      p.waitMs = kPowerLoopWaitMs;
+      break;
+    case POWER_WAIT_SLEEP:
+      p.cpuMax = false;
+      p.awake = false;
+      p.waitMs = kPowerPmWaitMs;
+      p.touchWake = true;
+      break;
+  }
+  return p;
+}
+
+// Debug readout (POWER_PM builds): % of the time on battery spent in light sleep. -1: not on
+// battery yet.
+inline int powerPmSleepPct(uint64_t sleptUs, uint64_t onBatteryUs) {
+  if (onBatteryUs == 0) {
+    return -1;
+  }
+  const uint64_t pct = sleptUs * 100ULL / onBatteryUs;
+  return pct > 100 ? 100 : static_cast<int>(pct);
+}
+
 // Debug readout on Ready (SERIAL_DEBUG 1): Wi-Fi drops since boot (connected, then down; a roam,
 // a driver restart or an access point reboot counts too) and, in POWER_LIGHT_SLEEP builds, the
 // share of the last minute spent in light sleep. Written by the loop.

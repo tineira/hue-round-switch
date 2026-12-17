@@ -6,6 +6,7 @@
 #include <esp_sleep.h>
 #include <HWCDC.h>
 #include "battery_level.h"
+#include "pm_lock.h"
 #include "display.h"
 #include "log.h"
 #include "power.h"
@@ -66,7 +67,10 @@ inline void battLog() {
 }
 
 inline void battSample(unsigned long now) {
-  gBattRawMv = battReadMv();
+  {
+    PM_HOLD();  // PM core (TIN-1793): the ADC reads at the full APB clock, as without PM
+    gBattRawMv = battReadMv();
+  }
   gBattSmoothMv = battSmoothMv(gBattSmoothMv, gBattRawMv, !gBattHave);
   gBattHave = true;
   gBattPct = battPctFromMv(gBattSmoothMv);

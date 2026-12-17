@@ -111,7 +111,9 @@ static const int16_t kBattDbgY = 50;
 // TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test). Light sleep
 // builds show "87% w0 s93 u121" instead: level, drops, % of the last minute in light sleep, and
 // minutes since boot (the test needs the sleep to have run, for long enough, without a restart).
-#if defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP
+// PM core builds (POWER_PM, TIN-1793) show the same line; there s is the % of the time since the
+// switch went on battery spent in the IDF's automatic light sleep.
+#if (defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP) || (defined(POWER_PM) && POWER_PM)
 inline int uiBattDbgKey() {
   if (gBattDbgMv < 0) {
     return -1;

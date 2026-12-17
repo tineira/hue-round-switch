@@ -109,6 +109,10 @@ void setup() {
     uiQuietBegin();
   }
   touchBegin();
+#if POWER_PM
+  // PM core spike (TIN-1793): locks, esp_pm_configure, the touch INT wake. Before the tasks.
+  powerPmBegin();
+#endif
   // Started with an empty battery: "Charge battery" (dark after a quiet boot), then sleep. Before
   // the tasks and Wi-Fi start; never returns unless the battery is back (then it restarts). With a
   // computer on USB (it may take a moment to show up) the switch starts normally.
@@ -326,9 +330,16 @@ static void powerLoopTick(unsigned long now) {
   in.otaWaiting = gWifiOtaWaiting.load();
   in.touch = gTouchDown || gTouchPend || gDimDragging || gUiPressed || gTapWaitDouble || touchIrqPressed();
   in.consoleBusy = consoleJobBusy();
+#if POWER_PM
+  // PM core (TIN-1793): the worker holds its own locks inside a pass, and its timeouts keep
+  // time across light sleep, so only queued work and link setup keep the loop from sleeping.
+  in.hueBusy = !hueJobWorkerIdlePm();
+  in.lightSleepBuilt = true;
+#else
   in.hueBusy = !hueJobWorkerIdle();  // any worker activity or deadline, not only user jobs
-  in.battEmpty = battEmpty();
   in.lightSleepBuilt = POWER_LIGHT_SLEEP != 0;
+#endif
+  in.battEmpty = battEmpty();
   in.modemOnly = POWER_MODEM_ONLY != 0;
   // The Hue worker is not woken after a slice: it sleeps only when idle with no deadline
   // (hueJobWorkerIdle), and its own wait wakes it.
