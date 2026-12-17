@@ -61,6 +61,10 @@ inline unsigned long gImprovScanAt = 0;
 inline unsigned long gImprovScanKickAt = 0;
 
 inline bool usbWifiBusy() { return gImprovConnecting || gImprovScanPending; }
+// For the empty-battery halt (battery.h): settings written over USB (Improv Wi-Fi joined, HUESET,
+// HUENET, HUECLR) and when the last byte came in.
+inline uint32_t gUsbWrites = 0;
+inline unsigned long gUsbRxMs = 0;
 
 inline void usbReply(const char *line) {
   Serial.print(line);
@@ -223,7 +227,8 @@ inline void improvPollConnect() {
       improvSendState(IMPROV_ST_READY);
       return;
     }
-    gNeedConsoleSync = true;  // register the new u id before the next poll
+    gNeedConsoleSync = true;
+    gUsbWrites++;  // register the new u id before the next poll
     improvSendState(IMPROV_ST_PROVISIONED);
     improvSendRpcStrings(IMPROV_CMD_WIFI, nullptr, 0);
     return;
@@ -523,7 +528,8 @@ inline void usbCmdNet(const char *args) {
     return;
   }
   gWifiStaForgotten = false;
-  gNeedConsoleSync = true;  // register the new wifi_list before the next poll
+  gNeedConsoleSync = true;
+  gUsbWrites++;  // register the new wifi_list before the next poll
   usbReply("HUEOK net");
 }
 
@@ -541,6 +547,7 @@ inline void usbCmdClear() {
     gHueClrEpoch = 1;
   }
   hueJobNotify();
+  gUsbWrites++;
   usbReply(wifiCleared ? "HUEOK clear" : "HUEERR nvs");
 }
 
@@ -606,6 +613,7 @@ inline void usbHandleLine() {
     }
     usbReply("HUEOK token");
     gNeedConsoleSync = true;
+    gUsbWrites++;
   } else if (strcmp(key, "url") == 0) {
     if (!consoleSetUrl(val)) {
       usbReply("HUEERR url");
@@ -613,6 +621,7 @@ inline void usbHandleLine() {
     }
     usbReply("HUEOK url");
     gNeedConsoleSync = true;
+    gUsbWrites++;
   } else {
     usbReply("HUEERR unknown");
   }
@@ -696,6 +705,7 @@ inline void usbPoll() {
     usbResetParse();
   }
   while (Serial.available() > 0) {
+    gUsbRxMs = millis();
     usbOnByte((uint8_t)Serial.read());
   }
 

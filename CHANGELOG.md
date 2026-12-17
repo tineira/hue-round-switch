@@ -8,6 +8,7 @@ Start a bullet with `Important: ` when the person must know or do something befo
 
 - The Round can now run on a battery. When the battery is at 20% or less, a small battery appears above the page name; it turns red at 10%.
 - When the battery is nearly empty, the screen shows "Charge battery" for a few seconds and the switch goes to sleep with the screen dark, to protect the battery. Touch the screen to see the message again. Once you charge it over USB, the switch starts again by itself within about 5 minutes.
+- Battery too low to start? Plug the switch into your computer and touch the screen: it stays awake while connected, so Setup and updates can reach it.
 
 ### 0.11.0 — 2026-12-08
 

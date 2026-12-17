@@ -209,6 +209,28 @@ static void testTouchRelease() {
   CHECK(reads > 0);
 }
 
+static void testHostStep() {
+  const unsigned long gone = 2000, quiet = 5000;
+  // Host seen just now: stay.
+  CHECK_EQ(battHostStep(10000, 10000, gone, false, false, 0, quiet), BATT_HOST_STAY);
+  // A short gap (a glitch) under 2 s: still stay.
+  CHECK_EQ(battHostStep(11999, 10000, gone, false, false, 0, quiet), BATT_HOST_STAY);
+  // No host for 2 s: sleep. A charger never counts as a host, so it always ends here.
+  CHECK_EQ(battHostStep(12000, 10000, gone, false, false, 0, quiet), BATT_HOST_SLEEP);
+  // Settings written, Setup still talking (a byte 1 s ago): stay.
+  CHECK_EQ(battHostStep(20000, 20000, gone, true, false, 19000, quiet), BATT_HOST_STAY);
+  // Settings written, then 5 s quiet: restart.
+  CHECK_EQ(battHostStep(24000, 24000, gone, true, false, 19000, quiet), BATT_HOST_RESTART);
+  // Settings written, a Wi-Fi join or scan still running: wait, even when quiet.
+  CHECK_EQ(battHostStep(30000, 30000, gone, true, true, 19000, quiet), BATT_HOST_STAY);
+  // Settings written and the host gone: restart, not sleep.
+  CHECK_EQ(battHostStep(30000, 20000, gone, true, false, 29900, quiet), BATT_HOST_RESTART);
+  // Gone while a join runs: sleep (the halt turns Wi-Fi off first).
+  CHECK_EQ(battHostStep(30000, 20000, gone, true, true, 29900, quiet), BATT_HOST_SLEEP);
+  // millis() wrap: unsigned differences still work.
+  CHECK_EQ(battHostStep(100, 0xFFFFFF00UL, gone, false, false, 0, quiet), BATT_HOST_STAY);
+}
+
 int main() {
   testPct();
   testSmooth();
@@ -218,6 +240,7 @@ int main() {
   testContrast();
   testLook();
   testTouchRelease();
+  testHostStep();
   if (gFailures) {
     fprintf(stderr, "test_battery: %d of %d checks failed\n", gFailures, gChecks);
     return 1;

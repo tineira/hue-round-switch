@@ -116,6 +116,23 @@ inline bool battTouchRelease(IntLow intLow, ReadReport readReport, WaitMs waitMs
   }
 }
 
+// Asleep in "Charge battery" with a USB host (a computer) connected, the switch stays awake so
+// Setup and uploads reach it. What to do next, each pass:
+//   BATT_HOST_RESTART: settings were written over USB and the link is done with them (no Wi-Fi
+//     join or scan running, and either quietMs without a byte or the host gone): restart, so the
+//     switch starts from what was saved.
+//   BATT_HOST_STAY: a host was seen within goneMs.
+//   BATT_HOST_SLEEP: no host for goneMs: sleep as before.
+enum BattHostStep { BATT_HOST_STAY, BATT_HOST_SLEEP, BATT_HOST_RESTART };
+inline BattHostStep battHostStep(unsigned long now, unsigned long lastSeenMs, unsigned long goneMs, bool wrote,
+                                 bool usbBusy, unsigned long lastRxMs, unsigned long quietMs) {
+  const bool gone = now - lastSeenMs >= goneMs;
+  if (wrote && !usbBusy && (gone || now - lastRxMs >= quietMs)) {
+    return BATT_HOST_RESTART;
+  }
+  return gone ? BATT_HOST_SLEEP : BATT_HOST_STAY;
+}
+
 inline bool battPctEmpty(int shown) { return shown >= 0 && shown <= kBattEmptyPct; }
 
 // What the Ready sign draws, as one value to compare frames by: -1 = hidden, else the fill width
