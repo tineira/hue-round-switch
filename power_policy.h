@@ -89,7 +89,7 @@ inline PowerOut powerDecide(const PowerIn &in) {
 // - waitMs: how the loop task waits at the end of the pass. In POWER_WAIT_SLEEP it blocks up to
 //   kPowerPmWaitMs (a touch wakes it at once), so the chip can sleep the whole time.
 static const uint32_t kPowerPmMaxMhz = 240;   // as the lit screen runs today
-static const uint32_t kPowerPmMinMhz = 40;    // XTAL: the lowest the PM accepts with Wi-Fi on
+static const uint32_t kPowerPmMinMhz = 40;    // the XTAL, undivided (the PM accepts down to 10)
 static const uint32_t kPowerPmWaitMs = 1000;  // the loop's longest block while it may sleep
 
 struct PowerPmPlan {

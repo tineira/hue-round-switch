@@ -226,7 +226,7 @@ static void testPmPlan() {
   CHECK(q.cpuMax);
   CHECK(q.awake);
   CHECK_EQ(q.waitMs, 0);
-  // The PM frequencies: the minimum is the XTAL, the maximum what the lit screen runs at today.
+  // The PM frequencies: the minimum is the undivided XTAL, the maximum what the lit screen runs at today.
   CHECK_EQ(kPowerPmMinMhz, 40);
   CHECK_EQ(kPowerPmMaxMhz, kPowerCpuFullMhz);
   // The loop's block stays well inside the 5 s task watchdog.
