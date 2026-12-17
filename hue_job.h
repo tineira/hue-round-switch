@@ -1049,6 +1049,8 @@ inline void hueWorkerPass() {
   }
 }
 
+static const uint32_t kHueWorkerIdleWaitMs = 60000;
+
 inline uint32_t hueWorkerWaitMs() {
   // Wi-Fi down: nothing to do until the loop notifies the Wi-Fi up edge.
   if (gWifiStaForgotten || WiFi.status() != WL_CONNECTED) {
@@ -1061,13 +1063,21 @@ inline uint32_t hueWorkerWaitMs() {
     }
     return left > 1000 ? 1000 : static_cast<uint32_t>(left);
   }
-  return 5000;
+  // READY: nothing is due but closing an idle connection. Every job, a Wi-Fi up edge, HUEPAIR and
+  // HUECLR notify the task, so it waits for that or the close (at most a minute), not a fixed
+  // 5 s (TIN-1792: fewer passes, so fewer moments when a light sleep slice has to wait).
+  const unsigned long close = hueConnIdleLeftMs();
+  if (close == 0 || close > kHueWorkerIdleWaitMs) {
+    return kHueWorkerIdleWaitMs;
+  }
+  return static_cast<uint32_t>(close);
 }
 
 // Any task: what keeps the worker busy (power_policy.h POWER_HUE_*), 0 when it has nothing to do
-// and nothing scheduled (no pass running, no user, refresh or snapshot job queued, the link
-// ready, so no setup or probe deadline). Only at 0 may the loop light-sleep (POWER_LIGHT_SLEEP
-// builds); the parts are separate for the debug readout (TIN-1792).
+// now (no pass running, no user, refresh or snapshot job queued, the link not in setup or
+// pairing). Only at 0 may the loop light-sleep (POWER_LIGHT_SLEEP builds); the parts are separate
+// for the debug readout (TIN-1792). An unreachable Bridge is not "busy" between probes: the next
+// probe is a deadline (hueJobDueInMs) that the slice stops at.
 inline uint8_t hueJobBusyBits() {
   portENTER_CRITICAL(&gHueJobMux);
   const bool queued = gHueUserSet || gHueBgSet;
@@ -1082,10 +1092,19 @@ inline uint8_t hueJobBusyBits() {
   if (gHueSnapReqSeq != gHueSnapDoneSeq) {
     bits |= POWER_HUE_SNAP;
   }
-  if (!hueLinkUsable() || gHueLink == LINK_UNREACHABLE) {
+  if (!hueLinkUsable()) {
     bits |= POWER_HUE_LINK;
   }
   return bits;
+}
+
+// Any task: ms until an unreachable Bridge's next probe (1 if due), 0 when there is none (READY).
+inline uint32_t hueJobDueInMs() {
+  if (gHueLink != LINK_UNREACHABLE) {
+    return 0;
+  }
+  const long left = (long)(gLinkNextMs - millis());
+  return left <= 0 ? 1 : static_cast<uint32_t>(left);
 }
 
 inline void hueJobTask(void * /*arg*/) {

@@ -49,6 +49,7 @@ static void testIdle() {
   CHECK_EQ(o.wait, POWER_WAIT_LOOP);
   o = powerDecide(idleOnBattery(true));
   CHECK_EQ(o.wait, POWER_WAIT_SLEEP);
+  CHECK_EQ(o.sliceMs, kPowerSliceMs);
 }
 
 static void testUsbAndNoBattery() {
@@ -199,7 +200,7 @@ static void testHueBits() {
 // The readout's reason agrees with the policy: POWER_WHY_SLEPT exactly when powerDecide chose
 // light sleep and no awake window holds, for every combination of the gates (dark, on battery).
 static void testWhyMatchesDecide() {
-  const int kBits = 13;
+  const int kBits = 14;
   int mismatches = 0;
   for (uint32_t m = 0; m < (1u << kBits); m++) {
     PowerIn in = idleOnBattery(false);
@@ -216,6 +217,7 @@ static void testWhyMatchesDecide() {
     in.battEmpty = m & 1024;
     in.modemOnly = m & 2048;
     in.hueBits |= (m & 4096) ? POWER_HUE_LINK : 0;
+    in.hueDueInMs = (m & 8192) ? 1 : 0;
     const PowerOut o = powerDecide(in);
     const bool sleeps = o.wait == POWER_WAIT_SLEEP;
     const PowerWhy why = powerWhy(in, POWER_WIN_NONE);
@@ -265,6 +267,93 @@ static void testWhyTimes() {
   }
 }
 
+// An unreachable Bridge's next probe (TIN-1792): far off, it only shortens the slice; due within
+// the minimum slice, it holds light sleep (the worker is about to run a TLS probe).
+static void testHueDeadline() {
+  PowerIn in = idleOnBattery(true);
+  in.hueDueInMs = 30000;  // probe backoff
+  PowerOut o = powerDecide(in);
+  CHECK_EQ(o.wait, POWER_WAIT_SLEEP);
+  CHECK_EQ(o.sliceMs, kPowerSliceMs);
+  in.hueDueInMs = 400;
+  o = powerDecide(in);
+  CHECK_EQ(o.wait, POWER_WAIT_SLEEP);
+  CHECK_EQ(o.sliceMs, 400);
+  in.hueDueInMs = kPowerMinSliceMs;
+  CHECK_EQ(powerDecide(in).wait, POWER_WAIT_SLEEP);
+  CHECK_EQ(powerDecide(in).sliceMs, kPowerMinSliceMs);
+  in.hueDueInMs = kPowerMinSliceMs - 1;
+  o = powerDecide(in);
+  CHECK_EQ(o.wait, POWER_WAIT_LOOP);
+  CHECK(o.modemSleep);
+  CHECK(o.slowCpu);
+  CHECK_EQ(powerWhy(in, POWER_WIN_NONE), POWER_WHY_HUE_DUE);
+  in.hueDueInMs = 1;  // due now
+  CHECK_EQ(powerDecide(in).wait, POWER_WAIT_LOOP);
+  // No deadline at all (READY): a full slice.
+  in.hueDueInMs = 0;
+  CHECK_EQ(powerDecide(in).sliceMs, kPowerSliceMs);
+  // The slice never passes the beacon-safe maximum, whatever the deadline.
+  in.hueDueInMs = 0xFFFFFFFFu;
+  CHECK_EQ(powerDecide(in).sliceMs, kPowerSliceMs);
+}
+
+// Awake windows after a slice (TIN-1792): short after the timer and the Wi-Fi MAC, long after a
+// touch and once every kPowerLongEveryMs.
+static void testAwakeWindows() {
+  uint32_t last = 0;
+  // The first slice after boot: the long window (nothing long yet).
+  PowerAwake a = powerAwakeAfter(POWER_WAKE_TIMER, 5000, &last);
+  CHECK_EQ(a.ms, kPowerAwakeLongMs);
+  CHECK_EQ(a.win, POWER_WIN_EVERY);
+  CHECK_EQ(last, 5000);
+  a = powerAwakeAfter(POWER_WAKE_TIMER, 6200, &last);
+  CHECK_EQ(a.ms, kPowerAwakeMs);
+  CHECK_EQ(a.win, POWER_WIN_SLICE);
+  a = powerAwakeAfter(POWER_WAKE_WIFI, 6400, &last);
+  CHECK_EQ(a.ms, kPowerAwakeWifiMs);
+  CHECK_EQ(a.win, POWER_WIN_WIFI);
+  a = powerAwakeAfter(POWER_WAKE_REFUSED, 6500, &last);
+  CHECK_EQ(a.ms, kPowerAwakeWifiMs);
+  CHECK_EQ(a.win, POWER_WIN_OTHER);
+  a = powerAwakeAfter(POWER_WAKE_OTHER, 6600, &last);
+  CHECK_EQ(a.win, POWER_WIN_OTHER);
+  CHECK_EQ(last, 5000);
+  // Many Wi-Fi wakes in a row stay short until the long window comes round (it was every 10th
+  // wake of any kind but the timer: a long window after each Wi-Fi wake).
+  int longs = 0;
+  for (uint32_t t = 6700; t < 5000 + kPowerLongEveryMs; t += 100) {
+    longs += powerAwakeAfter(POWER_WAKE_WIFI, t, &last).ms == kPowerAwakeLongMs;
+  }
+  CHECK_EQ(longs, 0);
+  a = powerAwakeAfter(POWER_WAKE_WIFI, 5000 + kPowerLongEveryMs, &last);
+  CHECK_EQ(a.ms, kPowerAwakeLongMs);
+  CHECK_EQ(a.win, POWER_WIN_EVERY);
+  CHECK_EQ(last, 5000 + kPowerLongEveryMs);
+  // A touch: long at once, and it restarts the count.
+  a = powerAwakeAfter(POWER_WAKE_TOUCH, 40000, &last);
+  CHECK_EQ(a.ms, kPowerAwakeLongMs);
+  CHECK_EQ(a.win, POWER_WIN_TOUCH);
+  CHECK_EQ(last, 40000);
+  CHECK_EQ(powerAwakeAfter(POWER_WAKE_TIMER, 40000 + kPowerLongEveryMs - 1, &last).ms, kPowerAwakeMs);
+  // millis() wrap
+  last = 0xFFFFFF00u;
+  CHECK_EQ(powerAwakeAfter(POWER_WAKE_TIMER, 0x00000100u, &last).ms, kPowerAwakeMs);
+  // A long window at millis() 0 is still remembered.
+  last = 0;
+  powerAwakeAfter(POWER_WAKE_TOUCH, 0, &last);
+  CHECK(last != 0);
+  // Best case for the sleep share with the Wi-Fi MAC waking the chip at each 102.4 ms beacon:
+  // above half the time asleep, before the loop pass itself (it was about 6 % with 1.5 s windows).
+  const uint32_t sleepMs = 100;
+  const uint32_t share = sleepMs * 100 / (sleepMs + kPowerAwakeWifiMs + kPowerLoopWaitMs);
+  CHECK(share >= 55);
+  // Wi-Fi survival: the longest gap without an awake window stays far under the 6 s beacon
+  // timeout, and the window after a timer slice spans a beacon interval.
+  CHECK(kPowerSliceMs * 3 <= 6000);
+  CHECK(kPowerAwakeMs > 103);
+}
+
 int main() {
   testIdle();
   testUsbAndNoBattery();
@@ -280,6 +369,8 @@ int main() {
   testWhyMatchesDecide();
   testWhyWindows();
   testWhyTimes();
+  testHueDeadline();
+  testAwakeWindows();
   if (gFailures) {
     fprintf(stderr, "test_power: %d of %d checks failed\n", gFailures, gChecks);
     return 1;

@@ -10,8 +10,9 @@
 //   set NONE through powerWifiPsNone(); the loop moves to MIN_MODEM when the policy allows it.
 // - CPU: 80 MHz while dark on battery; back to 240 MHz before the panel wakes (display.h calls
 //   powerCpuFull()) and whenever the policy says so.
-// - Light sleep (POWER_LIGHT_SLEEP 1 only): slices of up to kPowerSliceMs, woken by the touch INT
-//   going low or the timer. The same helper serves "Charge battery" (battery.h).
+// - Light sleep (POWER_LIGHT_SLEEP 1 only): slices of up to kPowerSliceMs (shorter to the Hue
+//   link's next probe), woken by the touch INT going low, the Wi-Fi MAC or the timer, with an awake
+//   window after each (powerAwakeAfter). The same helper serves "Charge battery" (battery.h).
 //
 // POWER_ON_USB 1 (a measuring build): power saving applies on USB too, so a debug build can log
 // touch-to-Hue times with modem sleep and 80 MHz in effect. POWER_MODEM_ONLY 1 (a measuring
@@ -41,20 +42,16 @@
 #error "POWER_ON_USB with POWER_LIGHT_SLEEP would light-sleep with a computer attached: build one or the other"
 #endif
 
-// Light sleep (POWER_LIGHT_SLEEP builds): after each slice the chip stays awake at least this
-// long, so beacons are heard, IDLE0 runs and a computer can see the port; longer after a wake
-// that was not the timer (a touch or the Wi-Fi MAC), and every kPowerLongAwakeEvery slices.
-static const unsigned long kPowerAwakeMs = 200;
-static const unsigned long kPowerAwakeLongMs = 1500;  // battery.h's kBattHostWaitMs
-static const uint8_t kPowerLongAwakeEvery = 10;
+// Light sleep (POWER_LIGHT_SLEEP builds): after each slice the chip stays awake a while
+// (power_policy.h powerAwakeAfter: how long depends on what woke it).
 inline unsigned long gPowerAwakeUntilMs = 0;
-inline uint8_t gPowerSlicesSinceLong = 0;
+inline uint32_t gPowerLastLongMs = 0;
 inline PowerWin gPowerAwakeWin = POWER_WIN_NONE;  // which window gPowerAwakeUntilMs belongs to
 
 inline wifi_ps_type_t gPowerPs = WIFI_PS_NONE;  // what this firmware last asked the driver for
 inline bool gPowerPsKnown = false;
 inline PowerUsbSeen gPowerUsb = {false, 0};
-inline PowerOut gPowerLast = {false, false, false, POWER_WAIT_NONE};
+inline PowerOut gPowerLast = {false, false, false, POWER_WAIT_NONE, 0};
 
 // Debug readout (SERIAL_DEBUG 1): time spent waiting and asleep, the draw from the level's fall.
 inline uint64_t gPowerWaitUs = 0;
@@ -230,8 +227,12 @@ inline void powerDbgPass(const PowerIn &in, const PowerOut &o, PowerWhy why, uin
 }
 #endif
 
-// End of each loop pass. in: the firmware's state (the .ino fills it). Returns what applied.
-inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int battMv) {
+// End of each loop pass. in: the firmware's state (the .ino fills it). Returns what applied;
+// *slept: a light sleep slice ran in this pass.
+inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int battMv, bool *sleptOut = nullptr) {
+  if (sleptOut) {
+    *sleptOut = false;
+  }
   const PowerOut o = powerDecide(in);
   if (o.onBattery != gPowerLast.onBattery) {
     LOG("power: %s\n", o.onBattery ? "on battery: power saving on" : "on USB or no battery: power saving off");
@@ -258,7 +259,10 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
     const uint64_t t0 = esp_timer_get_time();
     bool slept = false;
     const esp_sleep_wakeup_cause_t cause =
-        powerLightSleep(static_cast<uint64_t>(kPowerSliceMs) * 1000ULL, true, true, &slept);
+        powerLightSleep(static_cast<uint64_t>(o.sliceMs) * 1000ULL, true, true, &slept);
+    if (sleptOut) {
+      *sleptOut = slept;
+    }
     if (slept) {  // a refused sleep is not counted
       sleptUs = esp_timer_get_time() - t0;
       gPowerSleepUs += sleptUs;
@@ -267,25 +271,26 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
       gPowerRefused++;
       why = POWER_WHY_REFUSED;
     }
-    if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+    if (!slept) {
+      // the cause is an old one: not counted
+    } else if (cause == ESP_SLEEP_WAKEUP_GPIO) {
       gPowerTouchWakes++;
     } else if (cause == ESP_SLEEP_WAKEUP_WIFI) {
       gPowerWifiWakes++;
     } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
       gPowerTimerWakes++;
-    } else if (slept) {
+    } else {
       gPowerOtherWakes++;
     }
-    const bool timer = cause == ESP_SLEEP_WAKEUP_TIMER;
-    const bool longWindow = !timer || ++gPowerSlicesSinceLong >= kPowerLongAwakeEvery;
-    if (longWindow) {
-      gPowerSlicesSinceLong = 0;
-    }
-    gPowerAwakeUntilMs = millis() + (longWindow ? kPowerAwakeLongMs : kPowerAwakeMs);
-    gPowerAwakeWin = timer ? (longWindow ? POWER_WIN_EVERY : POWER_WIN_SLICE)
-                           : (cause == ESP_SLEEP_WAKEUP_WIFI    ? POWER_WIN_WIFI
-                              : cause == ESP_SLEEP_WAKEUP_GPIO ? POWER_WIN_TOUCH
-                                                               : POWER_WIN_OTHER);
+    const PowerWake wake = !slept                              ? POWER_WAKE_REFUSED
+                           : cause == ESP_SLEEP_WAKEUP_TIMER ? POWER_WAKE_TIMER
+                           : cause == ESP_SLEEP_WAKEUP_GPIO  ? POWER_WAKE_TOUCH
+                           : cause == ESP_SLEEP_WAKEUP_WIFI  ? POWER_WAKE_WIFI
+                                                             : POWER_WAKE_OTHER;
+    const unsigned long woke = millis();
+    const PowerAwake aw = powerAwakeAfter(wake, static_cast<uint32_t>(woke), &gPowerLastLongMs);
+    gPowerAwakeUntilMs = woke + aw.ms;
+    gPowerAwakeWin = static_cast<PowerWin>(aw.win);
   }
 #if SERIAL_DEBUG
   powerDbgPass(in, o, why, sleptUs);

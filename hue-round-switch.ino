@@ -326,13 +326,20 @@ static void powerLoopTick(unsigned long now) {
   in.otaWaiting = gWifiOtaWaiting.load();
   in.touch = gTouchDown || gTouchPend || gDimDragging || gUiPressed || gTapWaitDouble || touchIrqPressed();
   in.consoleBusy = consoleJobBusy();
-  in.hueBits = hueJobBusyBits();  // any worker activity or deadline, not only user jobs
+  in.hueBits = hueJobBusyBits();  // any worker activity, not only user jobs
+  in.hueDueInMs = hueJobDueInMs();  // an unreachable Bridge's next probe: the slice ends there
   in.battEmpty = battEmpty();
   in.lightSleepBuilt = POWER_LIGHT_SLEEP != 0;
   in.modemOnly = POWER_MODEM_ONLY != 0;
-  // The Hue worker is not woken after a slice: it sleeps only when idle with no deadline
-  // (hueJobBusyBits), and its own wait wakes it.
-  (void)powerTick(in, now, gBattPct, gBattDbgMv);
+  bool slept = false;
+  (void)powerTick(in, now, gBattPct, gBattDbgMv, &slept);
+  // The Hue worker waits on a FreeRTOS timeout. Core 3.3.12 has no tickless idle, so nothing
+  // steps the tick count over a slice and that wait can run late (millis() is esp_timer, which
+  // the sleep code corrects). After a slice the loop wakes the worker when the probe it waits for
+  // is due; otherwise it is not woken.
+  if (slept && hueJobDueInMs() == 1) {
+    hueJobNotify();
+  }
 }
 
 static void tokenMarkTick() {

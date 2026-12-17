@@ -147,6 +147,15 @@ inline void hueConnIdleCheck() {
   }
 }
 
+// hueJob task: ms until hueConnIdleCheck closes the open connection, 0 if none is open.
+inline unsigned long hueConnIdleLeftMs() {
+  if (!gHueConnHost.length()) {
+    return 0;
+  }
+  const unsigned long idle = millis() - gHueConnLastMs;
+  return idle >= kHueConnIdleMs ? 1 : kHueConnIdleMs - idle;
+}
+
 inline bool hueUrlHost(const String &url, String *host) {
   if (!url.startsWith("https://")) {
     return false;

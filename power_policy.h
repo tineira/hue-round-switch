@@ -30,6 +30,7 @@ struct PowerIn {
   bool touch;            // a finger on the glass, the touch INT low, or a gesture in flight
   bool consoleBusy;      // a console call in flight or queued
   uint8_t hueBits;       // what keeps the Hue worker busy (POWER_HUE_*), 0 when idle
+  uint32_t hueDueInMs;   // ms until the Hue link's next probe (1 if due now); 0: no deadline
   bool battEmpty;        // "Charge battery" comes next
   bool lightSleepBuilt;  // POWER_LIGHT_SLEEP
   bool modemOnly;        // POWER_MODEM_ONLY: a measuring build with Wi-Fi power saving alone
@@ -41,7 +42,8 @@ enum : uint8_t {
   POWER_HUE_PASS = 1,    // inside a pass (a request, a link step, a snapshot)
   POWER_HUE_QUEUED = 2,  // a user or refresh job queued, or a user job running
   POWER_HUE_SNAP = 4,    // a register snapshot asked for and not built yet
-  POWER_HUE_LINK = 8,    // the link is not READY (setup, pairing, or a probe deadline)
+  POWER_HUE_LINK = 8,    // the link is in setup or pairing (an unreachable Bridge's probe is a
+                         // deadline instead: hueDueInMs)
 };
 
 enum PowerWait : uint8_t {
@@ -55,16 +57,18 @@ struct PowerOut {
   bool modemSleep;  // Wi-Fi MIN_MODEM (else NONE)
   bool slowCpu;     // 80 MHz (else 240 MHz)
   PowerWait wait;
+  uint32_t sliceMs;  // POWER_WAIT_SLEEP: the longest slice (kPowerSliceMs, or less to a deadline)
 };
 
 static const uint32_t kPowerLoopWaitMs = 20;    // the loop's wait while dark
 static const uint32_t kPowerSliceMs = 1000;     // one light sleep, at most (beacon timeout is 6 s)
+static const uint32_t kPowerMinSliceMs = 50;    // a deadline nearer than this: wait, don't sleep
 static const uint32_t kPowerUsbHoldMs = 3000;   // a USB host counts this long after its last frame
 static const uint32_t kPowerCpuSlowMhz = 80;    // lowest that keeps Wi-Fi and the 80 MHz APB
 static const uint32_t kPowerCpuFullMhz = 240;
 
 inline PowerOut powerDecide(const PowerIn &in) {
-  PowerOut o = {false, false, false, POWER_WAIT_NONE};
+  PowerOut o = {false, false, false, POWER_WAIT_NONE, 0};
   o.onBattery = in.battery && (!in.usbHost || in.forceBattery);
   if (!o.onBattery || !in.screenDark) {
     return o;
@@ -82,12 +86,51 @@ inline PowerOut powerDecide(const PowerIn &in) {
   o.wait = POWER_WAIT_LOOP;
   // Light sleep stops every task for the slice: only with nothing in flight, on a network that
   // is up and not changing, and never in the way of an update's confirmation or "Charge battery".
+  // A Bridge probe that is due soon (an unreachable Bridge) holds it too; a later one only
+  // shortens the slice, so the switch wakes in time for it (TIN-1792).
+  const bool hueDueSoon = in.hueDueInMs != 0 && in.hueDueInMs < kPowerMinSliceMs;
   if (in.lightSleepBuilt && !in.quietBoot && in.wifiUp && !in.wifiJoining && !in.consoleBusy && in.hueBits == 0 &&
-      !in.otaWaiting && !in.battEmpty) {
+      !hueDueSoon && !in.otaWaiting && !in.battEmpty) {
     o.wait = POWER_WAIT_SLEEP;
+    o.sliceMs = (in.hueDueInMs != 0 && in.hueDueInMs < kPowerSliceMs) ? in.hueDueInMs : kPowerSliceMs;
   }
   return o;
 }
+
+// ---------------------------------------------------------------- awake windows (TIN-1792)
+// After each slice the chip stays awake a while before the next one, so the tasks that the slice
+// froze catch up: the Wi-Fi driver hears a beacon, IDLE0 runs (task watchdog), a computer on USB
+// can see the port. How long depends on what woke it:
+// - the timer: kPowerAwakeMs, at least one beacon interval (102.4 ms) with room to spare, so a
+//   beacon is heard even if the Wi-Fi MAC never wakes the chip on its own;
+// - the Wi-Fi MAC: kPowerAwakeWifiMs, the driver's own active time after traffic in modem sleep
+//   (CONFIG_ESP_WIFI_SLP_DEFAULT_MIN_ACTIVE_TIME 50 ms, core 3.3.12 sdkconfig). It was 1.5 s, which
+//   capped light sleep at a few % if the MAC wakes the chip at every DTIM beacon;
+// - a touch: kPowerAwakeLongMs (a person is there; the screen wakes anyway);
+// - a refused sleep or another cause: kPowerAwakeWifiMs, then it tries again;
+// - and kPowerAwakeLongMs once every kPowerLongEveryMs whatever the cause (it was every 10th
+//   slice), for a computer plugged in while the screen is dark.
+enum PowerWake : uint8_t {
+  POWER_WAKE_TIMER = 0,
+  POWER_WAKE_TOUCH,
+  POWER_WAKE_WIFI,
+  POWER_WAKE_OTHER,
+  POWER_WAKE_REFUSED,  // esp_light_sleep_start() did not sleep
+};
+
+static const uint32_t kPowerAwakeMs = 200;
+static const uint32_t kPowerAwakeWifiMs = 50;
+static const uint32_t kPowerAwakeLongMs = 1500;  // battery.h's kBattHostWaitMs
+static const uint32_t kPowerLongEveryMs = 30000;
+
+struct PowerAwake {
+  uint32_t ms;
+  uint8_t win;  // PowerWin, defined below
+};
+
+// *lastLongMs: when the last long window began (0: never). Updated when this one is long.
+inline PowerAwake powerAwakeAfter(PowerWake wake, uint32_t nowMs, uint32_t *lastLongMs);
+
 
 // ---------------------------------------------------------------- debug readout (TIN-1792)
 // Why a loop pass, dark on battery, did not light-sleep: the first gate that held, in
@@ -135,6 +178,22 @@ static const char *const kPowerWhyCode[POWER_WHY_COUNT] = {
     "sl", "mo", "tc", "ub", "up", "nb", "qb", "wd", "jn", "cn", "hp", "hq",
     "hs", "hl", "hd", "ot", "be", "aw", "al", "ww", "wt", "wo", "rf", "lp"};
 
+inline PowerAwake powerAwakeAfter(PowerWake wake, uint32_t nowMs, uint32_t *lastLongMs) {
+  const bool due = *lastLongMs == 0 || nowMs - *lastLongMs >= kPowerLongEveryMs;
+  if (wake == POWER_WAKE_TOUCH || due) {
+    *lastLongMs = nowMs ? nowMs : 1;
+    return {kPowerAwakeLongMs, static_cast<uint8_t>(wake == POWER_WAKE_TOUCH ? POWER_WIN_TOUCH : POWER_WIN_EVERY)};
+  }
+  switch (wake) {
+    case POWER_WAKE_TIMER:
+      return {kPowerAwakeMs, POWER_WIN_SLICE};
+    case POWER_WAKE_WIFI:
+      return {kPowerAwakeWifiMs, POWER_WIN_WIFI};
+    default:
+      return {kPowerAwakeWifiMs, POWER_WIN_OTHER};
+  }
+}
+
 inline PowerWhy powerWhyWin(PowerWin w) {
   switch (w) {
     case POWER_WIN_SLICE:
@@ -167,6 +226,7 @@ inline PowerWhy powerWhy(const PowerIn &in, PowerWin win) {
   if (in.hueBits & POWER_HUE_QUEUED) return POWER_WHY_HUE_QUEUED;
   if (in.hueBits & POWER_HUE_SNAP) return POWER_WHY_HUE_SNAP;
   if (in.hueBits & POWER_HUE_LINK) return POWER_WHY_HUE_LINK;
+  if (in.hueDueInMs != 0 && in.hueDueInMs < kPowerMinSliceMs) return POWER_WHY_HUE_DUE;
   if (in.otaWaiting) return POWER_WHY_OTA_WAIT;
   if (in.battEmpty) return POWER_WHY_EMPTY;
   if (win != POWER_WIN_NONE) return powerWhyWin(win);
