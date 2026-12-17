@@ -88,12 +88,13 @@ inline int battHyst(int shown, int pct) {
 // INT, readReport() reads one report, waitMs(ms) waits, nowMs() is the clock.
 template <class IntLow, class ReadReport, class WaitMs, class NowMs>
 inline bool battTouchRelease(IntLow intLow, ReadReport readReport, WaitMs waitMs, NowMs nowMs,
-                             unsigned long maxMs, unsigned long liftMs, int *reads) {
-  const unsigned long t0 = nowMs();
+                             uint32_t maxMs, uint32_t liftMs, int *reads) {
+  // uint32_t: millis() is 32-bit on the board; the host tests run where unsigned long is 64-bit.
+  const uint32_t t0 = (uint32_t)nowMs();
   bool high = false;
-  unsigned long highSince = 0;
+  uint32_t highSince = 0;
   for (;;) {
-    const unsigned long now = nowMs();
+    const uint32_t now = (uint32_t)nowMs();
     if (!intLow()) {
       if (!high) {
         high = true;
@@ -118,8 +119,8 @@ inline bool battTouchRelease(IntLow intLow, ReadReport readReport, WaitMs waitMs
 
 // Running with the level at kBattEmptyPct or below: halt ("Charge battery") only when no USB host
 // (a computer) has been seen for goneMs. hostSeen: a host was seen at lastHostMs.
-inline bool battRunHalt(bool empty, bool hostSeen, unsigned long now, unsigned long lastHostMs,
-                        unsigned long goneMs) {
+// uint32_t, as millis() is on the board, so the difference wraps there and in the host tests alike.
+inline bool battRunHalt(bool empty, bool hostSeen, uint32_t now, uint32_t lastHostMs, uint32_t goneMs) {
   if (!empty) {
     return false;
   }

@@ -210,7 +210,7 @@ static void testTouchRelease() {
 }
 
 static void testRunHalt() {
-  const unsigned long gone = 2000;
+  const uint32_t gone = 2000;
   // Not empty: never.
   CHECK(!battRunHalt(false, false, 50000, 0, gone));
   // Empty, no host ever (battery only, or a charger, which sends no USB frames): halt.
@@ -222,7 +222,7 @@ static void testRunHalt() {
   // The computer gone for 2 s: halt.
   CHECK(battRunHalt(true, true, 52000, 50000, gone));
   // millis() wrap: unsigned differences still work.
-  CHECK(!battRunHalt(true, true, 100, 0xFFFFFF00UL, gone));
+  CHECK(!battRunHalt(true, true, 100, 0xFFFFFF00u, gone));
 }
 
 static void testWakeBack() {
