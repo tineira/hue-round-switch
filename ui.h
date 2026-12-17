@@ -2133,13 +2133,14 @@ inline bool uiDimPut(int pct) {
     return false;
   }
   pct = uiClampPct(pct);
-  // The same level again is skipped only when the light was already on: from off the PUT is
-  // what turns it on, even at the level the Bridge last had.
-  const bool wasOn = gDragSnap.lightKnown && gDragSnap.lightOn;
-  if (pct == gBriLastSent && wasOn) {
+  // The same level again is skipped only when the light was already on, and that is recent: from
+  // off the PUT is what turns it on, even at the level the Bridge last had, and a light turned off
+  // elsewhere since the last read gets the PUT too (TIN-1521).
+  const unsigned long age = gLightStateMs ? millis() - gLightStateMs : ~0UL;
+  if (hueDimSkipRepeat(pct, gBriLastSent, gDragSnap.lightKnown, gDragSnap.lightOn, age)) {
     return true;
   }
-  if (!hueJobArmDim(p->id, pct)) {
+  if (!hueJobArmDim(p->id, pct, false, gDragSnap.lightKnown, gDragSnap.lightOn)) {
     // Nothing was sent: put back what the face showed before the drag.
     uiFbRestore(gDragSnap);
     uiSyncFace();

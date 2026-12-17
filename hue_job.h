@@ -50,6 +50,8 @@ struct HueJob {
   char dimGroupRid[40];
   uint8_t dimLightCount;
   char dimLights[kMaxDimLights][40];
+  bool dimFaceKnown;  // what the face showed when the drag began: the fallback when the
+  bool dimFaceOn;     // group's state cannot be read (TIN-1521)
 };
 
 struct HueJobResult {
@@ -285,7 +287,8 @@ inline HueArmResult hueJobArmRecipe(const char *pageId, const char *event, bool 
 
 // off: a Fill dim released in the off zone (TIN-1518). Only on: false goes to the dimmer set; no
 // level, so the light comes back at the level it had.
-inline bool hueJobArmDim(const char *pageId, int pct, bool off = false) {
+inline bool hueJobArmDim(const char *pageId, int pct, bool off = false, bool faceKnown = false,
+                         bool faceOn = false) {
   if (WiFi.status() != WL_CONNECTED || !hueLinkUsable()) {
     return false;
   }
@@ -294,6 +297,8 @@ inline bool hueJobArmDim(const char *pageId, int pct, bool off = false) {
   job.kind = HUE_JOB_DIM;
   job.dimPct = pct;
   job.dimOff = off;
+  job.dimFaceKnown = faceKnown;
+  job.dimFaceOn = faceOn;
   if (off) {
     recipeCopyField(job.event, sizeof(job.event), "off");  // for the job log line
   }
@@ -429,10 +434,11 @@ inline bool hueJobRunDim(const HueJob &job) {
   const int pct = hueJobClampPct(job.dimPct);
   if (job.dimMode == PAGE_DIM_GROUP && job.dimGroupRid[0]) {
     // A brightness alone does not turn an off group on: read its state first, as the light
-    // set below does.
+    // set below does. No answer: the face the drag started from decides.
     bool groupOn = false;
     const bool got = hueGetLightState("grouped_light", job.dimGroupRid, &groupOn, nullptr);
-    return huePutDimming("grouped_light", job.dimGroupRid, pct, hueDimGroupTurnsOn(got, groupOn));
+    return huePutDimming("grouped_light", job.dimGroupRid, pct,
+                         hueDimGroupTurnsOn(got, groupOn, job.dimFaceKnown, job.dimFaceOn));
   }
   if (job.dimMode != PAGE_DIM_LIGHTS || job.dimLightCount == 0) {
     return false;

@@ -476,8 +476,20 @@ inline void hueDimPayload(char *out, size_t outSz, int pct, bool turnOn) {
 
 // Whether a dim sent to a grouped_light must also turn it on. A group reads on while any of
 // its lights is on, and then the dim must leave the off ones off. If the state could not be
-// read, nothing is turned on.
-inline bool hueDimGroupTurnsOn(bool stateRead, bool groupOn) { return stateRead && !groupOn; }
+// read, the face decides (TIN-1521): it showed the page off, so the dim turns it on, as it would
+// after a read; it showed on, or nothing known, so nothing is turned on.
+inline bool hueDimGroupTurnsOn(bool stateRead, bool groupOn, bool faceKnown = false, bool faceOn = false) {
+  return stateRead ? !groupOn : (faceKnown && !faceOn);
+}
+
+// A dim released at the level last sent is skipped only when the light was on and that on state
+// is recent (read or set within freshMs): a group turned off elsewhere since then is turned back
+// on by the drag, not skipped (TIN-1521). stateAgeMs: how old the on state is; known: there is one.
+static const unsigned long kDimSameFreshMs = 5000;
+inline bool hueDimSkipRepeat(int pct, int lastSent, bool known, bool on, unsigned long stateAgeMs,
+                             unsigned long freshMs = kDimSameFreshMs) {
+  return pct == lastSent && known && on && stateAgeMs < freshMs;
+}
 
 // Rid whose paired rtype matches (e.g. grouped_light in services[]).
 inline bool jsonFindRidByRtype(const char *json, const char *rtype, char *out, size_t outSz) {
