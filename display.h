@@ -510,38 +510,11 @@ inline void dispTextDraw(const DispFont &f, const char *s, int16_t x, int16_t ba
   uint16_t *fb = gCanvas->getFramebuffer();
   const int16_t yLo = gDispTextY0 < 0 ? 0 : gDispTextY0;
   const int16_t yHi = gDispTextY1 >= kScreenH ? (int16_t)(kScreenH - 1) : gDispTextY1;
-  int16_t pen = x;
-  for (const uint8_t *p = reinterpret_cast<const uint8_t *>(s); *p; p++) {
-    const DispGlyph *g = fontGlyph(f, *p);
-    if (!g) {
-      continue;
-    }
-    const int16_t gx = (int16_t)(pen + g->dx);
-    const int16_t gy = (int16_t)(baseline + g->dy);
-    pen = (int16_t)(pen + g->adv);
-    if (!g->w || gx >= kScreenW || gx + g->w <= 0 || gy > yHi || gy + g->h <= yLo) {
-      continue;
-    }
-    const uint8_t *bits = f.bits + g->off;
-    const int16_t c0 = gx < 0 ? (int16_t)-gx : 0;
-    const int16_t c1 = gx + g->w > kScreenW ? (int16_t)(kScreenW - gx) : (int16_t)g->w;
-    const int16_t r0 = gy < yLo ? (int16_t)(yLo - gy) : 0;
-    const int16_t r1 = gy + g->h - 1 > yHi ? (int16_t)(yHi - gy + 1) : (int16_t)g->h;
-    for (int16_t r = r0; r < r1; r++) {
-      const int16_t y = (int16_t)(gy + r);
-      uint32_t i = (uint32_t)r * g->w + c0;
-      const uint16_t *row = fb + y * kScreenW;
-      for (int16_t c = c0; c < c1; c++, i++) {
-        const uint8_t a = (bits[i >> 1] >> ((i & 1) ? 0 : 4)) & 0x0F;
-        if (!a) {
-          continue;
-        }
-        const int16_t px = (int16_t)(gx + c);
-        const uint16_t out = a == 15 ? color : fontBlend565(color, row[px], kFontAlpha32[a]);
-        gCanvas->writePixelPreclipped(px, y, out);
-      }
-    }
-  }
+  // The walk and the clipping are font.h's (host-tested); this blends each pixel into the canvas.
+  fontDraw(f, s, x, baseline, 0, (int16_t)(kScreenW - 1), yLo, yHi, [&](int16_t px, int16_t y, uint8_t a) {
+    const uint16_t out = a == 15 ? color : fontBlend565(color, fb[y * kScreenW + px], kFontAlpha32[a]);
+    gCanvas->writePixelPreclipped(px, y, out);
+  });
 }
 
 // s is already in font bytes. Centred on x = kScreenCx by its ink, on cy by its capitals.
@@ -549,9 +522,7 @@ inline void displayTextCenterCp437(const char *s, int16_t cy, const DispFont &f,
   if (!gDisplayOk || !gCanvas || !s) {
     return;
   }
-  int16_t l = 0, r = 0;
-  fontMeasure(f, s, &l, &r);
-  dispTextDraw(f, s, (int16_t)(kScreenCx - (l + r) / 2), fontBaseline(f, cy), color);
+  dispTextDraw(f, s, fontCenterX(f, s, kScreenCx), fontBaseline(f, cy), color);
 }
 
 inline void displayTextCenter(const char *s, int16_t cy, const DispFont &f, uint16_t color) {

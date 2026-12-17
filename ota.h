@@ -526,12 +526,11 @@ inline void otaPaintScreen() {
   gOtaShownPhase = ph;
   if (ph == OTA_UI_FAILED) {
     dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, t->error);
-    displayTextCenter("Update failed", 120, kFontStatus, t->ink);
+    uiDrawStatusLines(ST_UPDATE_FAILED, "");
     gOtaShownPct = -1;
     return;
   }
-  displayTextCenter(ph == OTA_UI_RESTARTING ? "Restarting" : "Updating", 108, kFontStatusLarge, t->ink);
-  displayTextCenter(gOtaUiVersion, 138, kFontStatus, t->mute);
+  uiDrawStatusLines(ph == OTA_UI_RESTARTING ? ST_RESTARTING : ST_UPDATING, gOtaUiVersion);
   const int pct = ph == OTA_UI_RESTARTING ? 100 : gOtaUiPct.load();
   otaPaintRing(-1, pct);
   gOtaShownPct = pct;

@@ -91,6 +91,49 @@ inline int16_t fontMeasure(const DispFont &f, const char *s, int16_t *left = nul
   return (int16_t)(r - l);
 }
 
+// x of the pen that centres s's ink on cx.
+inline int16_t fontCenterX(const DispFont &f, const char *s, int16_t cx) {
+  int16_t l = 0, r = 0;
+  fontMeasure(f, s, &l, &r);
+  return (int16_t)(cx - (l + r) / 2);
+}
+
+// Walks every inked pixel of s (font bytes) drawn with the pen at x and the baseline at
+// `baseline`, clipped to columns xLo..xHi and rows yLo..yHi (inclusive): plot(px, py, a) with the
+// 4-bit alpha a (1..15). Glyphs wholly outside are skipped; glyphs across an edge are cut there.
+// display.h blends with it; the host tests render into a plain array (TIN-1516).
+template <class Plot>
+inline void fontDraw(const DispFont &f, const char *s, int16_t x, int16_t baseline, int16_t xLo, int16_t xHi,
+                     int16_t yLo, int16_t yHi, Plot plot) {
+  int16_t pen = x;
+  for (const uint8_t *p = reinterpret_cast<const uint8_t *>(s ? s : ""); *p; p++) {
+    const DispGlyph *g = fontGlyph(f, *p);
+    if (!g) {
+      continue;
+    }
+    const int16_t gx = (int16_t)(pen + g->dx);
+    const int16_t gy = (int16_t)(baseline + g->dy);
+    pen = (int16_t)(pen + g->adv);
+    if (!g->w || gx > xHi || gx + g->w <= xLo || gy > yHi || gy + g->h <= yLo) {
+      continue;
+    }
+    const uint8_t *bits = f.bits + g->off;
+    const int16_t c0 = gx < xLo ? (int16_t)(xLo - gx) : 0;
+    const int16_t c1 = gx + g->w - 1 > xHi ? (int16_t)(xHi - gx + 1) : (int16_t)g->w;
+    const int16_t r0 = gy < yLo ? (int16_t)(yLo - gy) : 0;
+    const int16_t r1 = gy + g->h - 1 > yHi ? (int16_t)(yHi - gy + 1) : (int16_t)g->h;
+    for (int16_t r = r0; r < r1; r++) {
+      uint32_t i = (uint32_t)r * g->w + c0;
+      for (int16_t c = c0; c < c1; c++, i++) {
+        const uint8_t a = (bits[i >> 1] >> ((i & 1) ? 0 : 4)) & 0x0F;
+        if (a) {
+          plot((int16_t)(gx + c), (int16_t)(gy + r), a);
+        }
+      }
+    }
+  }
+}
+
 // What a cut name ends with. Today's rule (one '.') kept: names the console clips end the same
 // way (circleFoldClip). Figtree has U+2026, but neither ASCII nor the circle set does.
 static const char kFontEllipsis[] = ".";
