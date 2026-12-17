@@ -204,7 +204,7 @@ inline esp_sleep_wakeup_cause_t powerLightSleep(uint64_t us, bool touchWake, boo
 // The touch INT while the loop blocks in POWER_WAIT_SLEEP: low-level type (the GPIO wake source
 // needs a level), so the handler masks the pin at once and wakes the loop; the loop restores the
 // falling edge and keeps the pin masked until the next wait.
-inline void IRAM_ATTR powerPmTouchIsr() {
+static void IRAM_ATTR powerPmTouchIsr() {
   gpio_ll_intr_disable(&GPIO, static_cast<uint32_t>(kPinTouchInt));
   BaseType_t woken = pdFALSE;
   if (gPmLoopTask) {
@@ -216,7 +216,7 @@ inline void IRAM_ATTR powerPmTouchIsr() {
 }
 
 #if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
-inline esp_err_t IRAM_ATTR powerPmSleepExit(int64_t sleptUs, void * /*arg*/) {
+static esp_err_t IRAM_ATTR powerPmSleepExit(int64_t sleptUs, void * /*arg*/) {
   if (sleptUs <= 0) {
     return ESP_OK;  // the IDF did not sleep this time (too short, or refused)
   }
