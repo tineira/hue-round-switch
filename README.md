@@ -47,6 +47,18 @@ Display library: `GFX Library for Arduino` 1.6.8, pinned in `sketch.yaml` (ardui
 
 On the Round Display v1.1, the backlight slide switch (`D6`) must be **ON**. The XIAO's USB-C points away from the circle.
 
+## Power
+
+The Round runs on USB-C or on a **3.7 V single-cell LiPo** plugged into the Round Display's battery connector (JST 1.25). On the wall the battery is the main power; charge it over USB-C now and then.
+
+- **Check the polarity before you plug the battery in.** Match the battery's red and black wires to the **+** and **−** marks next to the connector on the board. Battery plugs are not wired the same way by every seller.
+- The Round Display's **power switch** connects the battery to the XIAO. OFF: the switch runs only on USB, and the battery is not used.
+- The Round Display charges the battery from USB-C by itself (its own charge chip, a few tens of mA). The firmware cannot see or change charging; on USB the level reads full.
+- The firmware reads the battery level on `D0`. On v1.1 that pin is connected only while the **backlight slide switch** (`D6`) is **ON**, which is required anyway.
+- At 20% and below a small battery shows above the page name, red at 10%. At 3% (on battery or a charger; not with a computer connected) the screen shows *Charge battery* and the switch goes to sleep with the screen dark. A touch shows the message again. Every minute it checks the battery: back at 8% or more (on USB), it starts again by itself, within about a minute.
+- **Low battery and you want to set it up or flash it? Plug it into your computer and touch the screen.** With a computer connected (a USB host; a plain charger or power bank does not count) the switch runs normally at any level, since USB powers it and charges the battery: it starts normally instead of stopping at *Charge battery*, and while it runs it does not stop. While it sleeps in *Charge battery*, nothing can wake it when USB is plugged in, so touch the screen: it shows *Charge battery*, sees the computer and restarts normally (with no touch, the check every minute does the same). Unplugged with the battery at 3% or less, it shows *Charge battery* and sleeps after about 2 s. Asleep, the USB port does not answer (`arduino-cli upload` fails on Windows with "Could not open COM4 ... A device attached to the system is not functioning", and Setup cannot reach it). Fallbacks: slide the Round Display's **power switch** OFF with USB-C plugged in (at the next wake the pin reads no battery, under 1000 mV, so it restarts and runs on USB), or hold **BOOT** while you tap **RESET**.
+- The level comes from the cell voltage on a curve measured in a full discharge at the switch's own draw (`kBattCurve` in `battery_level.h`; measure it again when the draw changes). The pin reads about half the cell (the Round's 470K + 470K divider); `kBattPinPerCell` holds the measured ratio. To recalibrate: flash a debug build (`SERIAL_DEBUG` 1), run the switch on battery, read the pin mV on Ready (or in the log, `battery: pin ... mV`), measure the cell with a multimeter right after you disconnect it, and set `kBattPinPerCell` to pin mV divided by cell mV (for example 1995 / 4020 = 0.4963).
+
 `config.h` is not committed.
 
 ## Release
@@ -70,7 +82,7 @@ Without the secret, a fork's run still builds the image, checks the credits and 
 
 ## Safety
 
-The Round is a low-voltage build: it runs on USB-C only. Never connect any of its pins to anything that is or was on mains. Soldering and USB power can still cause burns or damage. Status: built by the maintainer, one installation. The design and firmware are provided as is, without warranty, as the license says. Read the [Safety notice](https://hue.tineira.com/safety) before you build.
+The Round is a low-voltage build: it runs on USB-C or a 3.7 V single-cell LiPo. A LiPo can swell, burn or catch fire if it is punctured, short-circuited, plugged in the wrong way round or charged when damaged: check the polarity against the board's + and − marks, use a cell with a protection circuit, and do not use a swollen or damaged cell. Never connect any of its pins to anything that is or was on mains. Soldering and USB power can still cause burns or damage. Status: built by the maintainer, one installation. The design and firmware are provided as is, without warranty, as the license says. Read the [Safety notice](https://hue.tineira.com/safety) before you build.
 
 ## Contributing
 

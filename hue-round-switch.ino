@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.11.0"
+#define FIRMWARE_VERSION "0.12.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -19,6 +19,7 @@ String gHueAppKey;
 #include "ui.h"
 #include "console.h"
 #include "usb_setup.h"
+#include "battery.h"
 
 // The core would confirm a freshly updated image at startup; this firmware confirms it after
 // its first successful console poll instead (ota.h), so a new image that cannot get that far
@@ -77,6 +78,8 @@ void setup() {
   LOGLN("hue-round-switch");
   LOG("firmware %s\n", FIRMWARE_VERSION);
   crumbBoot();
+  // The battery before Wi-Fi: the first reading has no radio load (battery.h).
+  battBegin();
   // Before the display: a chip restart after 60 min without a network keeps the screen dark.
   wifiNetEarly();
 
@@ -99,6 +102,16 @@ void setup() {
     uiQuietBegin();
   }
   touchBegin();
+  // Started with an empty battery: "Charge battery" (dark after a quiet boot), then sleep. Before
+  // the tasks and Wi-Fi start; never returns unless the battery is back (then it restarts). With a
+  // computer on USB (it may take a moment to show up) the switch starts normally.
+  if (battEmpty()) {
+    if (battHostWait(kBattHostWaitMs)) {
+      LOG("battery: empty (%d%%), USB host: start normally\n", gBattShownPct);
+    } else {
+      battEmptyHalt(!gWifiQuietBoot);
+    }
+  }
   hueJobBegin();
   consoleJobBegin();
   usbPoll();
@@ -235,6 +248,59 @@ static void applyScreen(unsigned long now) {
   uiSet(want);
 }
 
+// The battery: a reading every 30 s, the Ready sign repainted when what it shows changes, and
+// the "Charge battery" stop (battery.h).
+static int gBattSignShown = -1;
+static bool gBattHostSeen = false;
+static unsigned long gBattHostMs = 0;
+static bool gBattHostKept = false;  // empty, kept running for a USB host (logged once)
+
+static void batteryTick(unsigned long now) {
+  const bool touching = gTouchDown || gTouchPend || gDimDragging || touchIrqPressed();
+  const bool radioBusy = consoleJobBusy() || !hueJobUserIdle();
+  battTick(now, touching, radioBusy);
+  if (battHostPresent()) {
+    gBattHostSeen = true;
+    gBattHostMs = now;
+  }
+  const bool empty = battEmpty();
+  if (empty && !gBattHostKept && gBattHostSeen && now - gBattHostMs < kBattHostGoneMs) {
+    gBattHostKept = true;
+    LOG("battery: empty (%d%%), USB host: keep running\n", gBattShownPct);
+  }
+  if (!empty) {
+    gBattHostKept = false;
+  }
+  if (battRunHalt(empty, gBattHostSeen, now, gBattHostMs, kBattHostGoneMs) && gUi != UI_UPDATING) {
+    if (gBattHostKept) {
+      LOGLN("battery: USB host gone: Charge battery");
+    }
+    // Shown only if the screen is awake; asleep, it stays dark until a touch.
+    gestureDrop();
+    battEmptyHalt(!gScreenIdle && !gScreenQuiet);
+  }
+  const int key = battSignKey(gBattShownPct, kBattSignInner);
+#if SERIAL_DEBUG
+  // Debug builds: the readout on Ready changes with each reading, so repaint for it too.
+  static int dbgShown = -1;
+  const int dbg = uiBattDbgKey();
+  if (dbg != dbgShown && !touching) {
+    dbgShown = dbg;
+    if ((gUi == UI_READY || gUi == UI_EMPTY) && !gScreenIdle) {
+      gNeedFullPaint = true;
+    }
+  }
+#endif
+  if (key == gBattSignShown || touching) {
+    return;
+  }
+  gBattSignShown = key;
+  LOG("battery sign %s\n", key < 0 ? "hidden" : (battSignWarn(key) ? "error" : "ink"));
+  if ((gUi == UI_READY || gUi == UI_EMPTY) && !gScreenIdle) {
+    gNeedFullPaint = true;
+  }
+}
+
 static void tokenMarkTick() {
   const bool rejected = gConsoleAuthRejected;
   if (rejected == gTokenMarkShown) {
@@ -283,6 +349,7 @@ void loop() {
   uiQuietTick(now);
   CRUMB(CRUMB_TOKEN);
   tokenMarkTick();
+  batteryTick(now);
   CRUMB(CRUMB_TOUCH);
   if (gUi == UI_READY || gUi == UI_EMPTY) {
     uiPollTouch(now);
