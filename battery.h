@@ -10,7 +10,6 @@
 #include "log.h"
 #include "touch.h"
 #include "ui.h"
-#include "usb_setup.h"
 
 // Battery (TIN-1771): the level on D0, the Ready sign (drawn by ui.h from gBattShownPct) and the
 // "Charge battery" stop.
@@ -25,9 +24,10 @@
 // wake with the battery back at kBattBackPct or more restarts the switch; a touch otherwise
 // shows the screen again, a timer wake goes straight back to sleep.
 //
-// With a USB host connected (a computer; a charger sends no USB frames and does not count) it does
-// not sleep: it answers Setup, uploads reach it, a touch shows the screen again, the battery is
-// read every kBattPeriodMs, and settings written over USB restart it (battStayOnHost).
+// A USB host (a computer; a charger or power bank sends no USB frames and does not count) powers
+// the board and charges the cell, so with one connected the switch runs normally at any level
+// (Tomas, 2026-12-17): the boot does not stop, the running switch does not stop, and the halt
+// restarts into normal mode when it sees one after a wake.
 
 static const int kPinBatt = D0;
 static const int kBattSamples = 20;                    // averaged per reading (Seeed's example)
@@ -37,10 +37,9 @@ static const unsigned long kBattLogMs = 60000;
 static const unsigned long kBattScreenMs = 5000;
 static const unsigned long kBattLiftWaitMs = 2000;     // before sleep, for the finger to leave
 static const unsigned long kBattIntHighMs = 30;        // INT high this long: released (kTouchLiftMs)
-// A USB host (a computer, not a charger: it sends USB frames) keeps the halt awake.
-static const unsigned long kBattHostWaitMs = 1500;     // after a wake, for the host to see the port
-static const unsigned long kBattHostGoneMs = 2000;     // no host this long: sleep
-static const unsigned long kBattHostQuietMs = 5000;    // settings written, then this quiet: restart
+// A USB host (a computer, not a charger: it sends USB frames) means normal running.
+static const unsigned long kBattHostWaitMs = 1500;     // at boot and after a wake, for the host to see the port
+static const unsigned long kBattHostGoneMs = 2000;     // running empty: no host this long, then halt
 static const uint64_t kBattWakeUs = 5ULL * 60ULL * 1000000ULL;
 
 inline bool gBattHave = false;
@@ -109,7 +108,7 @@ inline bool battBackUp() {
   return pct < 0 || pct >= kBattBackPct;
 }
 
-// Shows "Charge battery" for kBattScreenMs, answering USB meanwhile.
+// Shows "Charge battery" for kBattScreenMs.
 inline void battShowEmpty() {
   if (!gDisplayOk) {
     return;
@@ -123,82 +122,23 @@ inline void battShowEmpty() {
   const unsigned long t0 = millis();
   while (millis() - t0 < kBattScreenMs) {
     dispCommit();  // also switches the backlight on once the frame is out
-    usbPoll();
     delay(20);
   }
 }
 
-// A USB host within waitMs (it may take a moment to see the port after a wake).
+inline bool battHostPresent() { return HWCDC::isPlugged(); }
+
+// A USB host within waitMs (after power-on or a wake the host takes a moment to see the port).
 inline bool battHostWait(unsigned long waitMs) {
   const unsigned long t0 = millis();
   for (;;) {
-    if (HWCDC::isPlugged()) {
+    if (battHostPresent()) {
       return true;
     }
     if (millis() - t0 >= waitMs) {
       return false;
     }
-    usbPoll();
     delay(20);
-  }
-}
-
-// Awake while a USB host is connected; returns when it has gone (then the caller sleeps). Never
-// returns if the battery comes back or settings were written: it restarts.
-inline void battStayOnHost() {
-  LOGLN("battery: USB host: stay awake");
-  const uint32_t writes0 = gUsbWrites;
-  unsigned long lastSeen = millis();
-  unsigned long lastRead = lastSeen;
-  // battShowEmpty has just shown the screen its 5 s (or it is dark): dark from here, until a touch.
-  unsigned long screenOn = lastSeen - kBattScreenMs;
-  for (;;) {
-    const unsigned long now = millis();
-    usbPoll();
-    if (HWCDC::isPlugged()) {
-      lastSeen = now;
-    }
-    if (gDisplayOk) {
-      if (gScreenIdle && touchIrqPressed()) {
-        LOGLN("battery: touch while on USB: Charge battery");
-        displayWakePanel();
-        gScreenIdle = false;
-        uiPaintBatteryEmpty();
-        screenOn = now;
-      }
-      if (!gScreenIdle) {
-        if (now - screenOn >= kBattScreenMs) {
-          displayIdlePanel();
-          gScreenIdle = true;
-        } else {
-          dispCommit();
-        }
-      }
-    }
-    if (touchIrqPressed()) {
-      touchDiscardReport();  // keep INT free for the next touch, and for the touch wake later
-    }
-    if (now - lastRead >= kBattPeriodMs) {
-      lastRead = now;
-      if (battBackUp()) {
-        LOGLN("battery: back up on USB, restart");
-        delay(50);
-        esp_restart();
-      }
-    }
-    const BattHostStep step =
-        battHostStep(now, lastSeen, kBattHostGoneMs, gUsbWrites != writes0, usbWifiBusy(), gUsbRxMs, kBattHostQuietMs);
-    if (step == BATT_HOST_RESTART) {
-      LOGLN("battery: settings written over USB, restart");
-      delay(100);  // let the last reply leave
-      esp_restart();
-    }
-    if (step == BATT_HOST_SLEEP) {
-      LOGLN("battery: USB host gone: sleep");
-      WiFi.mode(WIFI_OFF);  // an Improv scan or join may have started it
-      return;
-    }
-    delay(10);
   }
 }
 
@@ -213,9 +153,11 @@ inline void battEmptyHalt(bool show) {
     if (show) {
       battShowEmpty();
     }
-    // A computer on USB: stay awake for it (Setup, uploads) until it goes away.
+    // A computer on USB: it powers the board and charges the cell, so start normally.
     if (battHostWait(kBattHostWaitMs)) {
-      battStayOnHost();
+      LOGLN("battery: USB host: restart into normal mode");
+      delay(50);
+      esp_restart();
     }
     displayIdlePanel();
     gScreenIdle = true;

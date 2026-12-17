@@ -103,9 +103,14 @@ void setup() {
   }
   touchBegin();
   // Started with an empty battery: "Charge battery" (dark after a quiet boot), then sleep. Before
-  // the tasks and Wi-Fi start; never returns unless the battery is back (then it restarts).
+  // the tasks and Wi-Fi start; never returns unless the battery is back (then it restarts). With a
+  // computer on USB (it may take a moment to show up) the switch starts normally.
   if (battEmpty()) {
-    battEmptyHalt(!gWifiQuietBoot);
+    if (battHostWait(kBattHostWaitMs)) {
+      LOG("battery: empty (%d%%), USB host: start normally\n", gBattShownPct);
+    } else {
+      battEmptyHalt(!gWifiQuietBoot);
+    }
   }
   hueJobBegin();
   consoleJobBegin();
@@ -246,12 +251,30 @@ static void applyScreen(unsigned long now) {
 // The battery: a reading every 30 s, the Ready sign repainted when what it shows changes, and
 // the "Charge battery" stop (battery.h).
 static int gBattSignShown = -1;
+static bool gBattHostSeen = false;
+static unsigned long gBattHostMs = 0;
+static bool gBattHostKept = false;  // empty, kept running for a USB host (logged once)
 
 static void batteryTick(unsigned long now) {
   const bool touching = gTouchDown || gTouchPend || gDimDragging || touchIrqPressed();
   const bool radioBusy = consoleJobBusy() || !hueJobUserIdle();
   battTick(now, touching, radioBusy);
-  if (battEmpty() && gUi != UI_UPDATING) {
+  if (battHostPresent()) {
+    gBattHostSeen = true;
+    gBattHostMs = now;
+  }
+  const bool empty = battEmpty();
+  if (empty && !gBattHostKept && gBattHostSeen && now - gBattHostMs < kBattHostGoneMs) {
+    gBattHostKept = true;
+    LOG("battery: empty (%d%%), USB host: keep running\n", gBattShownPct);
+  }
+  if (!empty) {
+    gBattHostKept = false;
+  }
+  if (battRunHalt(empty, gBattHostSeen, now, gBattHostMs, kBattHostGoneMs) && gUi != UI_UPDATING) {
+    if (gBattHostKept) {
+      LOGLN("battery: USB host gone: Charge battery");
+    }
     // Shown only if the screen is awake; asleep, it stays dark until a touch.
     gestureDrop();
     battEmptyHalt(!gScreenIdle && !gScreenQuiet);
