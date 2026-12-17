@@ -331,15 +331,16 @@ static void powerLoopTick(unsigned long now) {
   in.battEmpty = battEmpty();
   in.lightSleepBuilt = POWER_LIGHT_SLEEP != 0;
   in.modemOnly = POWER_MODEM_ONLY != 0;
-  bool slept = false;
-  (void)powerTick(in, now, gBattPct, gBattDbgMv, &slept);
+  (void)powerTick(in, now, gBattPct, gBattDbgMv);
+#if POWER_LIGHT_SLEEP
   // The Hue worker waits on a FreeRTOS timeout. Core 3.3.12 has no tickless idle, so nothing
-  // steps the tick count over a slice and that wait can run late (millis() is esp_timer, which
-  // the sleep code corrects). After a slice the loop wakes the worker when the probe it waits for
-  // is due; otherwise it is not woken.
-  if (slept && hueJobDueInMs() == 1) {
+  // steps the tick count over a slice and that wait runs late (millis() is esp_timer, which the
+  // sleep code corrects). So the loop wakes the worker whenever the probe it waits for is due and
+  // it is not inside a pass, slice or no slice. The product image never sleeps: not needed there.
+  if (gWifiWasUp && hueJobDueInMs() == 1 && !(hueJobBusyBits() & POWER_HUE_PASS)) {
     hueJobNotify();
   }
+#endif
 }
 
 static void tokenMarkTick() {

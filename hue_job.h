@@ -1049,14 +1049,6 @@ inline void hueWorkerPass() {
   }
 }
 
-// Light sleep builds: idle at READY, the worker waits up to a minute (below). Other builds keep the
-// 5 s of 0.13.0, so the product image does not change with this light sleep work.
-#if defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP
-static const uint32_t kHueWorkerIdleWaitMs = 60000;
-#else
-static const uint32_t kHueWorkerIdleWaitMs = 5000;
-#endif
-
 inline uint32_t hueWorkerWaitMs() {
   // Wi-Fi down: nothing to do until the loop notifies the Wi-Fi up edge.
   if (gWifiStaForgotten || WiFi.status() != WL_CONNECTED) {
@@ -1069,14 +1061,19 @@ inline uint32_t hueWorkerWaitMs() {
     }
     return left > 1000 ? 1000 : static_cast<uint32_t>(left);
   }
-  // READY: nothing is due but closing an idle connection. Every job, a Wi-Fi up edge, HUEPAIR and
-  // HUECLR notify the task, so it waits for that or the close, up to kHueWorkerIdleWaitMs
+#if defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP
+  // Light sleep builds, READY: nothing is due but closing an idle connection. Every job, a Wi-Fi
+  // up edge, HUEPAIR and HUECLR notify the task, so it waits for that or the close, up to a minute
   // (TIN-1792: fewer passes, so fewer moments when a light sleep slice has to wait).
+  static const unsigned long kIdleWaitMs = 60000;
   const unsigned long close = hueConnIdleLeftMs();
-  if (close == 0 || close > kHueWorkerIdleWaitMs) {
-    return kHueWorkerIdleWaitMs;
+  if (close == 0 || close > kIdleWaitMs) {
+    return kIdleWaitMs;
   }
   return static_cast<uint32_t>(close);
+#else
+  return 5000;  // the product image: as in 0.13.0
+#endif
 }
 
 // Any task: what keeps the worker busy (power_policy.h POWER_HUE_*), 0 when it has nothing to do

@@ -108,11 +108,16 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 // voltage from kBattPinPerCell, the level before hysteresis) at the top of the circle on Ready,
 // above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
 static const int16_t kBattDbgY = 50;
+// TIN-1792: light sleep builds put the two reasons on a second line above it. One line did not
+// fit: "100% w12 s99 u10080 ww88 aw11" measures 190 px in kFontSceneClassic, over the Fill text
+// budget at y 50 (160 px). Apart: "100% w99 s100 u10080" is 134 px (budget 160), "wo50 al49" 97 px
+// (budget 131 px at y 34; 167 px on the classic face).
+static const int16_t kBattDbgWhyY = 34;
 // TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test). Light sleep
-// builds show "87% w0 s93 u121 aw4 ww2" instead: level, drops, % of the dark time on battery spent
-// in light sleep, minutes since boot, then the two reasons that kept the switch awake most while
-// dark, with their % of that time (TIN-1792; codes in power_policy.h PowerWhy). The shares count
-// from the moment the switch went on battery and are refreshed once a minute.
+// builds show "87% w0 s93 u121" instead: level, drops, % of the dark time on battery spent in
+// light sleep, minutes since boot; and above it "aw4 ww2": the two reasons that kept the switch
+// awake most while dark, with their % of that time (TIN-1792; codes in power_policy.h PowerWhy).
+// The shares count from the moment the switch went on battery and are refreshed once a minute.
 #if defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP
 inline int uiBattDbgKey() {
   if (gBattDbgMv < 0) {
@@ -128,11 +133,15 @@ inline int uiBattDbgKey() {
   return (int)(h & 0x7fffffffu);
 }
 inline void uiBattDbgText(char *buf, size_t n) {
-  int len = snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct,
-                     millis() / 60000UL);
-  for (int i = 0; i < 2 && len > 0 && (size_t)len < n; i++) {
+  snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
+}
+inline void uiBattDbgWhyText(char *buf, size_t n) {
+  buf[0] = 0;
+  int len = 0;
+  for (int i = 0; i < 2 && len >= 0 && (size_t)len < n; i++) {
     if (gPowerDbgTopWhy[i] < POWER_WHY_COUNT) {
-      len += snprintf(buf + len, n - len, " %s%d", kPowerWhyCode[gPowerDbgTopWhy[i]], gPowerDbgTopPct[i]);
+      len += snprintf(buf + len, n - len, "%s%s%d", len ? " " : "", kPowerWhyCode[gPowerDbgTopWhy[i]],
+                      gPowerDbgTopPct[i]);
     }
   }
 }
@@ -148,6 +157,10 @@ inline void uiBattDbgText(char *buf, size_t n) {
     snprintf(buf, n, "%dmV %d.%02dV %d%% w%d", gBattDbgMv, cell / 100, cell % 100, gBattDbgPct,
              gPowerDbgWifiDrops);
   }
+}
+inline void uiBattDbgWhyText(char *buf, size_t n) {
+  (void)n;
+  buf[0] = 0;
 }
 #endif
 #endif
@@ -1125,7 +1138,9 @@ static const UiFillElem kFillElemDots = {
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
 static const UiFillElem kFillElemBatt = {kBattSignY - kBattChipH / 2 - 1, kBattSignY + kBattChipH / 2 + 1};
 #if SERIAL_DEBUG
-static const UiFillElem kFillElemBattDbg = uiFillTextElem(kFontSceneClassic, kBattDbgY);
+// Both readout lines: from the top of the reasons line to the bottom of the main one.
+static const UiFillElem kFillElemBattDbg = {uiFillTextElem(kFontSceneClassic, kBattDbgWhyY).y0,
+                                            uiFillTextElem(kFontSceneClassic, kBattDbgY).y1};
 #endif
 
 // A battery outline centred on (cx, cy): body w x h with a stroke-wide outline, a nub on the right
@@ -1325,6 +1340,10 @@ inline void uiFillDraw() {
     char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     uiFillText(buf, kBattDbgY, kFontSceneClassic, t->mute, t->ink, w, 1);
+    uiBattDbgWhyText(buf, sizeof(buf));
+    if (buf[0]) {
+      uiFillText(buf, kBattDbgWhyY, kFontSceneClassic, t->mute, t->ink, w, 1);
+    }
   }
 #endif
 }
@@ -1603,6 +1622,10 @@ inline void uiDrawReadyFace() {
     char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
+    uiBattDbgWhyText(buf, sizeof(buf));
+    if (buf[0]) {
+      displayTextCenter(buf, kBattDbgWhyY, kFontSceneClassic, uiSceneCol(t));
+    }
   }
 #endif
 
