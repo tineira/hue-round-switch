@@ -135,7 +135,7 @@ try {
     $mine = '__NAME__'
     $suffix = '-__SKETCH__'
     $workRoot = '__WORK__'
-    $objRoot = 'D:\hue-build\obj'
+    $objRoot = '__OBJ__'
     $bare = '__REPO__'
     $used = @{}
     foreach ($d in Get-ChildItem -LiteralPath $workRoot -Directory -ErrorAction SilentlyContinue) {
@@ -166,7 +166,7 @@ try {
     Write-Host "remote-build: pruned $pruned old build(s); $($order.Count - $pruned) kept"
 } catch { Write-Host "remote-build: prune skipped: $($_.Exception.Message)" }
 '@
-    $pruneCmd = $pruneTemplate.Replace('__NAME__', $name.Replace("'", "''")).Replace('__SKETCH__', $sketch).Replace('__WORK__', $RemoteWork).Replace('__REPO__', ($RemoteRepo -replace '/', '\'))
+    $pruneCmd = $pruneTemplate.Replace('__NAME__', $name.Replace("'", "''")).Replace('__SKETCH__', $sketch).Replace('__WORK__', $RemoteWork).Replace('__OBJ__', (Join-Path (Split-Path -Parent $RemoteWork) 'obj')).Replace('__REPO__', ($RemoteRepo -replace '/', '\'))
 
     # Runs the build on one host. Returns the remote exit code (3: the slot did not get free in time) and the
     # remote work folder.
