@@ -329,6 +329,7 @@ static void powerLoopTick(unsigned long now) {
   in.hueBusy = !hueJobUserIdle();
   in.battEmpty = battEmpty();
   in.lightSleepBuilt = POWER_LIGHT_SLEEP != 0;
+  in.modemOnly = POWER_MODEM_ONLY != 0;
   const PowerOut o = powerTick(in, now, gBattPct, gBattDbgMv);
   if (o.wait == POWER_WAIT_SLEEP) {
     hueJobNotify();  // its timeouts did not run while the chip slept

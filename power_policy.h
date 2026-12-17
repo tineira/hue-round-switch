@@ -32,6 +32,7 @@ struct PowerIn {
   bool hueBusy;          // a Hue command in flight or queued
   bool battEmpty;        // "Charge battery" comes next
   bool lightSleepBuilt;  // POWER_LIGHT_SLEEP
+  bool modemOnly;        // POWER_MODEM_ONLY: a measuring build with Wi-Fi power saving alone
 };
 
 enum PowerWait : uint8_t {
@@ -62,6 +63,9 @@ inline PowerOut powerDecide(const PowerIn &in) {
   // The radio is needed in full while it joins, scans, takes an Improv network or downloads.
   const bool radioOwned = in.wifiJoining || in.usbWifiBusy || in.updating;
   o.modemSleep = in.wifiUp && !radioOwned;
+  if (in.modemOnly) {
+    return o;  // the measuring level "modem sleep only": full CPU, no wait, no light sleep
+  }
   o.slowCpu = !in.updating && !in.usbWifiBusy && !in.touch;
   if (in.touch || in.usbWifiBusy || in.updating) {
     return o;

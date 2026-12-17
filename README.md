@@ -37,7 +37,7 @@ pwsh -NoProfile -File scripts/remote-build.ps1 -WorkingTree  # uncommitted chang
 pwsh -NoProfile -File scripts/remote-build.ps1 -SerialDebug 1 -ExtraDefines POWER_LIGHT_SLEEP=1  # a measuring build
 ```
 
-`-ExtraDefines NAME=VALUE,...` (both scripts) adds preprocessor defines for one build; `power.h` names the measuring ones (`POWER_LIGHT_SLEEP`, `POWER_ON_USB`). Never in a release.
+`-ExtraDefines NAME=VALUE,...` (both scripts) adds preprocessor defines for one build; `power.h` names the measuring ones (`POWER_LIGHT_SLEEP`, `POWER_ON_USB`, `POWER_MODEM_ONLY`). Never in a release.
 
 - Hosts, in order (`$BuildHosts` at the top of the script): `inv-build` (LAN, 20 threads / 31 GB), then `zenbooktom-build` (Tailscale, 8 GB). They are SSH aliases in `~/.ssh/config` with key auth. A host that does not answer within 5 s is skipped. `-HostAlias <alias>` uses only that host.
 - What is sent: the last commit (or, with `-WorkingTree`, a snapshot of the tracked and new, not ignored files) to the bare repo `D:/hue-build/hue-round-switch.git` on the build PC. `config.h` is not sent; the build uses this PC's `SERIAL_DEBUG` (`-SerialDebug` to choose).

@@ -147,6 +147,16 @@ static void testLightSleepGates() {
   CHECK(powerDecide(in).modemSleep);
 }
 
+// The measuring build with Wi-Fi power saving alone.
+static void testModemOnly() {
+  PowerIn in = idleOnBattery(true);
+  in.modemOnly = true;
+  const PowerOut o = powerDecide(in);
+  CHECK(o.modemSleep);
+  CHECK(!o.slowCpu);
+  CHECK_EQ(o.wait, POWER_WAIT_NONE);
+}
+
 static void testUsbDebounce() {
   PowerUsbSeen s = {false, 0};
   CHECK(!powerUsbHost(&s, false, 100));
@@ -178,6 +188,7 @@ int main() {
   testNoNetwork();
   testTouch();
   testLightSleepGates();
+  testModemOnly();
   testUsbDebounce();
   testEstimate();
   if (gFailures) {

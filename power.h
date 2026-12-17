@@ -14,7 +14,8 @@
 //   going low or the timer. The same helper serves "Charge battery" (battery.h).
 //
 // POWER_ON_USB 1 (a measuring build): power saving applies on USB too, so a debug build can log
-// touch-to-Hue times with modem sleep and 80 MHz in effect. Never in a product build.
+// touch-to-Hue times with modem sleep and 80 MHz in effect. POWER_MODEM_ONLY 1 (a measuring
+// build): Wi-Fi power saving alone, to measure each level's share. Never in a product build.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -32,6 +33,9 @@
 #endif
 #ifndef POWER_ON_USB
 #define POWER_ON_USB 0
+#endif
+#ifndef POWER_MODEM_ONLY
+#define POWER_MODEM_ONLY 0
 #endif
 
 inline wifi_ps_type_t gPowerPs = WIFI_PS_NONE;  // what this firmware last asked the driver for
