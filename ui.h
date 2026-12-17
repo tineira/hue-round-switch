@@ -108,7 +108,21 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 // voltage from kBattPinPerCell, the level before hysteresis) at the top of the circle on Ready,
 // above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
 static const int16_t kBattDbgY = 50;
-// TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test).
+// TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test). Light sleep
+// builds show "87% w0 s93 u121" instead: level, drops, % of the last minute in light sleep, and
+// minutes since boot (the test needs the sleep to have run, for long enough, without a restart).
+#if defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP
+inline int uiBattDbgKey() {
+  if (gBattDbgMv < 0) {
+    return -1;
+  }
+  const int up = (int)(millis() / 60000UL);
+  return (((gBattDbgPct + 1) * 64 + (gPowerDbgWifiDrops & 63)) * 128 + gPowerDbgSleepPct) * 1024 + (up & 1023);
+}
+inline void uiBattDbgText(char *buf, size_t n) {
+  snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
+}
+#else
 inline int uiBattDbgKey() {
   return gBattDbgMv < 0 ? -1 : (gBattDbgMv * 256 + (gBattDbgPct + 1)) * 64 + (gPowerDbgWifiDrops & 63);
 }
@@ -121,6 +135,7 @@ inline void uiBattDbgText(char *buf, size_t n) {
              gPowerDbgWifiDrops);
   }
 }
+#endif
 #endif
 static const unsigned long kStateFreshMs = 5000;  // Older on/off state: a toggle asks the Bridge first
 static const unsigned long kRefreshAfterCmdMs = 1500;

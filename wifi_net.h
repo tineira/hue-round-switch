@@ -429,6 +429,9 @@ inline void wifiNetBegin() {
   // Core 3.3.12 reads persistent() only at its low-level init, the first WiFi.mode(); setup()
   // already called it first thing (N1). Again here, harmless, for any other caller.
   WiFi.persistent(false);
+  // Before mode() too: STA start applies the stored value, and the core's default is MIN_MODEM
+  // (WiFiGeneric.cpp:388, STA.cpp:120-124).
+  powerWifiPsNone();
   WiFi.mode(WIFI_STA);
   powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
   WiFi.setAutoReconnect(false);  // this firmware's own cycle decides (wifi_join.h)
@@ -448,6 +451,10 @@ inline void wifiNetBegin() {
     }
   }
   gWifiJoin.begin(millis(), gWifiQuietBoot);
+  // begin() cleared the credentials: the next wifiNetRefreshCreds() must hand them over again,
+  // even if an Improv join before this point already set gWifiJoinGen (the list loads in
+  // wifiNetEarly since N1).
+  gWifiJoinGen = gWifiGen - 1;
 }
 
 // otaConfirm(): this image works; the driver's copy is no longer needed for a rollback.

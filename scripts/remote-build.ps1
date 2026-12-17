@@ -120,7 +120,7 @@ try {
     # Checked here too: the list goes into a command line on the build PC.
     $defines = @($ExtraDefines | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     foreach ($d in $defines) {
-        if ($d -notmatch '^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.-]*)?$') { throw "remote-build: bad define '$d' (NAME or NAME=VALUE)" }
+        if ($d -notmatch '^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.-]+)?$') { throw "remote-build: bad define '$d' (NAME or NAME=VALUE)" }
     }
     if ($defines) { $buildArgs += "-ExtraDefines '$($defines -join ',')'" }
 

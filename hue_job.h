@@ -992,7 +992,15 @@ inline void hueSnapFailPending() {
 
 inline bool hueLinkDue() { return (long)(millis() - gLinkNextMs) >= 0; }
 
+// The worker is inside a pass (any job: user, refresh, link setup or probe, snapshot). Read by
+// the loop's light sleep gate (power.h, TIN-1774), which must never freeze the worker mid-call.
+inline std::atomic<bool> gHueWorkerBusy{false};
+
 inline void hueWorkerPass() {
+  struct Busy {
+    Busy() { gHueWorkerBusy = true; }
+    ~Busy() { gHueWorkerBusy = false; }
+  } busy;
   for (uint8_t guard = 0; guard < 64; guard++) {
     hueLinkCheckEvents();
     if (gWifiStaForgotten || WiFi.status() != WL_CONNECTED) {
@@ -1053,6 +1061,17 @@ inline uint32_t hueWorkerWaitMs() {
     return left > 1000 ? 1000 : static_cast<uint32_t>(left);
   }
   return 5000;
+}
+
+// Any task: the worker has nothing to do and nothing scheduled (no pass running, no user,
+// refresh or snapshot job queued, the link ready, so no setup or probe deadline). Only then may
+// the loop light-sleep (POWER_LIGHT_SLEEP builds).
+inline bool hueJobWorkerIdle() {
+  portENTER_CRITICAL(&gHueJobMux);
+  const bool queued = gHueUserSet || gHueBgSet;
+  portEXIT_CRITICAL(&gHueJobMux);
+  return !queued && !gHueUserRunning && !gHueWorkerBusy && gHueSnapReqSeq == gHueSnapDoneSeq &&
+         hueLinkUsable() && gHueLink != LINK_UNREACHABLE;
 }
 
 inline void hueJobTask(void * /*arg*/) {

@@ -1034,6 +1034,26 @@ static void testRepair() {
   WifiList b = list({cred("u4", WIFI_SECONDARY, true, "A", "a"), cred("u5", WIFI_SECONDARY, true, "B", "b")}, 0, 9);
   CHECK(wifiRepairLoaded(&b));
   CHECK_STR(ids(b), "u5+next,u4+next+kept");
+  // Console ids of 8 characters pass 2^31 (review P3): compared in 64 bits.
+  CHECK(wifiConsoleSeq("czzzzzzz") > wifiConsoleSeq("c1000000"));
+  CHECK(wifiConsoleSeq("c1000000") > 0x7FFFFFFFLL);
+  CHECK(wifiConsoleSeq("u1") == -1);
+  WifiList big8 = list({cred("czzzzzzz", WIFI_PRIMARY, false, "A", "a"), cred("c1000000", WIFI_PRIMARY, false, "B", "b")},
+                       0, 0);
+  CHECK(wifiRepairLoaded(&big8));
+  CHECK_STR(ids(big8), "czzzzzzz,c1000000+kept");
+  // A stored `next` backup cannot come from any list: its blob is refused (design §6).
+  {
+    WifiCred nb = cred("u9", WIFI_BACKUP, true, "P", "p");
+    uint8_t blob[kWifiBlobMax];
+    const size_t bl = wifiCredEncode(nb, blob, sizeof(blob));
+    WifiCred back;
+    CHECK(bl > 0);
+    CHECK(!wifiCredDecode("u9", blob, bl, &back));
+    nb.next = false;
+    const size_t bl2 = wifiCredEncode(nb, blob, sizeof(blob));
+    CHECK(wifiCredDecode("u9", blob, bl2, &back));
+  }
   // A stale credential always differs from its NVS copy: the commit rewrites its blob.
   WifiCred x = cred("u1", WIFI_PRIMARY, false, "Casa", "a");
   WifiCred y = x;

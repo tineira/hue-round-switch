@@ -57,7 +57,7 @@ if ($Clean) { $cliArgs += '--clean' }
 $defines = @()
 if ($SerialDebug -ne -1) { $defines += "SERIAL_DEBUG=$SerialDebug" }
 foreach ($d in ($ExtraDefines | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
-    if ($d -notmatch '^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.-]*)?$') { throw "build-firmware: bad define '$d' (NAME or NAME=VALUE)" }
+    if ($d -notmatch '^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.-]+)?$') { throw "build-firmware: bad define '$d' (NAME or NAME=VALUE)" }
     if ($d -match '^SERIAL_DEBUG(=|$)') { throw 'build-firmware: use -SerialDebug for SERIAL_DEBUG' }
     $defines += $d
 }

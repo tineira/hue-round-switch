@@ -37,6 +37,18 @@
 #ifndef POWER_MODEM_ONLY
 #define POWER_MODEM_ONLY 0
 #endif
+#if POWER_ON_USB && POWER_LIGHT_SLEEP
+#error "POWER_ON_USB with POWER_LIGHT_SLEEP would light-sleep with a computer attached: build one or the other"
+#endif
+
+// Light sleep (POWER_LIGHT_SLEEP builds): after each slice the chip stays awake at least this
+// long, so beacons are heard, IDLE0 runs and a computer can see the port; longer after a wake
+// that was not the timer (a touch or the Wi-Fi MAC), and every kPowerLongAwakeEvery slices.
+static const unsigned long kPowerAwakeMs = 200;
+static const unsigned long kPowerAwakeLongMs = 1500;  // battery.h's kBattHostWaitMs
+static const uint8_t kPowerLongAwakeEvery = 10;
+inline unsigned long gPowerAwakeUntilMs = 0;
+inline uint8_t gPowerSlicesSinceLong = 0;
 
 inline wifi_ps_type_t gPowerPs = WIFI_PS_NONE;  // what this firmware last asked the driver for
 inline bool gPowerPsKnown = false;
@@ -83,9 +95,12 @@ inline void powerCpuFull() { powerCpuSet(kPowerCpuFullMhz); }
 
 // Light sleep for up to us microseconds. Wakes on the timer, and on the touch INT going low when
 // touchWake (the caller checked that INT is high, or it would wake at once, again and again).
+// wifiWake: also on the Wi-Fi MAC (esp_sleep.h esp_sleep_enable_wifi_wakeup; the S3 supports it,
+// soc_caps.h SOC_PM_SUPPORT_WIFI_WAKEUP). *slept: esp_light_sleep_start() returned ESP_OK.
 // The touch pin's edge interrupt (the timing hook in debug builds) is off during the sleep: a
 // low-level wake type on a pin with its interrupt enabled would fire without end after the wake.
-inline esp_sleep_wakeup_cause_t powerLightSleep(uint64_t us, bool touchWake) {
+inline esp_sleep_wakeup_cause_t powerLightSleep(uint64_t us, bool touchWake, bool wifiWake = false,
+                                                bool *slept = nullptr) {
   const gpio_num_t pin = static_cast<gpio_num_t>(kPinTouchInt);
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup(us);
@@ -94,7 +109,16 @@ inline esp_sleep_wakeup_cause_t powerLightSleep(uint64_t us, bool touchWake) {
     gpio_wakeup_enable(pin, GPIO_INTR_LOW_LEVEL);
     esp_sleep_enable_gpio_wakeup();
   }
-  esp_light_sleep_start();
+  if (wifiWake) {
+    esp_sleep_enable_wifi_wakeup();
+  }
+  const esp_err_t err = esp_light_sleep_start();
+  if (slept) {
+    *slept = err == ESP_OK;
+  }
+  if (wifiWake) {
+    esp_sleep_disable_wifi_wakeup();
+  }
   const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   gpio_wakeup_disable(pin);
   gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);  // as attachInterrupt(FALLING) left it
@@ -163,18 +187,30 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
   (void)battPct;
   (void)battMv;
 #endif
-  if (o.wait == POWER_WAIT_LOOP) {
+  // Inside the awake window after a slice, light sleep waits like the loop does.
+  const bool awakeWindow = static_cast<long>(gPowerAwakeUntilMs - now) > 0;
+  if (o.wait == POWER_WAIT_LOOP || (o.wait == POWER_WAIT_SLEEP && awakeWindow)) {
     const uint64_t t0 = esp_timer_get_time();
     delay(kPowerLoopWaitMs);
     gPowerWaitUs += esp_timer_get_time() - t0;
   } else if (o.wait == POWER_WAIT_SLEEP) {
     const uint64_t t0 = esp_timer_get_time();
-    const esp_sleep_wakeup_cause_t cause = powerLightSleep(static_cast<uint64_t>(kPowerSliceMs) * 1000ULL, true);
-    gPowerSleepUs += esp_timer_get_time() - t0;
-    gPowerSleeps++;
+    bool slept = false;
+    const esp_sleep_wakeup_cause_t cause =
+        powerLightSleep(static_cast<uint64_t>(kPowerSliceMs) * 1000ULL, true, true, &slept);
+    if (slept) {  // a refused sleep is not counted
+      gPowerSleepUs += esp_timer_get_time() - t0;
+      gPowerSleeps++;
+    }
     if (cause == ESP_SLEEP_WAKEUP_GPIO) {
       gPowerTouchWakes++;
     }
+    const bool timer = cause == ESP_SLEEP_WAKEUP_TIMER;
+    const bool longWindow = !timer || ++gPowerSlicesSinceLong >= kPowerLongAwakeEvery;
+    if (longWindow) {
+      gPowerSlicesSinceLong = 0;
+    }
+    gPowerAwakeUntilMs = millis() + (longWindow ? kPowerAwakeLongMs : kPowerAwakeMs);
   }
   return o;
 }

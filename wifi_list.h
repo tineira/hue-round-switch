@@ -219,8 +219,9 @@ inline size_t wifiCredEncode(const WifiCred &c, uint8_t *out, size_t cap) {
 }
 
 inline bool wifiCredDecode(const char *id, const uint8_t *b, size_t n, WifiCred *c) {
-  if (n < 5 || b[0] != kWifiBlobVersion || b[1] > WIFI_BACKUP || (b[2] & ~7u)) {
-    return false;
+  if (n < 5 || b[0] != kWifiBlobVersion || b[1] > WIFI_BACKUP || (b[2] & ~7u) ||
+      (b[1] == WIFI_BACKUP && (b[2] & 1))) {
+    return false;  // also a `next` backup, which no list can hold (TIN-1537 design §6)
   }
   const size_t s = b[3];
   if (!s || s > kWifiSsidMax || 4 + s + 1 > n) {
@@ -298,12 +299,13 @@ bool wifiStoreWriteIndex(P &p, char (*ids)[kWifiIdMax + 1], uint8_t n) {
   return p.putString("ids", buf) == o;
 }
 
-// "c" + base 36 of the console's sequence: its value, or -1 for any other id.
-inline long wifiConsoleSeq(const char *id) {
+// "c" + base 36 of the console's sequence: its value, or -1 for any other id. 64-bit: seven base-36
+// digits pass 2^31.
+inline int64_t wifiConsoleSeq(const char *id) {
   if (!id || id[0] != 'c' || !id[1]) {
     return -1;
   }
-  long v = 0;
+  int64_t v = 0;
   for (const char *p = id + 1; *p; p++) {
     const char c = *p;
     const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'z') ? c - 'a' + 10 : -1;
@@ -316,11 +318,11 @@ inline long wifiConsoleSeq(const char *id) {
 }
 
 // "u" + decimal: its value, or -1.
-inline long wifiUsbSeq(const char *id) {
+inline int64_t wifiUsbSeq(const char *id) {
   if (!id || id[0] != 'u' || !id[1]) {
     return -1;
   }
-  long v = 0;
+  int64_t v = 0;
   for (const char *p = id + 1; *p; p++) {
     if (*p < '0' || *p > '9') {
       return -1;
@@ -342,7 +344,7 @@ inline bool wifiSlotWins(const WifiCred &a, const WifiCred &b, uint32_t last) {
   if (aLast != bLast) {
     return aLast;
   }
-  const long ac = wifiConsoleSeq(a.id), bc = wifiConsoleSeq(b.id);
+  const int64_t ac = wifiConsoleSeq(a.id), bc = wifiConsoleSeq(b.id);
   if (ac != bc) {
     return ac > bc;
   }

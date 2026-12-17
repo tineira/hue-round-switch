@@ -29,7 +29,7 @@ struct PowerIn {
   bool otaWaiting;       // the running image waits for its confirmation
   bool touch;            // a finger on the glass, the touch INT low, or a gesture in flight
   bool consoleBusy;      // a console call in flight or queued
-  bool hueBusy;          // a Hue command in flight or queued
+  bool hueBusy;          // the Hue worker runs, has a job queued, or waits for a link deadline
   bool battEmpty;        // "Charge battery" comes next
   bool lightSleepBuilt;  // POWER_LIGHT_SLEEP
   bool modemOnly;        // POWER_MODEM_ONLY: a measuring build with Wi-Fi power saving alone
@@ -80,7 +80,8 @@ inline PowerOut powerDecide(const PowerIn &in) {
   return o;
 }
 
-// Debug readout on Ready (SERIAL_DEBUG 1): Wi-Fi drops since boot (connected, then down) and the
+// Debug readout on Ready (SERIAL_DEBUG 1): Wi-Fi drops since boot (connected, then down; a roam,
+// a driver restart or an access point reboot counts too) and, in POWER_LIGHT_SLEEP builds, the
 // share of the last minute spent in light sleep. Written by the loop.
 inline int gPowerDbgWifiDrops = 0;
 inline int gPowerDbgSleepPct = 0;
