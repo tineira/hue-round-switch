@@ -108,12 +108,63 @@ static void testEmpty() {
   CHECK(kBattBackPct > kBattEmptyPct + kBattHystPct);
 }
 
+// 24-bit hex to RGB565, as pages.h hx() does for the themes.
+static uint16_t rgb(uint32_t h) {
+  return (uint16_t)((((h >> 16) & 0xF8u) << 8) | (((h >> 8) & 0xFCu) << 3) | ((h & 0xFFu) >> 3));
+}
+
+static void testContrast() {
+  // The ratio: black on white is 21, a colour on itself is 1, and it is symmetric.
+  CHECK(battContrast(0x0000, 0xFFFF) > 20.9f && battContrast(0x0000, 0xFFFF) < 21.1f);
+  CHECK(battContrast(rgb(0xF2B21B), rgb(0xF2B21B)) == 1.0f);
+  CHECK(battContrast(rgb(0xE5302A), rgb(0x141414)) == battContrast(rgb(0x141414), rgb(0xE5302A)));
+  // Known values (WCAG): red E5302A on 141414 about 4.2; white on F2B21B about 1.9.
+  CHECK(battContrast(rgb(0xE5302A), rgb(0x141414)) > 3.9f);
+  CHECK(battContrast(rgb(0xE5302A), rgb(0x141414)) < 4.5f);
+  CHECK(battContrast(0xFFFF, rgb(0xF2B21B)) < 2.1f);
+}
+
+static void testLook() {
+  const uint16_t white = 0xFFFF, red = rgb(0xE5302A);
+  // White ink (20%) on yellow F2B21B: too faint, so a black chip with a white icon.
+  BattSignLook l = battSignLook(false, white, red, rgb(0xF2B21B), rgb(0xF2B21B));
+  CHECK(l.chip);
+  CHECK_EQ(l.chipCol, kBattChipBlack);
+  CHECK_EQ(l.iconCol, white);
+  // Red (10%) on a dark theme background: plain red, no chip.
+  l = battSignLook(true, white, red, rgb(0x141414), rgb(0x141414));
+  CHECK(!l.chip);
+  CHECK_EQ(l.iconCol, red);
+  // Red on a red scene D8432F: a chip, and the icon stays red.
+  l = battSignLook(true, white, red, rgb(0xD8432F), rgb(0xD8432F));
+  CHECK(l.chip);
+  CHECK_EQ(l.iconCol, red);
+  // Dark ink on a dark background: a white chip, the icon black.
+  l = battSignLook(false, rgb(0x202020), red, rgb(0x101010), rgb(0x101010));
+  CHECK(l.chip);
+  CHECK_EQ(l.chipCol, kBattChipWhite);
+  CHECK_EQ(l.iconCol, kBattChipBlack);
+  // Two backgrounds (split face, fill edge): the worse one decides.
+  CHECK(battSignLook(false, white, red, rgb(0x141414), rgb(0xF2B21B)).chip);
+  CHECK(!battSignLook(false, white, red, rgb(0x141414), rgb(0x202020)).chip);
+  // The key changes with the look, and keeps the fill width and the warn bit.
+  const int k = battSignKey(10, kInner);
+  const int kc = battSignKeyLook(k, battSignLook(true, white, red, rgb(0xD8432F), rgb(0xD8432F)));
+  CHECK(kc != k);
+  CHECK_EQ(battSignFillPx(kc), battSignFillPx(k));
+  CHECK(battSignWarn(kc));
+  CHECK_EQ(battSignKeyLook(-1, l), -1);
+  CHECK_EQ(battSignKeyLook(k, battSignLook(true, white, red, rgb(0x141414), rgb(0x141414))), k);
+}
+
 int main() {
   testPct();
   testSmooth();
   testHyst();
   testSign();
   testEmpty();
+  testContrast();
+  testLook();
   if (gFailures) {
     fprintf(stderr, "test_battery: %d of %d checks failed\n", gFailures, gChecks);
     return 1;

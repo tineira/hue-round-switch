@@ -1,5 +1,6 @@
 #pragma once
 
+#include <math.h>
 #include <stdint.h>
 
 // Battery level (TIN-1771): the LiPo on the Round Display's JST connector, read on D0 through the
@@ -92,6 +93,62 @@ inline int battSignKey(int shown, int innerPx) {
 }
 inline int battSignFillPx(int key) { return key & 0xFF; }
 inline bool battSignWarn(int key) { return (key & 0x100) != 0; }
+
+// Contrast of the sign against what is behind it (Tomas, 2026-12-17). WCAG 2 contrast ratio of the
+// icon colour (ink, or the theme's error colour at kBattWarnPct and below) against the real
+// background behind it. At kBattMinContrast or more the icon is drawn as is; below, it sits on a
+// black or white chip (whichever contrasts more with the background). On the chip the error icon
+// stays the error colour; the ink icon takes the colour opposite the chip.
+inline constexpr float kBattMinContrast = 3.0f;
+inline constexpr uint16_t kBattChipBlack = 0x0000;
+inline constexpr uint16_t kBattChipWhite = 0xFFFF;
+
+// WCAG relative luminance of an RGB565 colour (channels widened to 8 bits, sRGB linearized).
+inline float battLum565(uint16_t c) {
+  const int r5 = (c >> 11) & 0x1F, g6 = (c >> 5) & 0x3F, b5 = c & 0x1F;
+  const float ch[3] = {(float)((r5 << 3) | (r5 >> 2)) / 255.0f, (float)((g6 << 2) | (g6 >> 4)) / 255.0f,
+                       (float)((b5 << 3) | (b5 >> 2)) / 255.0f};
+  float lin[3];
+  for (int i = 0; i < 3; i++) {
+    lin[i] = ch[i] <= 0.04045f ? ch[i] / 12.92f : powf((ch[i] + 0.055f) / 1.055f, 2.4f);
+  }
+  return 0.2126f * lin[0] + 0.7152f * lin[1] + 0.0722f * lin[2];
+}
+
+// (L1 + 0.05) / (L2 + 0.05), lighter over darker: 1 to 21.
+inline float battContrast(uint16_t a, uint16_t b) {
+  const float la = battLum565(a), lb = battLum565(b);
+  return la > lb ? (la + 0.05f) / (lb + 0.05f) : (lb + 0.05f) / (la + 0.05f);
+}
+
+struct BattSignLook {
+  bool chip;
+  uint16_t chipCol;  // when chip
+  uint16_t iconCol;
+};
+
+// What to draw for the sign over a background. bgA and bgB are the colours behind it (the same
+// colour twice when uniform; the two halves on the split face, or above and below the fill edge):
+// the worse of the two decides.
+inline BattSignLook battSignLook(bool warn, uint16_t ink, uint16_t error, uint16_t bgA, uint16_t bgB) {
+  const uint16_t icon = warn ? error : ink;
+  const float ca = battContrast(icon, bgA), cb = battContrast(icon, bgB);
+  if ((ca < cb ? ca : cb) >= kBattMinContrast) {
+    return {false, 0, icon};
+  }
+  const float bA = battContrast(kBattChipBlack, bgA), bB = battContrast(kBattChipBlack, bgB);
+  const float wA = battContrast(kBattChipWhite, bgA), wB = battContrast(kBattChipWhite, bgB);
+  const bool black = (bA < bB ? bA : bB) >= (wA < wB ? wA : wB);
+  const uint16_t chip = black ? kBattChipBlack : kBattChipWhite;
+  return {true, chip, warn ? error : (black ? kBattChipWhite : kBattChipBlack)};
+}
+// Folded into the sign key so a frame compare sees a look change.
+inline int battSignKeyLook(int key, const BattSignLook &l) {
+  if (key < 0 || !l.chip) {
+    return key;
+  }
+  return key | 0x200 | (l.chipCol == kBattChipWhite ? 0x400 : 0);
+}
 
 // The level the Ready sign and the empty check use (shown, with hysteresis); -1 = unknown.
 inline int gBattShownPct = -1;

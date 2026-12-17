@@ -93,6 +93,12 @@ static const int16_t kBattSignY = 70;
 static const int16_t kBattSignW = 17;
 static const int16_t kBattSignH = 9;
 static const int16_t kBattSignInner = kBattSignW - 4;
+// The chip behind the sign when it lacks contrast (battSignLook): a pill 3 px above and below the
+// body and 6 px left and right of body plus nub, fully round ends.
+static const int16_t kBattChipPadY = 3;
+static const int16_t kBattChipPadX = 6;
+static const int16_t kBattChipH = kBattSignH + 2 * kBattChipPadY;
+static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 2 px nub
 #if SERIAL_DEBUG
 // Debug builds only (TIN-1771 calibration): "1995mV 4.02V 80%" (smoothed pin mV, the cell
 // voltage from kBattPinPerCell, the level before hysteresis) at the top of the circle on Ready,
@@ -1013,6 +1019,20 @@ inline void uiFillWant(UiFillShown *w) {
   }
   w->token = gConsoleAuthRejected;
   w->batt = battSignKey(gBattShownPct, kBattSignInner);
+  if (w->batt >= 0) {
+    // The colour of a row as uiFillRowCol gives it (defined below).
+    const PageTheme *t = uiTheme();
+    auto rowCol = [&](int16_t y) -> uint16_t {
+      if (w->lit && y >= w->top) {
+        return t->fillOn;
+      }
+      return y == w->line ? t->ringTrack : t->bg;
+    };
+    const BattSignLook l = battSignLook(battSignWarn(w->batt), t->ink, t->error,
+                                        rowCol((int16_t)(kBattSignY - kBattChipH / 2)),
+                                        rowCol((int16_t)(kBattSignY + kBattChipH / 2)));
+    w->batt = battSignKeyLook(w->batt, l);
+  }
 #if SERIAL_DEBUG
   w->battDbg = uiBattDbgKey();
 #endif
@@ -1076,7 +1096,7 @@ static const UiFillElem kFillElemDots = {
     fontInkTop(kFontStatus, kDotsY) < kDotsY - 6 ? fontInkTop(kFontStatus, kDotsY) : (int16_t)(kDotsY - 6),
     fontInkBottom(kFontStatus, kDotsY) > kDotsY + 6 ? fontInkBottom(kFontStatus, kDotsY) : (int16_t)(kDotsY + 6)};
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
-static const UiFillElem kFillElemBatt = {kBattSignY - kBattSignH / 2 - 1, kBattSignY + kBattSignH / 2 + 1};
+static const UiFillElem kFillElemBatt = {kBattSignY - kBattChipH / 2 - 1, kBattSignY + kBattChipH / 2 + 1};
 #if SERIAL_DEBUG
 static const UiFillElem kFillElemBattDbg = uiFillTextElem(kFontSceneClassic, kBattDbgY);
 #endif
@@ -1106,12 +1126,20 @@ inline void uiBattIcon(int16_t cx, int16_t cy, int16_t w, int16_t h, int16_t str
 
 // The Ready sign: hidden above kBattSignPct; the theme's ink, or its error colour at
 // kBattWarnPct and below. No number and no text.
-inline void uiDrawBattSign(const PageTheme *t, int key) {
+inline void uiDrawBattSign(const PageTheme *t, int key, uint16_t bgA, uint16_t bgB) {
   if (key < 0) {
     return;
   }
-  const uint16_t c = battSignWarn(key) ? t->error : t->ink;
-  uiBattIcon(kScreenCx, kBattSignY, kBattSignW, kBattSignH, 1, (int16_t)battSignFillPx(key), c, c);
+  const BattSignLook l = battSignLook(battSignWarn(key), t->ink, t->error, bgA, bgB);
+  if (l.chip) {
+    const int16_t r = kBattChipH / 2;
+    const int16_t x0 = (int16_t)(kScreenCx - kBattChipW / 2);
+    const int16_t y0 = (int16_t)(kBattSignY - r);
+    dispFillRect((int16_t)(x0 + r), y0, (int16_t)(kBattChipW - 2 * r), kBattChipH, l.chipCol);
+    dispFillCircle((int16_t)(x0 + r), kBattSignY, r, l.chipCol);
+    dispFillCircle((int16_t)(x0 + kBattChipW - 1 - r), kBattSignY, r, l.chipCol);
+  }
+  uiBattIcon(kScreenCx, kBattSignY, kBattSignW, kBattSignH, 1, (int16_t)battSignFillPx(key), l.iconCol, l.iconCol);
 }
 
 // Draws the Fill face, repainting only the rows that changed since the last draw: the band
@@ -1262,7 +1290,8 @@ inline void uiFillDraw() {
     dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
   }
   if (draw[5]) {
-    uiDrawBattSign(t, w.batt);
+    uiDrawBattSign(t, w.batt, uiFillRowCol(t, w, (int16_t)(kBattSignY - kBattChipH / 2)),
+                   uiFillRowCol(t, w, (int16_t)(kBattSignY + kBattChipH / 2)));
   }
 #if SERIAL_DEBUG
   if (draw[6] && w.battDbg >= 0) {
@@ -1528,7 +1557,20 @@ inline void uiDrawReadyFace() {
   const char *name = p && p->name[0] ? p->name : "Page";
   const int16_t nameBudget = uiDiscChord(kNameY, kBtnRadius) - 16;
   displayTextEllipsis(name, kNameY, kFontNameClassic, uiInkCol(t), nameBudget, 1);
-  uiDrawBattSign(t, battSignKey(gBattShownPct, kBattSignInner));
+  {
+    // Behind the sign: the inner disc (both halves on the split face).
+    uint16_t bgA, bgB;
+    if (split) {
+      const uint16_t left = gTapOnKnown && gTapOn ? t->fillOn : t->fillOff;
+      const uint16_t right = gDblOnKnown && gDblOn ? t->fillOn : t->fillOff;
+      bgA = gUiPressed ? (tapLit ? t->accent : colorMix565(left, t->ink, 80)) : left;
+      bgB = gUiPressed ? (dblLit ? t->accent : colorMix565(right, t->ink, 80)) : right;
+    } else {
+      const uint16_t fill = uiFillCol(t);
+      bgA = bgB = gUiPressed ? (lit ? t->accent : colorMix565(fill, t->ink, 80)) : fill;
+    }
+    uiDrawBattSign(t, battSignKey(gBattShownPct, kBattSignInner), bgA, bgB);
+  }
 #if SERIAL_DEBUG
   if (gBattDbgMv >= 0) {
     char buf[24];
