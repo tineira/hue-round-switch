@@ -1,0 +1,4 @@
+*.pdf binary
+*.stl binary
+*.png binary
+Viewer.html -text -diff linguist-generated=true
