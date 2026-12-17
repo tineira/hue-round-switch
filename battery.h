@@ -40,7 +40,9 @@ static const unsigned long kBattIntHighMs = 30;        // INT high this long: re
 // A USB host (a computer, not a charger: it sends USB frames) means normal running.
 static const unsigned long kBattHostWaitMs = 1500;     // at boot and after a wake, for the host to see the port
 static const unsigned long kBattHostGoneMs = 2000;     // running empty: no host this long, then halt
-static const uint64_t kBattWakeUs = 5ULL * 60ULL * 1000000ULL;
+// One minute: on a charger the switch comes back about a minute after the cell reads kBattBackPct
+// (was 5 min; a wake is ~0.1 s awake, small next to the sleep current).
+static const uint64_t kBattWakeUs = 60ULL * 1000000ULL;
 
 inline bool gBattHave = false;
 inline float gBattSmoothMv = 0.0f;
