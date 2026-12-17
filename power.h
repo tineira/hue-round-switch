@@ -54,7 +54,8 @@
 #error "POWER_PM replaces the manual light sleep and the measuring builds: build it alone"
 #endif
 #if DISPLAY_TIMING
-#error "POWER_PM uses the touch INT interrupt that the DISPLAY_TIMING hook also uses"
+// DISPLAY_TIMING is SERIAL_DEBUG by default (perf.h): a debug PM build passes DISPLAY_TIMING=0.
+#error "POWER_PM uses the touch INT interrupt that the DISPLAY_TIMING hook also uses: add DISPLAY_TIMING=0"
 #endif
 #endif
 
