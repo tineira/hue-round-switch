@@ -80,6 +80,42 @@ inline int battHyst(int shown, int pct) {
   return d >= kBattHystPct ? pct : shown;
 }
 
+// Before the empty-battery sleep: get the touch INT high, so a touch can wake the switch. While
+// INT is low, read (and drop) a report: the controller may hold INT low until one is read, as
+// after power-on when nothing has read it yet. A finger on the glass also holds it low. True once
+// INT has been high for liftMs in a row; false if that never happens within maxMs (then the
+// sleep wakes on the timer only). The callables keep it testable on the host: intLow() reads
+// INT, readReport() reads one report, waitMs(ms) waits, nowMs() is the clock.
+template <class IntLow, class ReadReport, class WaitMs, class NowMs>
+inline bool battTouchRelease(IntLow intLow, ReadReport readReport, WaitMs waitMs, NowMs nowMs,
+                             unsigned long maxMs, unsigned long liftMs, int *reads) {
+  const unsigned long t0 = nowMs();
+  bool high = false;
+  unsigned long highSince = 0;
+  for (;;) {
+    const unsigned long now = nowMs();
+    if (!intLow()) {
+      if (!high) {
+        high = true;
+        highSince = now;
+      }
+      if (now - highSince >= liftMs) {
+        return true;
+      }
+    } else {
+      high = false;
+      readReport();
+      if (reads) {
+        (*reads)++;
+      }
+    }
+    if (now - t0 >= maxMs) {
+      return false;
+    }
+    waitMs(5);
+  }
+}
+
 inline bool battPctEmpty(int shown) { return shown >= 0 && shown <= kBattEmptyPct; }
 
 // What the Ready sign draws, as one value to compare frames by: -1 = hidden, else the fill width

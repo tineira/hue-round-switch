@@ -166,6 +166,49 @@ static void testLook() {
   CHECK_EQ(battSignKeyLook(k, battSignLook(true, white, red, rgb(0x141414), rgb(0x141414))), k);
 }
 
+// battTouchRelease against a fake controller and clock.
+struct FakeTouch {
+  unsigned long now = 0;
+  int lowUntilReads = 0;          // INT low until this many reports are read
+  unsigned long fingerUntil = 0;  // INT low until this time (a finger on the glass)
+  bool stuck = false;             // INT low forever
+  int reads = 0;
+  bool intLow() const { return stuck || reads < lowUntilReads || now < fingerUntil; }
+};
+
+static bool release(FakeTouch &f, int *reads) {
+  return battTouchRelease([&] { return f.intLow(); }, [&] { f.reads++; },
+                          [&](unsigned long ms) { f.now += ms; }, [&] { return f.now; }, 2000, 30, reads);
+}
+
+static void testTouchRelease() {
+  // INT already high: armed after 30 ms, no reads.
+  FakeTouch a;
+  int reads = 0;
+  CHECK(release(a, &reads));
+  CHECK_EQ(reads, 0);
+  CHECK(a.now < 100);
+  // After power-on the controller holds INT low until one report is read (the boot-time bug):
+  // one read releases it, and the wake is armed.
+  FakeTouch b;
+  b.lowUntilReads = 1;
+  reads = 0;
+  CHECK(release(b, &reads));
+  CHECK_EQ(reads, 1);
+  // A finger that lifts after 500 ms: armed once it is up.
+  FakeTouch c;
+  c.fingerUntil = 500;
+  CHECK(release(c, nullptr));
+  CHECK(c.now >= 530);
+  // INT low whatever is read: gives up at 2 s, timer wake only.
+  FakeTouch d;
+  d.stuck = true;
+  reads = 0;
+  CHECK(!release(d, &reads));
+  CHECK(d.now >= 2000 && d.now < 2100);
+  CHECK(reads > 0);
+}
+
 int main() {
   testPct();
   testSmooth();
@@ -174,6 +217,7 @@ int main() {
   testEmpty();
   testContrast();
   testLook();
+  testTouchRelease();
   if (gFailures) {
     fprintf(stderr, "test_battery: %d of %d checks failed\n", gFailures, gChecks);
     return 1;

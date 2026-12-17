@@ -53,6 +53,16 @@ inline void touchBegin() {
 
 inline bool touchIrqPressed() { return digitalRead(kPinTouchInt) == LOW; }
 
+// Read one report and drop it. The controller may hold INT low until a report is read (after
+// power-on, before the touch path has read anything); this lets it go (battery.h, before sleep).
+inline void touchDiscardReport() {
+  if (Wire.requestFrom((int)gTouchAddr, 5) > 0) {
+    while (Wire.available()) {
+      Wire.read();
+    }
+  }
+}
+
 // The chip reports 0..127 or 0..239. Switch to full range only after a few consecutive
 // frames above 127, never on one corrupted frame; frames beyond the panel are dropped.
 inline bool touchMapRaw(uint8_t rawx, uint8_t rawy, int16_t *x, int16_t *y) {

@@ -30,6 +30,7 @@ static const unsigned long kBattQuietWaitMs = 30000;   // radio busy: wait up to
 static const unsigned long kBattLogMs = 60000;
 static const unsigned long kBattScreenMs = 5000;
 static const unsigned long kBattLiftWaitMs = 2000;     // before sleep, for the finger to leave
+static const unsigned long kBattIntHighMs = 30;        // INT high this long: released (kTouchLiftMs)
 static const uint64_t kBattWakeUs = 5ULL * 60ULL * 1000000ULL;
 
 inline bool gBattHave = false;
@@ -121,23 +122,30 @@ inline void battEmptyHalt(bool show) {
     }
     displayIdlePanel();
     gScreenIdle = true;
-    const unsigned long t1 = millis();
-    while (touchIrqPressed() && millis() - t1 < kBattLiftWaitMs) {
-      delay(10);
-    }
+    // INT high before sleep: wait for the finger to lift, reading reports so a controller that
+    // holds INT low until read (after power-on, when the boot goes straight here) lets it go.
+    const bool intLowBefore = touchIrqPressed();
+    int reads = 0;
+    const bool released = battTouchRelease([] { return touchIrqPressed(); }, [] { touchDiscardReport(); },
+                                           [](unsigned long ms) { delay(ms); }, [] { return millis(); },
+                                           kBattLiftWaitMs, kBattIntHighMs, &reads);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     esp_sleep_enable_timer_wakeup(kBattWakeUs);
-    // INT still low (a stuck report): timer only, or the touch would wake it at once, again and again.
-    if (!touchIrqPressed()) {
+    // INT still low (a stuck report): timer only, or the touch would wake it at once, again and
+    // again. The next pass, after the timer wake, tries again.
+    if (released) {
       gpio_wakeup_enable(static_cast<gpio_num_t>(kPinTouchInt), GPIO_INTR_LOW_LEVEL);
       esp_sleep_enable_gpio_wakeup();
     }
-    LOG("battery: sleep\n");
+    LOG("battery: sleep, touch wake %s (INT %s before, %d report reads); timer wake in %d min\n",
+        released ? "armed" : "NOT armed", intLowBefore ? "low" : "high", reads,
+        (int)(kBattWakeUs / 60000000ULL));
     delay(20);  // let the log line leave
     esp_light_sleep_start();
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     gpio_wakeup_disable(static_cast<gpio_num_t>(kPinTouchInt));
-    LOG("battery: wake (%s)\n", cause == ESP_SLEEP_WAKEUP_GPIO ? "touch" : "timer");
+    LOG("battery: wake (%s), INT %s\n", cause == ESP_SLEEP_WAKEUP_GPIO ? "touch" : "timer",
+        touchIrqPressed() ? "low" : "high");
     if (battBackUp()) {
       LOGLN("battery: back up, restart");
       delay(20);
