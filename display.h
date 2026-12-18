@@ -139,8 +139,14 @@ inline constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 // D6 = GPIO43 = U0TXD. Pull-up R18 on the Round: if the pad floats, the backlight stays ON.
+// power.h: full CPU speed and no light sleep until the next loop pass. The display SPI and the
+// backlight LEDC are clocked from the APB, which is 80 MHz only at full speed (TIN-1774, TIN-1797).
+// Loop task only.
+inline void powerCpuFull();
+
 // analogWrite (LEDC) + hold so the UART does not drive it HIGH again.
 inline void displayBl(bool on) {
+  powerCpuFull();
   const gpio_num_t pin = static_cast<gpio_num_t>(kPinLcdBl);
   gpio_hold_dis(pin);
   pinMode(kPinLcdBl, OUTPUT);
@@ -263,6 +269,7 @@ inline void dispCommit() {
   if (!gDisplayOk || !gCanvas || (!gDispDirtyAny && !gDispForce)) {
     return;
   }
+  powerCpuFull();  // the SPI clock assumes an 80 MHz APB
 #if DISPLAY_TIMING
   const uint32_t t0 = micros();
 #endif
@@ -478,8 +485,6 @@ inline void displayIdlePanel() {
 // Sleep out without the library's 120 ms wait: the next commit writes the frame kLcdWakeSettleMs
 // later, and dispBlTick switches the backlight on kLcdWakeBlMs after the wake, so the page
 // appears finished and the panel is stable when it is lit.
-inline void powerCpuFull();  // power.h: full CPU speed again before any wake (TIN-1774)
-
 inline void displayWakePanel() {
   powerCpuFull();
   if (!gDisplayOk) {

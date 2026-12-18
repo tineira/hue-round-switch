@@ -6,6 +6,7 @@
 #include <esp_sleep.h>
 #include <HWCDC.h>
 #include "battery_level.h"
+#include "pm_lock.h"
 #include "display.h"
 #include "log.h"
 #include "power.h"
@@ -53,6 +54,7 @@ inline unsigned long gBattLastMs = 0;
 inline unsigned long gBattLogMs = 0;
 
 inline int battReadMv() {
+  PM_HOLD();  // power management (pm_lock.h): the ADC reads at the full APB clock, awake
   int32_t sum = 0;
   for (int i = 0; i < kBattSamples; i++) {
     sum += (int32_t)analogReadMilliVolts(kPinBatt);
@@ -165,6 +167,9 @@ inline bool battHostWait(unsigned long waitMs) {
 inline void battEmptyHalt(bool show) {
   LOG("battery empty (%d%%): Charge battery, then sleep\n", gBattShownPct);
   disableLoopWDT();  // the loop task stays in here; light sleep pauses for minutes
+  // The loop's locks (power.h): full speed for the screen and the ADC, and no automatic light
+  // sleep; this loop sleeps by hand below. Held until the restart.
+  powerCpuFull();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   gBattTimerWakes = 0;

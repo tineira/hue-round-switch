@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.13.0"
+#define FIRMWARE_VERSION "0.14.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -109,6 +109,9 @@ void setup() {
     uiQuietBegin();
   }
   touchBegin();
+  // Power management (power.h): the locks, esp_pm_configure, the touch INT wake. Before "Charge
+  // battery" and the tasks; the loop holds full speed and no sleep until its first plan.
+  powerPmBegin();
   // Started with an empty battery: "Charge battery" (dark after a quiet boot), then sleep. Before
   // the tasks and Wi-Fi start; never returns unless the battery is back (then it restarts). With a
   // computer on USB (it may take a moment to show up) the switch starts normally.
@@ -309,14 +312,13 @@ static void batteryTick(unsigned long now) {
   }
 }
 
-// Battery life (TIN-1774): the state power.h decides from, at the end of each pass. It may wait
-// (the CPU idles) or light-sleep (POWER_LIGHT_SLEEP builds) before the next pass.
+// Battery life (TIN-1774, TIN-1797): the state power.h decides from, at the end of each pass. It
+// may wait (the CPU idles) or block with its locks given back, so the chip can light-sleep.
 static void powerLoopTick(unsigned long now) {
   PowerIn in;
   memset(&in, 0, sizeof(in));
   in.usbHost = powerUsbHostNow(now);
   in.battery = gBattHave && gBattPct >= 0;
-  in.forceBattery = POWER_ON_USB != 0;
   in.screenDark = gScreenIdle;
   in.quietBoot = gScreenQuiet;
   in.wifiUp = gWifiWasUp && !gWifiStaForgotten;
@@ -326,12 +328,10 @@ static void powerLoopTick(unsigned long now) {
   in.otaWaiting = gWifiOtaWaiting.load();
   in.touch = gTouchDown || gTouchPend || gDimDragging || gUiPressed || gTapWaitDouble || touchIrqPressed();
   in.consoleBusy = consoleJobBusy();
-  in.hueBusy = !hueJobWorkerIdle();  // any worker activity or deadline, not only user jobs
+  // The worker holds its own locks inside a pass, and its timeouts keep time across light sleep,
+  // so only queued work, a pass in flight and link setup keep the loop from sleeping.
+  in.hueBusy = !hueJobWorkerIdle();
   in.battEmpty = battEmpty();
-  in.lightSleepBuilt = POWER_LIGHT_SLEEP != 0;
-  in.modemOnly = POWER_MODEM_ONLY != 0;
-  // The Hue worker is not woken after a slice: it sleeps only when idle with no deadline
-  // (hueJobWorkerIdle), and its own wait wakes it.
   (void)powerTick(in, now, gBattPct, gBattDbgMv);
 }
 

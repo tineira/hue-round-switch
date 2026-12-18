@@ -104,14 +104,18 @@ static const int16_t kBattChipPadX = 6;
 static const int16_t kBattChipH = kBattSignH + 2 * kBattChipPadY;
 static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 2 px nub
 #if SERIAL_DEBUG
-// Debug builds only (TIN-1771 calibration): "1995mV 4.02V 80%" (smoothed pin mV, the cell
-// voltage from kBattPinPerCell, the level before hysteresis) at the top of the circle on Ready,
-// above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
+// Debug builds only, at the top of the circle on Ready, above the sign, whatever the level.
+// Product builds have none of it.
+// - Default (TIN-1774, TIN-1797): "87% w0 s93 u121": level before hysteresis, Wi-Fi drops since
+//   boot, % of the time since the switch went on battery spent in light sleep (power.h), and
+//   minutes since boot (a restart shows as a u lower than the time on the wall).
+// - BATT_DBG_MV=1 (TIN-1771 calibration): "1995mV 4.02V 80% w0" (smoothed pin mV, the cell voltage
+//   from kBattPinPerCell, the level before hysteresis, Wi-Fi drops); "no batt" below kBattNoneMv.
 static const int16_t kBattDbgY = 50;
-// TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test). Light sleep
-// builds show "87% w0 s93 u121" instead: level, drops, % of the last minute in light sleep, and
-// minutes since boot (the test needs the sleep to have run, for long enough, without a restart).
-#if defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP
+#ifndef BATT_DBG_MV
+#define BATT_DBG_MV 0
+#endif
+#if !BATT_DBG_MV
 inline int uiBattDbgKey() {
   if (gBattDbgMv < 0) {
     return -1;

@@ -29,7 +29,7 @@
   pwsh -NoProfile -File scripts/remote-build.ps1
   pwsh -NoProfile -File scripts/remote-build.ps1 -WorkingTree -NoWait
   pwsh -NoProfile -File scripts/remote-build.ps1 -HostAlias zenbooktom-build
-  pwsh -NoProfile -File scripts/remote-build.ps1 -SerialDebug 1 -ExtraDefines POWER_LIGHT_SLEEP=1
+  pwsh -NoProfile -File scripts/remote-build.ps1 -SerialDebug 1 -ExtraDefines BATT_DBG_MV=1
 #>
 [CmdletBinding()]
 param(
@@ -48,7 +48,7 @@ param(
     # -1: the SERIAL_DEBUG of config.h here (0 without one). 0 or 1: that value.
     [ValidateRange(-1, 1)]
     [int]$SerialDebug = -1,
-    # NAME or NAME=VALUE defines for this build (scripts/build-firmware.ps1 -ExtraDefines), e.g. POWER_LIGHT_SLEEP=1.
+    # NAME or NAME=VALUE defines for this build (scripts/build-firmware.ps1 -ExtraDefines), e.g. BATT_DBG_MV=1.
     [string[]]$ExtraDefines = @()
 )
 
