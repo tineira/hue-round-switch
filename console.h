@@ -7,6 +7,7 @@
 #include <Preferences.h>
 #include <string.h>
 #include "config.h"
+#include "pm_lock.h"
 #include "channels.h"
 #include "recipes.h"
 #include "hue_job.h"
@@ -501,6 +502,9 @@ inline void consoleJobTask(void * /*arg*/) {
       gConsoleDoRegister = false;
       gConsoleWorkerBusy = true;
       portEXIT_CRITICAL(&gConsoleMux);
+      // Power management (pm_lock.h): the poll, the register call, an update's download and its
+      // confirmation run at full speed and the chip does not light-sleep inside them.
+      PM_HOLD();
 
       if (doRegister) {
         consoleRegister();

@@ -2,9 +2,12 @@ profiles:
   xiao-s3:
     fqbn: esp32:esp32:XIAO_ESP32S3:PSRAM=opi,USBMode=hwcdc,CDCOnBoot=default,FlashSize=8M,PartitionScheme=default_8MB,FlashMode=qio
     platforms:
-      # The official Arduino index does not list esp32; without this URL the profile cannot resolve 3.3.12.
-      - platform: esp32:esp32 (3.3.12)
-        platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      # Arduino-ESP32 3.3.12 with its ESP32-S3 libraries rebuilt with power management and tickless
+      # idle (automatic light sleep), from github.com/tineira/esp32-arduino-pm. Everything else in the
+      # index is Espressif's 3.3.12 release, with Espressif's URLs and checksums. pm_lock.h stops a
+      # build on stock 3.3.12. README, "Core".
+      - platform: esp32:esp32 (3.3.12-pm1)
+        platform_index_url: https://github.com/tineira/esp32-arduino-pm/releases/download/v3.3.12-pm1/package_esp32_pm_index.json
     libraries:
       - GFX Library for Arduino (1.6.8)
 default_profile: xiao-s3

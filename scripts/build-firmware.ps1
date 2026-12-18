@@ -9,15 +9,15 @@
   - config.h (gitignored) must exist; if it does not, it is copied from config.example.h (SERIAL_DEBUG 0).
   - -SerialDebug 0 or 1 defines SERIAL_DEBUG on the command line (config.h and log.h only define it when it is not
     defined yet). Without it, config.h decides.
-  - -ExtraDefines NAME=VALUE,... adds preprocessor defines for one build (measuring builds, for example
-    POWER_LIGHT_SLEEP=1 or POWER_ON_USB=1; power.h). They go into the same extra_flags property as
+  - -ExtraDefines NAME=VALUE,... adds preprocessor defines for one build (debug readouts, for example
+    BATT_DBG_MV=1; ui.h). They go into the same extra_flags property as
     SERIAL_DEBUG: two --build-property values for one property would overwrite each other.
   - Outputs: build/esp32.esp32.XIAO_ESP32S3/hue-round-switch.ino.bin, .bootloader.bin, .partitions.bin, .merged.bin, .elf, .map.
 
 .EXAMPLE
   pwsh -NoProfile -File scripts/build-firmware.ps1
   pwsh -NoProfile -File scripts/build-firmware.ps1 -SerialDebug 1
-  pwsh -NoProfile -File scripts/build-firmware.ps1 -SerialDebug 1 -ExtraDefines POWER_LIGHT_SLEEP=1
+  pwsh -NoProfile -File scripts/build-firmware.ps1 -SerialDebug 1 -ExtraDefines BATT_DBG_MV=1
 #>
 [CmdletBinding()]
 param(

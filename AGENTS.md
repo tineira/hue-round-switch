@@ -36,7 +36,7 @@ Several Claude sessions can work in this repo at once, and they share the checko
 - Board: Seeed Studio XIAO ESP32-S3 (not Sense, not Plus, unless the user says otherwise)
 - Arduino IDE board name: `XIAO_ESP32S3`
 - FQBN: `esp32:esp32:XIAO_ESP32S3`
-- Core: Arduino-ESP32 **3.3.12** (pinned by the `sketch.yaml` profile)
+- Core: **`esp32:esp32 3.3.12-pm1`** from [tineira/esp32-arduino-pm](https://github.com/tineira/esp32-arduino-pm), pinned by the `sketch.yaml` profile with its `platform_index_url`: Arduino-ESP32 3.3.12 with the ESP32-S3 libraries rebuilt with power management and tickless idle, so the chip light-sleeps on its own (about 10 mA on the wall instead of 37 mA). The firmware does not build on stock 3.3.12 (`pm_lock.h`). A core update is a new `-pm` release there first (README, "Core").
 - Flash: 8 MB, PSRAM: 8 MB OPI. Default 8 MB partition (3 MB APP). USB CDC on boot: Enabled. USB Mode: **Hardware CDC and JTAG** (same COM for flash; DTR reset works without BOOT). Closing Serial Monitor resets the S3 (silicon). `Serial.begin` always (Improv + `HUESET`). `SERIAL_DEBUG` in `config.h`: 0 = no USB logs (product); 1 = USB logs (dev; mixes with Improv).
 - Display: Seeed Studio Round Display for XIAO — 1.28" 240×240 GC9A01, capacitive touch CHSC6X (I2C `0x2E`, INT `D7`). Backlight `D6` (v1.1 slide switch must be ON).
 - Wi-Fi: 2.4 GHz only.
@@ -54,7 +54,7 @@ If `config.h` is missing: `copy config.example.h config.h` and edit it.
 
 ## Build (arduino-cli)
 
-Use the same Arduino15 data dir as the IDE so the 3.3.12 core is reused.
+arduino-cli installs the profile's core (`3.3.12-pm1`, from its `platform_index_url`) and libraries by itself.
 
 Graphics library: **GFX Library for Arduino** (`Arduino_GFX`), pinned in `sketch.yaml`. With the IDE, install it in this sketchbook's `libraries` folder.
 
@@ -66,7 +66,7 @@ arduino-cli monitor -p COMx -c baudrate=115200
 
 `scripts/build-firmware.ps1` is that compile with outputs in `build/esp32.esp32.XIAO_ESP32S3`. To build on a build PC instead and copy the outputs back: `scripts/remote-build.ps1` (`-WorkingTree` for uncommitted changes; README, "Remote build"). Never change arduino-cli's global config on a build PC.
 
-Host tests: `bash tests/host/run.sh` (g++, no board) builds `tests/host/test_json.cpp` against `json_util.h`, `pages.h` and `recipes.h`, `tests/host/test_font.cpp` against `font.h`, the atlases and `status_text.h` (the glyph walk and its clipping, bad UTF-8, every status screen inside its ring), `tests/host/test_fill_dim.cpp` against `fill_dim.h` (the Fill dim level mapping), `tests/host/test_power.cpp` against `power_policy.h` (when power saving applies), and the Wi-Fi tests against `wifi_list.h` and `wifi_join.h`, with minimal Arduino stubs in `tests/host/stubs/` (`String`, `Stream`, an in-memory `Preferences`). `build.yml` runs it inside the `compile` job. Extend the stubs only as far as a header under test needs; do not include hardware headers there.
+Host tests: `bash tests/host/run.sh` (g++, no board) builds `tests/host/test_json.cpp` against `json_util.h`, `pages.h` and `recipes.h`, `tests/host/test_font.cpp` against `font.h`, the atlases and `status_text.h` (the glyph walk and its clipping, bad UTF-8, every status screen inside its ring), `tests/host/test_fill_dim.cpp` against `fill_dim.h` (the Fill dim level mapping), `tests/host/test_power.cpp` against `power_policy.h` (when power saving applies, and the power management locks that carry it out), and the Wi-Fi tests against `wifi_list.h` and `wifi_join.h`, with minimal Arduino stubs in `tests/host/stubs/` (`String`, `Stream`, an in-memory `Preferences`). `build.yml` runs it inside the `compile` job. Extend the stubs only as far as a header under test needs; do not include hardware headers there.
 
 Replace `COMx` with the XIAO port (`arduino-cli board list`, typically COM4 on HWCDC). First flash on a new S3 may need BOOT held while plugging USB. After HWCDC is on the chip, later uploads use DTR on that same COM — no BOOT.
 
@@ -85,7 +85,8 @@ Changelog: when `FIRMWARE_VERSION` changes, add a `### X.Y.Z — YYYY-MM-DD` hea
 - File → Open this folder (`hue-round-switch.ino`)
 - Board: `XIAO_ESP32S3` (esp32)
 - PSRAM: OPI PSRAM. USB CDC on boot: Enabled. USB Mode: Hardware CDC and JTAG. Flash: 8 MB. `SERIAL_DEBUG` in `config.h`.
-- Libraries: ESP32 core + Arduino_GFX from this sketchbook. Not LVGL. Not TFT_eSPI.
+- Core: add the index URL from `sketch.yaml` in Preferences > Additional boards manager URLs and install esp32 `3.3.12-pm1` (README, "Core"). Do not accept the stock `3.3.12` "update".
+- Libraries: Arduino_GFX from this sketchbook. Not LVGL. Not TFT_eSPI.
 
 ## Pages (not GPIO)
 

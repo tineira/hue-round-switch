@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <atomic>
 #include "hue.h"
+#include "pm_lock.h"
 #include "log.h"
 #include "pages.h"
 #include "recipes.h"
@@ -997,6 +998,9 @@ inline bool hueLinkDue() { return (long)(millis() - gLinkNextMs) >= 0; }
 inline std::atomic<bool> gHueWorkerBusy{false};
 
 inline void hueWorkerPass() {
+  // Power management (pm_lock.h): the pass (TLS, mDNS, a snapshot stream) runs at full speed and
+  // the chip does not light-sleep inside it. The idle pass at READY holds it for microseconds.
+  PM_HOLD();
   struct Busy {
     Busy() { gHueWorkerBusy = true; }
     ~Busy() { gHueWorkerBusy = false; }
@@ -1063,15 +1067,18 @@ inline uint32_t hueWorkerWaitMs() {
   return 5000;
 }
 
-// Any task: the worker has nothing to do and nothing scheduled (no pass running, no user,
-// refresh or snapshot job queued, the link ready, so no setup or probe deadline). Only then may
-// the loop light-sleep (POWER_LIGHT_SLEEP builds).
+// Any task: the worker has nothing to do (no pass running, no user, refresh or snapshot job
+// queued) and the link is ready or unreachable. Only then may the loop light-sleep (power.h).
+// An unreachable Bridge does not keep the chip awake between probes: with tickless idle the
+// worker's own timeout (hueWorkerWaitMs) keeps time across light sleep, so the probe runs when
+// due, inside a pass that holds the PM locks. Setup and pairing count as busy (their steps come
+// every second or faster).
 inline bool hueJobWorkerIdle() {
   portENTER_CRITICAL(&gHueJobMux);
   const bool queued = gHueUserSet || gHueBgSet;
   portEXIT_CRITICAL(&gHueJobMux);
   return !queued && !gHueUserRunning && !gHueWorkerBusy && gHueSnapReqSeq == gHueSnapDoneSeq &&
-         hueLinkUsable() && gHueLink != LINK_UNREACHABLE;
+         hueLinkUsable();  // LINK_READY or LINK_UNREACHABLE (hue.h)
 }
 
 inline void hueJobTask(void * /*arg*/) {

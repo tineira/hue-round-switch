@@ -23,7 +23,7 @@ The sketch folder must be named `hue-round-switch` (GitHub checkout). A worktree
 
 ## Flash map
 
-`build/esp32.esp32.XIAO_ESP32S3/flash_args` from `arduino-cli compile --profile xiao-s3 --export-binaries` on Arduino-ESP32 **3.3.12** (same as `platform.txt` upload recipe; `XIAO_ESP32S3.build.bootloader_addr=0x0`):
+`build/esp32.esp32.XIAO_ESP32S3/flash_args` from `arduino-cli compile --profile xiao-s3 --export-binaries` on Arduino-ESP32 **3.3.12-pm1** (README, "Core"; same as `platform.txt` upload recipe; `XIAO_ESP32S3.build.bootloader_addr=0x0`):
 
 ```
 --flash-mode dio --flash-freq 80m --flash-size 8MB

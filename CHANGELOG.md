@@ -4,6 +4,11 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.14.0 — 2026-12-18
+
+- The Round lasts several times longer on battery. While the screen is dark and nothing is happening, it now sleeps between Wi-Fi checks and stays on your network. Your first touch wakes it at full speed, so taps, dimming and swipes respond as before. Connected to a computer, it works as before.
+- If you plug the switch into a computer while its screen is dark, the computer can take up to about 20 seconds to find it. Touch the screen to make it show up at once.
+
 ### 0.13.0 — 2026-12-17
 
 - The Round lasts much longer on battery. While the screen is dark it saves power on Wi-Fi and runs slower; your first touch wakes it at full speed, so taps, dimming and swipes respond as before. Connected to a computer, it works as before.
