@@ -11,14 +11,6 @@
 
 static const size_t kUsbLineMax = 320;
 
-// A USB reply or Improv packet is written only to a host that is there (hostSeen: the core's SOF
-// monitor) and only when the TX ring has room for all of it (room: Serial.availableForWrite()).
-// Otherwise it is dropped and the host asks again: a plain write waits up to 20 x the TX timeout
-// for a host that does not read, with the loop stopped (TIN-1797, from TIN-1798).
-inline bool usbTxFits(bool hostSeen, int room, size_t n) {
-  return hostSeen && room >= 0 && static_cast<size_t>(room) >= n;
-}
-
 enum UsbLineEvent : uint8_t { USB_LINE_NONE = 0, USB_LINE_READY, USB_LINE_LONG };
 
 struct UsbLineReader {

@@ -153,19 +153,7 @@ static void testHueNet() {
   CHECK_STR(hueNetReply(HUENET_OK), "HUEOK net");
 }
 
-// TIN-1797: replies are written whole to a host that is there, or not at all.
-static void testTxFits() {
-  CHECK(usbTxFits(true, 100, 100));
-  CHECK(usbTxFits(true, 101, 100));
-  CHECK(!usbTxFits(true, 99, 100));  // never part of a reply
-  CHECK(!usbTxFits(false, 2048, 1));  // no host: dropped, whatever the ring says
-  CHECK(!usbTxFits(true, -1, 0));     // no ring reading
-  CHECK(usbTxFits(true, 0, 0));
-  CHECK(!usbTxFits(true, 320, kUsbLineMax + 2));  // a full line plus '\n' and margin
-}
-
 int main() {
-  testTxFits();
   testLineLength();
   testPctDecode();
   testHueNet();
