@@ -180,7 +180,72 @@ static void testEstimate() {
   CHECK_EQ(powerEstMa(-1, 60, h, 800), -1);
 }
 
+// PM core spike (TIN-1793): the locks and the wait follow powerDecide's answer. Over every
+// combination of the inputs: the loop gives up both locks only when the policy allows light
+// sleep, never forbids sleep without holding the awake lock, and full speed is held whenever
+// the policy wants the CPU fast.
+static void testPmPlan() {
+  for (uint32_t bits = 0; bits < (1u << 15); bits++) {
+    PowerIn in;
+    memset(&in, 0, sizeof(in));
+    bool *f[] = {&in.usbHost,     &in.battery,     &in.forceBattery, &in.screenDark,  &in.quietBoot,
+                 &in.wifiUp,      &in.wifiJoining, &in.usbWifiBusy,  &in.updating,    &in.otaWaiting,
+                 &in.touch,       &in.consoleBusy, &in.hueBusy,      &in.battEmpty,   &in.modemOnly};
+    for (int i = 0; i < 15; i++) {
+      *f[i] = (bits >> i) & 1u;
+    }
+    in.lightSleepBuilt = true;  // POWER_PM builds set it
+    const PowerOut o = powerDecide(in);
+    const PowerPmPlan p = powerPmPlan(o);
+    const bool sleep = o.wait == POWER_WAIT_SLEEP;
+    CHECK_EQ(p.awake, !sleep);
+    CHECK_EQ(p.touchWake, sleep);
+    if (sleep) {
+      CHECK(!p.cpuMax);
+      CHECK_EQ(p.waitMs, kPowerPmWaitMs);
+    } else {
+      CHECK_EQ(p.cpuMax, !o.slowCpu);
+      CHECK_EQ(p.waitMs, o.wait == POWER_WAIT_LOOP ? kPowerLoopWaitMs : 0);
+    }
+    // Light sleep only on battery, dark, on a network, with nothing in flight.
+    if (sleep) {
+      CHECK(o.onBattery && in.screenDark && in.wifiUp && !in.touch && !in.consoleBusy && !in.hueBusy &&
+            !in.updating && !in.usbWifiBusy && !in.wifiJoining && !in.otaWaiting && !in.battEmpty &&
+            !in.quietBoot && !in.modemOnly);
+    }
+  }
+  // The idle switch on the wall: no lock, the loop blocks a second at a time.
+  const PowerPmPlan p = powerPmPlan(powerDecide(idleOnBattery(true)));
+  CHECK(!p.cpuMax);
+  CHECK(!p.awake);
+  CHECK_EQ(p.waitMs, 1000);
+  // Lit, or on USB: both locks, no wait (as #37 at 240 MHz).
+  PowerIn lit = idleOnBattery(true);
+  lit.screenDark = false;
+  const PowerPmPlan q = powerPmPlan(powerDecide(lit));
+  CHECK(q.cpuMax);
+  CHECK(q.awake);
+  CHECK_EQ(q.waitMs, 0);
+  // The PM frequencies: the minimum is the undivided XTAL, the maximum what the lit screen runs at today.
+  CHECK_EQ(kPowerPmMinMhz, 40);
+  CHECK_EQ(kPowerPmMaxMhz, kPowerCpuFullMhz);
+  // The loop's block stays well inside the 5 s task watchdog.
+  CHECK(kPowerPmWaitMs * 4 <= 5000);
+}
+
+static void testPmSleepPct() {
+  CHECK_EQ(powerPmSleepPct(0, 0), -1);
+  CHECK_EQ(powerPmSleepPct(0, 1000), 0);
+  CHECK_EQ(powerPmSleepPct(930, 1000), 93);
+  CHECK_EQ(powerPmSleepPct(2000, 1000), 100);  // clamped (callback and loop clocks differ a little)
+  // A week on battery in microseconds does not overflow.
+  const uint64_t week = 7ULL * 24ULL * 3600ULL * 1000000ULL;
+  CHECK_EQ(powerPmSleepPct(week / 2, week), 50);
+}
+
 int main() {
+  testPmPlan();
+  testPmSleepPct();
   testIdle();
   testUsbAndNoBattery();
   testScreenAwake();
