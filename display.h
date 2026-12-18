@@ -144,9 +144,12 @@ inline constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 // Loop task only.
 inline void powerCpuFull();
 
-// analogWrite (LEDC) + hold so the UART does not drive it HIGH again.
+// analogWrite (LEDC) + hold so the UART does not drive it HIGH again. Off (duty 0, then the pad
+// held) needs no clock, and the loop asserts it on every dark pass, so only on takes full speed.
 inline void displayBl(bool on) {
-  powerCpuFull();
+  if (on) {
+    powerCpuFull();
+  }
   const gpio_num_t pin = static_cast<gpio_num_t>(kPinLcdBl);
   gpio_hold_dis(pin);
   pinMode(kPinLcdBl, OUTPUT);
