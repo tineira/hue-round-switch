@@ -118,6 +118,35 @@ inline PowerPmPlan powerPmPlan(const PowerOut &o) {
   return p;
 }
 
+// USB listen window (POWER_PM builds; as hue-round-switch#40, TIN-1797): light sleep turns the USB
+// port off, so a computer plugged into a sleeping switch never sees it. Every
+// kPowerUsbListenEveryMs the loop stays awake for kPowerUsbListenMs, long enough for a host to see
+// the port (attach debounce 100 ms, then a reset) and start sending frames; from then on the USB
+// host counts. Cost: about 2.5% of the time awake.
+static const uint32_t kPowerUsbListenEveryMs = 20000;
+static const uint32_t kPowerUsbListenMs = 500;
+
+// The window over a plan that may sleep (p.awake false): inside the window the loop holds its
+// no-sleep lock and polls every kPowerLoopWaitMs; outside it, the block ends at the next window.
+// nowMs: millis(), read right before the block. A plan that holds the awake lock is returned as is.
+inline PowerPmPlan powerPmUsbListen(PowerPmPlan p, uint32_t nowMs) {
+  if (p.awake) {
+    return p;
+  }
+  const uint32_t phase = nowMs % kPowerUsbListenEveryMs;
+  if (phase < kPowerUsbListenMs) {
+    p.awake = true;
+    p.waitMs = kPowerLoopWaitMs;
+    p.touchWake = false;
+    return p;
+  }
+  const uint32_t untilNext = kPowerUsbListenEveryMs - phase;
+  if (untilNext < p.waitMs) {
+    p.waitMs = untilNext;
+  }
+  return p;
+}
+
 // Debug readout (POWER_PM builds): % of the time on battery spent in light sleep. -1: not on
 // battery yet.
 inline int powerPmSleepPct(uint64_t sleptUs, uint64_t onBatteryUs) {

@@ -410,7 +410,11 @@ inline uint32_t gPmDbgBattSleepsAtStart = 0;
 inline uint64_t gPmDbgMinSleptAtStart = 0;
 inline uint32_t gPmDbgMin[5] = {0, 0, 0, 0, 0};  // sleeps, timer, gpio, wifi, other at the minute's start
 
-inline void powerPmDbgTick(unsigned long now, const PowerOut &o, bool dark, int battPct, int battMv) {
+inline uint32_t gPmDbgPasses = 0;  // loop passes (powerTick calls) since boot
+
+inline void powerPmDbgTick(unsigned long now, const PowerOut &o, const PowerIn &in, int battPct, int battMv) {
+  const bool dark = in.screenDark;
+  gPmDbgPasses++;
   const uint64_t nowUs = esp_timer_get_time();
   const uint64_t slept = gPmSleptUs;
   // POWER_ON_USB (a test bench): counts from the first pass the policy applies, cell or not.
@@ -467,11 +471,13 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, bool dark, int 
     const bool polled = pollEnd != 0;
     const long agoMs = static_cast<long>(now - pollEnd);  // the job may finish after this pass began
     LOG("power: dark s%d k%d w%d d%d b%d, wifi ps %s, pm max %lu MHz; last console poll %lds ago, rtt %lums, "
-        "code %d\n",
+        "code %d; passes %lu, wifi %s, console %s, hue %s, log dropped %lu\n",
         gPowerDbgSleepPct, gPowerDbgWakesPerMin, gPowerDbgWifiDrops, gPowerDbgDtim, gPowerDbgBeaconTu,
         gPowerPs == WIFI_PS_NONE ? "off" : (gPowerPs == WIFI_PS_MAX_MODEM ? "max modem" : "min modem"),
         static_cast<unsigned long>(gPmMaxMhz), polled ? (agoMs < 0 ? 0L : agoMs / 1000L) : -1L,
-        static_cast<unsigned long>(gPowerDbgPollRttMs), static_cast<int>(gPowerDbgPollCode));
+        static_cast<unsigned long>(gPowerDbgPollRttMs), static_cast<int>(gPowerDbgPollCode),
+        static_cast<unsigned long>(gPmDbgPasses), in.wifiUp ? "up" : "down", in.consoleBusy ? "busy" : "idle",
+        in.hueBusy ? "busy" : "idle", static_cast<unsigned long>(gLogDropped));
   }
 }
 #endif
@@ -489,14 +495,15 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
 #if POWER_PM_DARK_MAX_MHZ
   powerPmMax(o.slowCpu ? POWER_PM_DARK_MAX_MHZ : kPowerPmMaxMhz);
 #endif
-  const PowerPmPlan p = powerPmPlan(o);
+  // A fresh time for the USB listen window (the pass may have run a battery reading since `now`).
+  const PowerPmPlan p = powerPmUsbListen(powerPmPlan(o), static_cast<uint32_t>(millis()));
 #if POWER_ON_USB
   powerPmUsbHold(in.usbHost);  // before the loop lets go of its own locks
 #endif
   powerPmCpu(p.cpuMax);
   powerPmAwake(p.awake);
 #if SERIAL_DEBUG
-  powerPmDbgTick(now, o, in.screenDark, battPct, battMv);
+  powerPmDbgTick(now, o, in, battPct, battMv);
 #else
   (void)now;
   (void)battPct;

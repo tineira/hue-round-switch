@@ -16,6 +16,7 @@ static const int kLogTxReserve = 512;
 #if SERIAL_DEBUG
 
 #include <Arduino.h>
+#include <HWCDC.h>
 #include <stdarg.h>
 
 // Debug log lines never wait for the USB host. A host that stays plugged in but stops reading
@@ -28,6 +29,12 @@ static const int kLogTxReserve = 512;
 inline void logWrite(const char *s, size_t n, bool newline) {
   const size_t need = n + (newline ? 1 : 0);
   if (!need) {
+    return;
+  }
+  // No USB host seen (the IDF's SOF watchdog, a static read): drop without touching the TX lock
+  // or the ring (TIN-1798: a bench board whose USB link died must never wait on Serial).
+  if (!HWCDC::isPlugged()) {
+    gLogDropped++;
     return;
   }
   const int room = Serial.availableForWrite() - kLogTxReserve;

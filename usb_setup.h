@@ -1,6 +1,7 @@
 #pragma once
 
 #include <WiFi.h>
+#include <HWCDC.h>
 #include <esp_wifi.h>
 #include <string.h>
 #include "console.h"
@@ -62,9 +63,18 @@ inline unsigned long gImprovScanKickAt = 0;
 
 inline bool usbWifiBusy() { return gImprovConnecting || gImprovScanPending; }
 
+// Replies go only to a host that is there and has ring room for all of the reply; otherwise the
+// reply is dropped (the host asks again) instead of waiting up to 20 x the TX timeout (HWCDC
+// write's backpressure cap) with the loop stopped (TIN-1798).
+inline bool usbTxRoom(size_t n) { return HWCDC::isPlugged() && Serial.availableForWrite() >= (int)n; }
+
 inline void usbReply(const char *line) {
-  Serial.print(line);
-  Serial.print('\n');
+  const size_t n = strlen(line);
+  if (!usbTxRoom(n + 1)) {
+    return;
+  }
+  Serial.write((const uint8_t *)line, n);
+  Serial.write((uint8_t)'\n');
 }
 
 inline void improvSend(uint8_t type, const uint8_t *data, uint8_t len) {
@@ -87,6 +97,9 @@ inline void improvSend(uint8_t type, const uint8_t *data, uint8_t len) {
   pkt[n] = (uint8_t)(sum & 0xFF);
   pkt[n + 1] = '\n';
   // No Serial.flush(): on HWCDC it can hang TX until the host reads.
+  if (!usbTxRoom(n + 2)) {
+    return;
+  }
   Serial.write(pkt, n + 2);
 }
 
