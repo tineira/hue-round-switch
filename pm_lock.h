@@ -3,8 +3,10 @@
 // Power management locks (0.14.0, TIN-1797). The core (`esp32:esp32 3.3.12-pm1`, sketch.yaml) is
 // built with CONFIG_PM_ENABLE and CONFIG_FREERTOS_USE_TICKLESS_IDLE: after power.h calls
 // esp_pm_configure(), the IDF light-sleeps by itself whenever every task is blocked and no lock
-// is held, and lowers the CPU (and the APB clock with it) to kPowerPmMinMhz when no lock asks for
-// full speed. Work that must not sleep, or must run at full speed, holds the locks.
+// is held. It runs a core at full speed while any task runs there (its own "rtos" lock) and lowers
+// the CPU, and below 80 MHz the APB clock with it, to kPowerPmMinMhz while both cores idle and no
+// lock asks for full speed. Work that must not sleep, or whose peripheral keeps working while its
+// task waits (SPI DMA, the ADC), holds the locks.
 //
 // PM_HOLD() holds both work locks until the end of the enclosing scope: the Hue worker's pass,
 // the console job (poll, register, update download), the battery reading. The loop has its own
@@ -26,13 +28,15 @@ inline esp_pm_lock_handle_t gPmWorkAwake = nullptr;  // ESP_PM_NO_LIGHT_SLEEP: n
 
 // Once, in setup, before the tasks start. Before this, PM_HOLD() holds nothing (and the IDF
 // does not light-sleep yet: power.h configures it after).
-inline void pmLocksBegin() {
-  if (!gPmWorkCpu) {
-    esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "work-cpu", &gPmWorkCpu);
+// Returns false if a lock could not be made (power.h then leaves power management off).
+inline bool pmLocksBegin() {
+  if (!gPmWorkCpu && esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "work-cpu", &gPmWorkCpu) != ESP_OK) {
+    gPmWorkCpu = nullptr;
   }
-  if (!gPmWorkAwake) {
-    esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "work-awake", &gPmWorkAwake);
+  if (!gPmWorkAwake && esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "work-awake", &gPmWorkAwake) != ESP_OK) {
+    gPmWorkAwake = nullptr;
   }
+  return gPmWorkCpu && gPmWorkAwake;
 }
 
 struct PmHold {

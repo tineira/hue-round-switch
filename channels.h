@@ -69,7 +69,9 @@ inline void bootPoll(unsigned long now) {
   }
   gBoot.stable = reading;
   if (reading == LOW) {
-    gBoot.pressStartMs = now;
+    // From the first reading that saw it down: while dark on battery the loop runs about once a
+    // second, so the debounce alone would add a second to the 3 s hold.
+    gBoot.pressStartMs = gBoot.lastChangeMs ? gBoot.lastChangeMs : now;
     gBoot.longPressHandled = false;
     return;
   }

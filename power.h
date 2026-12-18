@@ -14,9 +14,16 @@
 // - Wi-Fi power save: NONE by default and while joining, scanning, Improv or an update; MIN_MODEM
 //   on battery while the screen is dark and the network is up. The setup and driver restart paths
 //   set NONE through powerWifiPsNone(); the loop moves to MIN_MODEM when the policy allows it.
-// - The APB clock follows the CPU below 80 MHz. The display SPI and the backlight are set up for
-//   an 80 MHz APB, so the loop takes full speed (powerCpuFull()) before the panel wakes or
-//   anything is sent to it (display.h), and the ADC reads under PM_HOLD() (battery.h).
+// - Clocks: the IDF holds full speed on a core while any task runs there (its own "rtos" lock,
+//   pm_impl.c); the CPU drops to kPowerPmMinMhz only while both cores idle, and below 80 MHz the
+//   APB clock drops with it. So a peripheral that keeps working while its task waits needs a lock:
+//   the display SPI (a frame waits on DMA) takes full speed through powerCpuFull() (display.h),
+//   the ADC reads under PM_HOLD() (battery.h). The backlight LEDC and the touch I2C run from the
+//   XTAL in this core and do not depend on the APB.
+// - USB: light sleep turns the USB Serial/JTAG pad off (ESP-IDF sleep_modes.c, sleep_console.c; the
+//   S3 has no USB wake), so a computer plugged into a sleeping switch never sees it. The loop stays
+//   awake for a short window every 20 s (power_policy.h powerPmUsbListen); once the computer sends
+//   frames, the core's USB monitor and the USB host rule keep the switch awake.
 // - "Charge battery" (battery.h) sleeps by hand with powerLightSleep(): minutes at a time with the
 //   radio off, timer and touch wakes.
 
@@ -33,8 +40,8 @@
 #include "power_policy.h"
 #include "touch.h"
 
-// The touch INT's interrupt is this file's (powerPmBegin): nothing else attaches one to that pin
-// (perf.h's edge hook, perfBegin(), is not called).
+// The touch INT's interrupt is this file's (powerPmBegin). perf.h's edge hook (perfBegin(), from
+// touchBegin()) no longer attaches one.
 
 inline wifi_ps_type_t gPowerPs = WIFI_PS_NONE;  // what this firmware last asked the driver for
 inline bool gPowerPsKnown = false;
@@ -66,8 +73,15 @@ inline bool gPmLoopAwakeHeld = false;
 inline TaskHandle_t gPmLoopTask = nullptr;
 inline bool gPmReady = false;  // esp_pm_configure() succeeded
 
-// Debug readout: light sleep time and wakes, from the IDF's sleep exit callback (idle task,
-// inside the PM's critical section: counters only). Read by the loop.
+#if SERIAL_DEBUG && CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+#define POWER_PM_SLEEP_STATS 1
+#else
+#define POWER_PM_SLEEP_STATS 0
+#endif
+// Debug readout (debug builds only): light sleep time and wakes, from the IDF's sleep exit
+// callback (idle task, inside the PM's critical section: counters only). The loop reads them
+// under gPmStatsMux, so the 64-bit time is never read half written.
+inline portMUX_TYPE gPmStatsMux = portMUX_INITIALIZER_UNLOCKED;
 inline volatile uint64_t gPmSleptUs = 0;
 inline volatile uint32_t gPmSleeps = 0;
 inline volatile uint32_t gPmWakeTimer = 0;
@@ -145,14 +159,18 @@ static void IRAM_ATTR powerPmTouchIsr() {
   }
 }
 
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+#if POWER_PM_SLEEP_STATS
+// Runs after the flash cache is back (esp_pm_execute_exit_sleep_callbacks), so the call to
+// esp_sleep_get_wakeup_cause() in flash is safe; IRAM keeps the counter part short.
 static esp_err_t IRAM_ATTR powerPmSleepExit(int64_t sleptUs, void * /*arg*/) {
   if (sleptUs <= 0) {
     return ESP_OK;  // the IDF did not sleep this time (too short, or refused)
   }
+  const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  portENTER_CRITICAL_ISR(&gPmStatsMux);
   gPmSleptUs = gPmSleptUs + static_cast<uint64_t>(sleptUs);
   gPmSleeps = gPmSleeps + 1;
-  switch (esp_sleep_get_wakeup_cause()) {
+  switch (cause) {
     case ESP_SLEEP_WAKEUP_TIMER:
       gPmWakeTimer = gPmWakeTimer + 1;
       break;
@@ -166,6 +184,7 @@ static esp_err_t IRAM_ATTR powerPmSleepExit(int64_t sleptUs, void * /*arg*/) {
       gPmWakeOther = gPmWakeOther + 1;
       break;
   }
+  portEXIT_CRITICAL_ISR(&gPmStatsMux);
   return ESP_OK;
 }
 #endif
@@ -175,10 +194,20 @@ static esp_err_t IRAM_ATTR powerPmSleepExit(int64_t sleptUs, void * /*arg*/) {
 // sleeps or slows down during the boot.
 inline void powerPmBegin() {
   gPmLoopTask = xTaskGetCurrentTaskHandle();
-  pmLocksBegin();
-  esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "loop-cpu", &gPmLoopCpu);
-  esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "loop-awake", &gPmLoopAwake);
+  const bool workLocks = pmLocksBegin();
+  const bool loopLocks =
+      esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "loop-cpu", &gPmLoopCpu) == ESP_OK &&
+      esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "loop-awake", &gPmLoopAwake) == ESP_OK;
   powerCpuFull();
+  // The touch INT: an interrupt that wakes the loop, masked until a wait arms it.
+  attachInterrupt(digitalPinToInterrupt(kPinTouchInt), powerPmTouchIsr, FALLING);
+  gpio_intr_disable(static_cast<gpio_num_t>(kPinTouchInt));
+  if (!workLocks || !loopLocks) {
+    // Without every lock, something that must stay awake could not: no power management at all
+    // (the switch runs at full speed and never sleeps, as before 0.13.0).
+    LOGLN("power: pm lock create FAILED: power management off");
+    return;
+  }
   esp_pm_config_t cfg = {};
   cfg.max_freq_mhz = static_cast<int>(kPowerPmMaxMhz);
   cfg.min_freq_mhz = static_cast<int>(kPowerPmMinMhz);
@@ -187,14 +216,11 @@ inline void powerPmBegin() {
   gPmReady = err == ESP_OK;
   LOG("power: pm %d-%d MHz, light sleep: %s\n", cfg.min_freq_mhz, cfg.max_freq_mhz,
       gPmReady ? "on" : esp_err_to_name(err));
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+#if POWER_PM_SLEEP_STATS
   esp_pm_sleep_cbs_register_config_t cbs = {};
   cbs.exit_cb = powerPmSleepExit;
   esp_pm_light_sleep_register_cbs(&cbs);
 #endif
-  // The touch INT: an interrupt that wakes the loop, masked until a wait arms it.
-  attachInterrupt(digitalPinToInterrupt(kPinTouchInt), powerPmTouchIsr, FALLING);
-  gpio_intr_disable(static_cast<gpio_num_t>(kPinTouchInt));
 }
 
 // The loop's wait while it may sleep: up to ms, or until the touch INT goes low. The IDF
@@ -207,8 +233,11 @@ inline void powerPmWaitSleep(uint32_t ms) {
   gpio_wakeup_enable(pin, GPIO_INTR_LOW_LEVEL);  // also sets the pin's interrupt to low level
   esp_sleep_enable_gpio_wakeup();
   gpio_intr_enable(pin);
-  const uint32_t touched = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms));
+  uint32_t touched = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms));
   gpio_intr_disable(pin);
+  // A touch between the timeout and the line above notified the loop after the take: take it now,
+  // so no notification stays pending across the pass.
+  touched += ulTaskNotifyTake(pdTRUE, 0);
   gpio_wakeup_disable(pin);
   gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);
   if (touched) {
@@ -238,7 +267,10 @@ inline uint32_t gPmDbgMin[5] = {0, 0, 0, 0, 0};  // sleeps, timer, gpio, wifi, o
 
 inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, int battMv) {
   const uint64_t nowUs = esp_timer_get_time();
+  portENTER_CRITICAL(&gPmStatsMux);
   const uint64_t slept = gPmSleptUs;
+  const uint32_t cur[5] = {gPmSleeps, gPmWakeTimer, gPmWakeGpio, gPmWakeWifi, gPmWakeOther};
+  portEXIT_CRITICAL(&gPmStatsMux);
   if (o.onBattery && battPct >= 0) {
     if (!gPowerBattRun) {
       gPowerBattRun = true;
@@ -262,7 +294,6 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, in
   if (span < kPowerLogMs) {
     return;
   }
-  const uint32_t cur[5] = {gPmSleeps, gPmWakeTimer, gPmWakeGpio, gPmWakeWifi, gPmWakeOther};
   uint32_t d[5];
   for (int i = 0; i < 5; i++) {
     d[i] = cur[i] - gPmDbgMin[i];
@@ -273,11 +304,11 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, in
   const int minPct = powerPmSleepPct(minSlept, static_cast<uint64_t>(span) * 1000ULL);  // span > 0 here
   const unsigned long onBattMin = gPowerBattRun ? (now - gPowerBattMs) / 60000UL : 0;
   const int estMa = gPowerBattRun ? powerEstMa(gPowerBattPct, battPct, now - gPowerBattMs, kPowerDbgCapMah) : -1;
-  LOG("power: %s, pm %s, wifi ps %s, cpu %lu MHz, asleep %d%% this minute (%lu sleeps, avg %lu ms; wakes: "
+  LOG("power: %s, pm %s, wifi ps %s, loop cpu lock %s, asleep %d%% this minute (%lu sleeps, avg %lu ms; wakes: "
       "%lu timer, %lu touch, %lu wifi, %lu other), %d%% since on battery; wifi drops %d; on battery %lu min, "
       "%d -> %d mV, %d -> %d%%, est %d mA\n",
       o.onBattery ? "battery" : "usb", gPmReady ? "on" : "OFF", gPowerPs == WIFI_PS_NONE ? "off" : "min modem",
-      static_cast<unsigned long>(getCpuFrequencyMhz()), minPct, static_cast<unsigned long>(d[0]),
+      gPmLoopCpuHeld ? "held" : "free", minPct, static_cast<unsigned long>(d[0]),
       static_cast<unsigned long>(d[0] ? minSlept / 1000ULL / d[0] : 0), static_cast<unsigned long>(d[1]),
       static_cast<unsigned long>(d[2]), static_cast<unsigned long>(d[3]), static_cast<unsigned long>(d[4]),
       gPowerDbgSleepPct, gPowerDbgWifiDrops, onBattMin, gPowerBattMv, battMv, gPowerBattPct, battPct, estMa);
@@ -294,7 +325,7 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
   }
   gPowerLast = o;
   powerWifiPsSet(o.modemSleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE, false);
-  const PowerPmPlan p = powerPmPlan(o);
+  const PowerPmPlan p = powerPmUsbListen(powerPmPlan(o), static_cast<uint32_t>(now));
   powerPmCpu(p.cpuMax);
   powerPmAwake(p.awake);
 #if SERIAL_DEBUG

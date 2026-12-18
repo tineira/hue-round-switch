@@ -74,9 +74,13 @@ static void IRAM_ATTR perfTouchEdgeIsr() {
   }
 }
 
+// Since 0.14.0 (TIN-1797) the touch INT's interrupt belongs to power.h (it wakes the loop from
+// light sleep), so this hook is not attached: touch times count from when the loop sees the touch,
+// and the "touch -> hue result" line is not printed (gPerfLastEdgeUs stays 0).
 inline void perfBegin(int touchIntPin) {
-  attachInterrupt(digitalPinToInterrupt(touchIntPin), perfTouchEdgeIsr, FALLING);
-  LOGLN("[disp] timing on");
+  (void)touchIntPin;
+  (void)perfTouchEdgeIsr;
+  LOGLN("[disp] timing on (no touch INT edge: power.h owns the pin)");
 }
 
 inline void perfLogMs(const char *prefix, const char *name, uint32_t us) {

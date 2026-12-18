@@ -139,18 +139,22 @@ inline constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 // D6 = GPIO43 = U0TXD. Pull-up R18 on the Round: if the pad floats, the backlight stays ON.
-// power.h: full CPU speed and no light sleep until the next loop pass. The display SPI and the
-// backlight LEDC are clocked from the APB, which is 80 MHz only at full speed (TIN-1774, TIN-1797).
-// Loop task only.
+// power.h: full CPU speed and no light sleep until the next loop pass. The display SPI is clocked
+// from the APB, which drops below 80 MHz when both cores idle and no lock asks for full speed
+// (TIN-1797); a frame waits on DMA, so dispCommit() takes it. Loop task only.
 inline void powerCpuFull();
 
-// analogWrite (LEDC) + hold so the UART does not drive it HIGH again. Off (duty 0, then the pad
-// held) needs no clock, and the loop asserts it on every dark pass, so only on takes full speed.
+// analogWrite (LEDC, from the XTAL in this core) + hold so the UART does not drive it HIGH
+// again. The loop asks for off on every dark pass (ui.h): when it is off already, only the hold
+// is set again, so LEDC is not detached and attached once a second.
+inline int8_t gDispBlState = -1;  // -1 unknown (boot), 0 off, 1 on
 inline void displayBl(bool on) {
-  if (on) {
-    powerCpuFull();
-  }
   const gpio_num_t pin = static_cast<gpio_num_t>(kPinLcdBl);
+  if (!on && gDispBlState == 0) {
+    gpio_hold_en(pin);
+    return;
+  }
+  gDispBlState = on ? 1 : 0;
   gpio_hold_dis(pin);
   pinMode(kPinLcdBl, OUTPUT);
   gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_3);

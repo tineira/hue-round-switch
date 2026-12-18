@@ -53,8 +53,21 @@ inline int gBattPct = -1;  // from the smoothed voltage, before hysteresis
 inline unsigned long gBattLastMs = 0;
 inline unsigned long gBattLogMs = 0;
 
+// After light sleep the ADC may not read right at once (TIN-1771: a halt on a charger never
+// restarted, while the boot reading was well above kBattBackPct). Since 0.14.0 the switch
+// light-sleeps between any two readings, so every reading does what the wake check did: the pin's
+// ADC channel set up again, a settle time, a few reads dropped, then the average. Awake and at
+// full speed for all of it (PM_HOLD, pm_lock.h): about 55 ms every kBattPeriodMs.
+static const unsigned long kBattWakeSettleMs = 50;
+static const int kBattWakeDrop = 4;
+
 inline int battReadMv() {
-  PM_HOLD();  // power management (pm_lock.h): the ADC reads at the full APB clock, awake
+  PM_HOLD();
+  analogSetPinAttenuation(kPinBatt, ADC_11db);
+  delay(kBattWakeSettleMs);
+  for (int i = 0; i < kBattWakeDrop; i++) {
+    (void)analogReadMilliVolts(kPinBatt);
+  }
   int32_t sum = 0;
   for (int i = 0; i < kBattSamples; i++) {
     sum += (int32_t)analogReadMilliVolts(kPinBatt);
@@ -104,20 +117,10 @@ inline void battTick(unsigned long now, bool touching, bool radioBusy) {
 
 inline bool battEmpty() { return battPctEmpty(gBattShownPct); }
 
-// A reading for the wake check: averaged, not smoothed (the radio is off).
-// After light sleep the ADC may not read right at once (TIN-1771: a halt on a charger never
-// restarted, while the boot reading was well above kBattBackPct). So: one read as it comes (kept
-// for the log and the debug lines), the pin's ADC channel set up again, a settle time, a few
-// reads dropped, then the usual average.
-static const unsigned long kBattWakeSettleMs = 50;
-static const int kBattWakeDrop = 4;
+// A reading for the wake check: averaged, not smoothed (the radio is off). One read as it comes
+// first (kept for the log and the debug lines), then the settled reading (battReadMv).
 inline bool battBackUp() {
   const int first = (int)analogReadMilliVolts(kPinBatt);
-  analogSetPinAttenuation(kPinBatt, ADC_11db);
-  delay(kBattWakeSettleMs);
-  for (int i = 0; i < kBattWakeDrop; i++) {
-    (void)analogReadMilliVolts(kPinBatt);
-  }
   const int mv = battReadMv();
   const int pct = battPctFromMv((float)mv);
   gBattWakeFirstMv = first;

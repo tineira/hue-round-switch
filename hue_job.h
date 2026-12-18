@@ -1078,7 +1078,7 @@ inline bool hueJobWorkerIdle() {
   const bool queued = gHueUserSet || gHueBgSet;
   portEXIT_CRITICAL(&gHueJobMux);
   return !queued && !gHueUserRunning && !gHueWorkerBusy && gHueSnapReqSeq == gHueSnapDoneSeq &&
-         (hueLinkUsable() || gHueLink == LINK_UNREACHABLE);
+         hueLinkUsable();  // LINK_READY or LINK_UNREACHABLE (hue.h)
 }
 
 inline void hueJobTask(void * /*arg*/) {
