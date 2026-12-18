@@ -63,6 +63,9 @@ static const int kBattWakeDrop = 4;
 
 inline int battReadMv() {
   PM_HOLD();
+  // A read first: the first one at boot sets the pin up as an ADC channel, which the
+  // attenuation call below needs (else the core logs "Pin is not configured as analog channel").
+  (void)analogReadMilliVolts(kPinBatt);
   analogSetPinAttenuation(kPinBatt, ADC_11db);
   delay(kBattWakeSettleMs);
   for (int i = 0; i < kBattWakeDrop; i++) {

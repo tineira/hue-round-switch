@@ -325,7 +325,9 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
   }
   gPowerLast = o;
   powerWifiPsSet(o.modemSleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE, false);
-  const PowerPmPlan p = powerPmUsbListen(powerPmPlan(o), static_cast<uint32_t>(now));
+  // A fresh time for the USB window: the pass may have run a battery reading (about 55 ms) since
+  // `now`, and a stale time would end the block that much into the window.
+  const PowerPmPlan p = powerPmUsbListen(powerPmPlan(o), static_cast<uint32_t>(millis()));
   powerPmCpu(p.cpuMax);
   powerPmAwake(p.awake);
 #if SERIAL_DEBUG

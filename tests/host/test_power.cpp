@@ -266,6 +266,14 @@ static void testUsbListen() {
   const PowerPmPlan q = powerPmPlan(powerDecide(lit));
   const PowerPmPlan r = powerPmUsbListen(q, 100);
   CHECK(r.awake && r.cpuMax && r.waitMs == q.waitMs && !r.touchWake);
+  // The time is read right before the block (power.h): after a 55 ms battery reading late in a
+  // period, the block still ends at the window, and the window keeps its full length.
+  const uint32_t late = kPowerUsbListenEveryMs - 100 + 55;
+  CHECK_EQ(powerPmUsbListen(sleep, late).waitMs, 45);
+  CHECK_EQ(late + powerPmUsbListen(sleep, late).waitMs, kPowerUsbListenEveryMs);
+  // With the time from before the reading, the block would end 55 ms into the window.
+  const uint32_t stale = kPowerUsbListenEveryMs - 100;
+  CHECK(late + powerPmUsbListen(sleep, stale).waitMs - kPowerUsbListenEveryMs == 55);
   // millis() wrap: the window math stays in range.
   const PowerPmPlan w = powerPmUsbListen(sleep, 0xFFFFFFFFu);
   CHECK(w.waitMs >= 1 && w.waitMs <= kPowerPmWaitMs);
