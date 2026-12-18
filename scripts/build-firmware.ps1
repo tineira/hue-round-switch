@@ -9,11 +9,15 @@
   - config.h (gitignored) must exist; if it does not, it is copied from config.example.h (SERIAL_DEBUG 0).
   - -SerialDebug 0 or 1 defines SERIAL_DEBUG on the command line (config.h and log.h only define it when it is not
     defined yet). Without it, config.h decides.
+  - -ExtraDefines NAME=VALUE,... adds preprocessor defines for one build (measuring builds, for example
+    POWER_LIGHT_SLEEP=1 or POWER_ON_USB=1; power.h). They go into the same extra_flags property as
+    SERIAL_DEBUG: two --build-property values for one property would overwrite each other.
   - Outputs: build/esp32.esp32.XIAO_ESP32S3/hue-round-switch.ino.bin, .bootloader.bin, .partitions.bin, .merged.bin, .elf, .map.
 
 .EXAMPLE
   pwsh -NoProfile -File scripts/build-firmware.ps1
   pwsh -NoProfile -File scripts/build-firmware.ps1 -SerialDebug 1
+  pwsh -NoProfile -File scripts/build-firmware.ps1 -SerialDebug 1 -ExtraDefines POWER_LIGHT_SLEEP=1
 #>
 [CmdletBinding()]
 param(
@@ -25,7 +29,9 @@ param(
     # arduino-cli's build folder (objects). Default: arduino-cli's own temp folder for this sketch path.
     [string]$BuildPath,
     # Build everything again (arduino-cli --clean).
-    [switch]$Clean
+    [switch]$Clean,
+    # NAME or NAME=VALUE defines for this build, comma separated or as an array. SERIAL_DEBUG has its own parameter.
+    [string[]]$ExtraDefines = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,9 +54,18 @@ if (-not (Test-Path $config)) {
 $cliArgs = @('compile', '--profile', 'xiao-s3', '--output-dir', $OutputDir)
 if ($BuildPath) { $cliArgs += @('--build-path', [IO.Path]::GetFullPath($BuildPath)) }
 if ($Clean) { $cliArgs += '--clean' }
-if ($SerialDebug -ne -1) {
-    $cliArgs += @('--build-property', "compiler.cpp.extra_flags=-DSERIAL_DEBUG=$SerialDebug",
-                  '--build-property', "compiler.c.extra_flags=-DSERIAL_DEBUG=$SerialDebug")
+$defines = @()
+if ($SerialDebug -ne -1) { $defines += "SERIAL_DEBUG=$SerialDebug" }
+foreach ($d in ($ExtraDefines | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+    if ($d -notmatch '^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.-]+)?$') { throw "build-firmware: bad define '$d' (NAME or NAME=VALUE)" }
+    if ($d -match '^SERIAL_DEBUG(=|$)') { throw 'build-firmware: use -SerialDebug for SERIAL_DEBUG' }
+    $defines += $d
+}
+if ($defines) {
+    $flags = ($defines | ForEach-Object { "-D$_" }) -join ' '
+    $cliArgs += @('--build-property', "compiler.cpp.extra_flags=$flags",
+                  '--build-property', "compiler.c.extra_flags=$flags")
+    Write-Host "build-firmware: defines $($defines -join ' ')"
 }
 $cliArgs += $root
 

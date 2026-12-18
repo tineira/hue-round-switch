@@ -19,6 +19,18 @@
 // - Never give up: without a network, cycle through every credential; restart the Wi-Fi driver
 //   every 30 minutes; restart the chip once per outage after 60 minutes, not while an updated
 //   image waits for its confirmation.
+// - Access points (TIN-1537 items 2 and 3, one table per credential id, up to 3 BSSIDs each):
+//   - Rotation: a join to an access point the scan saw that fails counts against that BSSID; the
+//     next round picks the SSID's access point with the fewest such failures (strongest among
+//     them), so a refusing, rogue or wrong-password access point is passed over whatever the
+//     reason. Every round still tries every credential once.
+//   - Roam window: a failed move (P_MOVE) keeps that BSSID out of roam targets for 15 min, then
+//     30, 60 and 120 (capped), counted apart from rotation failures. A failed move goes back to
+//     the exact access point it left, without a scan.
+//   - An entry clears when the switch joins that credential on that BSSID, goes with its id, and
+//     is pruned after 24 h without a new failure.
+// - The held id: the credential last joined. Kept through leaving, rounds and rejoins (the
+//   switch may go back to it), cleared only when its id goes. Erasing never takes it.
 
 #include <stdint.h>
 #include <string.h>
@@ -44,6 +56,10 @@ static const uint32_t kWifiCycleGapMs = 2000;       // between two rounds withou
 static const uint16_t kWifiScanDwellMs = 120;       // per channel, active, while connected
 static const uint16_t kWifiScanDwellIdleMs = 300;   // per channel, without a network
 static const uint8_t kWifiMaxSeen = 24;             // scan results kept
+static const uint8_t kWifiApFailMax = 3;            // access points remembered per credential
+static const uint32_t kWifiRoamBackoffMinMs = 15UL * 60UL * 1000UL;  // a failed move: first window
+static const uint32_t kWifiRoamBackoffMaxMs = 120UL * 60UL * 1000UL;
+static const uint32_t kWifiApFailForgetMs = 24UL * 60UL * 60UL * 1000UL;  // no new failure this long
 
 // ---------------------------------------------------------------- types
 
@@ -88,6 +104,7 @@ struct JoinIn {
   bool connected;
   int8_t rssi;           // when connected
   uint8_t bssid[6];      // when connected
+  uint8_t channel;       // when connected
   bool joinFailed;       // the driver gave up on the join in flight
   uint32_t lastInputMs;  // last input edge (touch)
   bool inputEdge;        // an input edge since the last tick
@@ -133,6 +150,15 @@ class WifiJoin {
     if (on_ && onId_[0] && credIndex(onId_) < 0) {
       onId_[0] = 0;  // replaced over USB while on it: still connected, id no longer known
     }
+    if (heldId_[0] && credIndex(heldId_) < 0) {
+      heldId_[0] = 0;
+    }
+    // Access point records go with their credential.
+    for (uint8_t i = 0; i < kWifiMaxCreds; i++) {
+      if (apFail_[i].id[0] && credIndex(apFail_[i].id) < 0) {
+        memset(&apFail_[i], 0, sizeof(apFail_[i]));
+      }
+    }
   }
 
   void onScan(const JoinSeen *s, uint8_t n) {
@@ -155,11 +181,13 @@ class WifiJoin {
   // Connected by someone else (Improv) to `id`.
   void adopt(const char *id, uint32_t now) {
     wifiCopyStr(target_, sizeof(target_), id);
-    arrived(now);
+    arrived(now, nullptr);
   }
 
   bool connected() const { return on_; }
   const char *connectedId() const { return on_ ? onId_ : ""; }
+  // The credential last joined, kept while leaving it (see the header). "": none known.
+  const char *heldId() const { return heldId_; }
   bool onBackup() const { return on_ && onRole_ == WIFI_BACKUP; }
   bool joining() const { return phase_ == P_JOIN || phase_ == P_MOVE || phase_ == P_LEAVE || phase_ == P_REJOIN; }
   bool scanning() const { return phase_ == P_SCAN || phase_ == P_ON_SCAN; }
@@ -202,7 +230,7 @@ class WifiJoin {
     if (!on_ && in.connected && target_[0] &&
         (phase_ == P_NEXT || phase_ == P_GAP || phase_ == P_START || phase_ == P_SCAN)) {
       const bool wasScanning = phase_ == P_SCAN;
-      arrived(now);
+      arrived(now, in.bssid);
       if (wasScanning) {
         a.kind = JOIN_SCAN_STOP;
       }
@@ -279,9 +307,10 @@ class WifiJoin {
 
       case P_JOIN:
         if (in.connected) {
-          arrived(now);
+          arrived(now, in.bssid);
         } else if (in.joinFailed || now - phaseAt_ >= kWifiJoinTimeoutMs) {
           noteFailed();
+          apJoinFailed(now);
           phase_ = P_NEXT;
         }
         return a;
@@ -293,6 +322,7 @@ class WifiJoin {
         return a;
 
       case P_ON: {
+        apPrune(now);
         if (!idle(in)) {
           return a;
         }
@@ -328,12 +358,16 @@ class WifiJoin {
         }
         Cand c;
         if (scanPurpose_ == SCAN_ROAM) {
-          if (bestRoam(in.rssi, in.bssid, &c)) {
+          if (bestRoam(in.rssi, in.bssid, now, &c)) {
+            // Where to go back to if the move fails: this credential on this access point.
+            wifiCopyStr(backId_, sizeof(backId_), onId_);
+            memcpy(backBssid_, in.bssid, 6);
+            backChannel_ = in.channel;
             leaveNetwork(now);
             return startJoin(c, P_MOVE, now);
           }
         } else if (firstLeave(now, &c)) {
-          wifiCopyStr(backupId_, sizeof(backupId_), onId_);
+          wifiCopyStr(backId_, sizeof(backId_), onId_);
           leaveNetwork(now);
           return startJoin(c, P_LEAVE, now);
         }
@@ -342,25 +376,40 @@ class WifiJoin {
 
       case P_MOVE:
         if (in.connected) {
-          arrived(now);
+          arrived(now, in.bssid);
         } else if (in.joinFailed || now - phaseAt_ >= kWifiJoinTimeoutMs) {
           noteFailed();
-          phase_ = P_START;
+          apRoamFailed(now);
+          // Back to the access point it left, directly (no scan); if that fails too, a round.
+          const int b = credIndex(backId_);
+          if (b < 0) {
+            phase_ = P_START;
+            return a;
+          }
+          Cand bc;
+          memset(&bc, 0, sizeof(bc));
+          bc.cred = static_cast<uint8_t>(b);
+          bc.seen = true;
+          memcpy(bc.bssid, backBssid_, 6);
+          bc.channel = backChannel_;
+          bc.reason = "back after a failed move";
+          return startJoin(bc, P_REJOIN, now);
         }
         return a;
 
       case P_LEAVE:
         if (in.connected) {
-          arrived(now);
+          arrived(now, in.bssid);
           return a;
         }
         if (in.joinFailed || now - phaseAt_ >= kWifiJoinTimeoutMs) {
           noteFailed();
+          apJoinFailed(now);
           const int t = credIndex(target_);
           if (t >= 0) {
             setBackoff(creds_[t].ssid, now);
           }
-          const int b = credIndex(backupId_);
+          const int b = credIndex(backId_);
           if (b < 0) {
             phase_ = P_START;
             return a;
@@ -373,7 +422,7 @@ class WifiJoin {
 
       case P_REJOIN:
         if (in.connected) {
-          arrived(now);
+          arrived(now, in.bssid);
         } else if (in.joinFailed || now - phaseAt_ >= kWifiJoinTimeoutMs) {
           noteFailed();
           phase_ = P_START;
@@ -390,6 +439,16 @@ class WifiJoin {
       ids[n++] = creds_[plan_[i].cred].id;
     }
     return n;
+  }
+
+  // For tests: the join (rotation) and move (roam window) failures recorded for an access point.
+  uint8_t apJoinFails(const char *id, const uint8_t *bssid) const {
+    const ApFail *e = apFind(id, bssid);
+    return e ? e->joinFails : 0;
+  }
+  uint8_t apRoamFails(const char *id, const uint8_t *bssid) const {
+    const ApFail *e = apFind(id, bssid);
+    return e ? e->roamFails : 0;
   }
 
   // For tests: whether this SSID waits for its backoff.
@@ -416,6 +475,22 @@ class WifiJoin {
     uint32_t delay;
   };
 
+  // One access point of one credential (TIN-1537 items 2 and 3). F1: rotation and the roam window
+  // count apart, so an access point briefly unjoinable after a power cut is not kept out of
+  // roaming for hours.
+  struct ApFail {
+    bool used;
+    uint8_t bssid[6];
+    uint32_t at;        // last failure of either kind: eviction (oldest) and the 24 h prune
+    uint8_t joinFails;  // failed joins in rounds or leaving the backup
+    uint8_t roamFails;  // failed moves
+    uint32_t roamAt;    // last failed move: the window runs from here
+  };
+  struct ApFailSet {
+    char id[kWifiIdMax + 1];  // F3: keyed by credential id, not by slot
+    ApFail e[kWifiApFailMax];
+  };
+
   JoinCred creds_[kWifiMaxCreds];
   uint8_t nCreds_;
   uint32_t nrev_;
@@ -432,7 +507,13 @@ class WifiJoin {
   bool on_;
   char onId_[kWifiIdMax + 1];
   uint8_t onRole_;
-  char backupId_[kWifiIdMax + 1];
+  char backId_[kWifiIdMax + 1];  // what a failed leave or move goes back to
+  uint8_t backBssid_[6];
+  uint8_t backChannel_;
+  char heldId_[kWifiIdMax + 1];
+  ApFailSet apFail_[kWifiMaxCreds];
+  bool targetSeen_;             // the join in flight went to a BSSID the scan saw
+  uint8_t targetBssid_[6];
   uint32_t netDownSince_;
   uint32_t homeDownSince_;
   bool homeDownForce_;
@@ -472,18 +553,20 @@ class WifiJoin {
     return !hasHome() || homeDownForce_ || now - homeDownSince_ >= kWifiBackupAfterMs;
   }
 
-  // Strongest scan entry for ssid, skipping one BSSID (the access point the switch is on).
-  bool seenBest(const char *ssid, const uint8_t *skipBssid, JoinSeen *out) const {
+  // The access point to try for a credential: among the scan's entries for its SSID, the fewest
+  // failed joins, the strongest among those (rotation across rounds, TIN-1537 item 2).
+  bool seenPick(uint8_t cred, JoinSeen *out) const {
     int best = -1;
+    uint8_t bestFails = 0;
     for (uint8_t i = 0; i < nSeen_; i++) {
-      if (strcmp(seen_[i].ssid, ssid) != 0) {
+      if (strcmp(seen_[i].ssid, creds_[cred].ssid) != 0) {
         continue;
       }
-      if (skipBssid && memcmp(seen_[i].bssid, skipBssid, 6) == 0) {
-        continue;
-      }
-      if (best < 0 || seen_[i].rssi > seen_[best].rssi) {
+      const ApFail *e = apFind(creds_[cred].id, seen_[i].bssid);
+      const uint8_t f = e ? e->joinFails : 0;
+      if (best < 0 || f < bestFails || (f == bestFails && seen_[i].rssi > seen_[best].rssi)) {
         best = i;
+        bestFails = f;
       }
     }
     if (best < 0) {
@@ -498,7 +581,7 @@ class WifiJoin {
     c->cred = cred;
     c->reason = reason;
     JoinSeen s;
-    if (seenBest(creds_[cred].ssid, nullptr, &s)) {
+    if (seenPick(cred, &s)) {
       c->seen = true;
       c->rssi = s.rssi;
       memcpy(c->bssid, s.bssid, 6);
@@ -637,31 +720,180 @@ class WifiJoin {
     return any;
   }
 
-  bool bestRoam(int8_t rssi, const uint8_t *bssid, Cand *out) const {
+  // Every seen access point of every listed home credential is a candidate (a healthy mesh node
+  // behind one in its roam window qualifies), except the one the switch is on.
+  bool bestRoam(int8_t rssi, const uint8_t *bssid, uint32_t now, Cand *out) const {
     bool found = false;
     for (uint8_t i = 0; i < nCreds_; i++) {
       const JoinCred &c = creds_[i];
       if (c.dropped || !wifiRoleIsHome(c.role)) {
         continue;
       }
-      JoinSeen s;
-      if (!seenBest(c.ssid, bssid, &s) || s.rssi - rssi < kWifiRoamMarginDb) {
-        continue;
-      }
-      Cand k;
-      memset(&k, 0, sizeof(k));
-      k.cred = i;
-      k.seen = true;
-      k.rssi = s.rssi;
-      memcpy(k.bssid, s.bssid, 6);
-      k.channel = s.channel;
-      k.reason = "stronger home network (+10 dB)";
-      if (!found || k.rssi - out->rssi > kWifiTieDb || (out->rssi - k.rssi <= kWifiTieDb && fixedBefore(k, *out))) {
-        *out = k;
-        found = true;
+      for (uint8_t j = 0; j < nSeen_; j++) {
+        const JoinSeen &s = seen_[j];
+        if (strcmp(s.ssid, c.ssid) != 0 || (bssid && memcmp(s.bssid, bssid, 6) == 0) ||
+            s.rssi - rssi < kWifiRoamMarginDb || apInRoamWindow(c.id, s.bssid, now)) {
+          continue;
+        }
+        Cand k;
+        memset(&k, 0, sizeof(k));
+        k.cred = i;
+        k.seen = true;
+        k.rssi = s.rssi;
+        memcpy(k.bssid, s.bssid, 6);
+        k.channel = s.channel;
+        k.reason = "stronger home network (+10 dB)";
+        if (!found || k.rssi - out->rssi > kWifiTieDb || (out->rssi - k.rssi <= kWifiTieDb && fixedBefore(k, *out))) {
+          *out = k;
+          found = true;
+        }
       }
     }
     return found;
+  }
+
+  // ---- access point records
+
+  const ApFail *apFind(const char *id, const uint8_t *bssid) const {
+    for (uint8_t i = 0; i < kWifiMaxCreds; i++) {
+      if (!apFail_[i].id[0] || strcmp(apFail_[i].id, id) != 0) {
+        continue;
+      }
+      for (uint8_t k = 0; k < kWifiApFailMax; k++) {
+        const ApFail &e = apFail_[i].e[k];
+        if (e.used && memcmp(e.bssid, bssid, 6) == 0) {
+          return &e;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  // The record for (id, bssid), made if missing: the credential's set (or a free one), then a free
+  // entry or the one with the oldest failure.
+  ApFail *apGet(const char *id, const uint8_t *bssid) {
+    if (!id || !id[0]) {
+      return nullptr;
+    }
+    ApFailSet *set = nullptr;
+    for (uint8_t i = 0; i < kWifiMaxCreds && !set; i++) {
+      if (apFail_[i].id[0] && strcmp(apFail_[i].id, id) == 0) {
+        set = &apFail_[i];
+      }
+    }
+    for (uint8_t i = 0; i < kWifiMaxCreds && !set; i++) {
+      if (!apFail_[i].id[0]) {
+        set = &apFail_[i];
+        memset(set, 0, sizeof(*set));
+        wifiCopyStr(set->id, sizeof(set->id), id);
+      }
+    }
+    if (!set) {
+      return nullptr;  // more ids than credentials: cannot happen (setCreds prunes)
+    }
+    ApFail *slot = nullptr;
+    for (uint8_t k = 0; k < kWifiApFailMax; k++) {
+      ApFail &e = set->e[k];
+      if (e.used && memcmp(e.bssid, bssid, 6) == 0) {
+        return &e;
+      }
+      if (!e.used && !slot) {
+        slot = &e;
+      }
+    }
+    if (!slot) {
+      slot = &set->e[0];
+      for (uint8_t k = 1; k < kWifiApFailMax; k++) {
+        if (static_cast<int32_t>(set->e[k].at - slot->at) < 0) {
+          slot = &set->e[k];
+        }
+      }
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->used = true;
+    memcpy(slot->bssid, bssid, 6);
+    return slot;
+  }
+
+  // A join of the target to an access point the scan saw failed (rounds, leaving the backup).
+  void apJoinFailed(uint32_t now) {
+    if (!targetSeen_) {
+      return;  // tried without a BSSID: nothing to rotate away from
+    }
+    ApFail *e = apGet(target_, targetBssid_);
+    if (e) {
+      e->at = now;
+      if (e->joinFails < 255) {
+        e->joinFails++;
+      }
+    }
+  }
+
+  // A move to the target's access point failed: its roam window starts (or doubles).
+  void apRoamFailed(uint32_t now) {
+    if (!targetSeen_) {
+      return;
+    }
+    ApFail *e = apGet(target_, targetBssid_);
+    if (e) {
+      e->at = now;
+      e->roamAt = now;
+      if (e->roamFails < 255) {
+        e->roamFails++;
+      }
+    }
+  }
+
+  static uint32_t roamWindowMs(uint8_t fails) {
+    uint32_t w = kWifiRoamBackoffMinMs;
+    for (uint8_t i = 1; i < fails && w < kWifiRoamBackoffMaxMs; i++) {
+      w *= 2;
+    }
+    return w > kWifiRoamBackoffMaxMs ? kWifiRoamBackoffMaxMs : w;
+  }
+
+  bool apInRoamWindow(const char *id, const uint8_t *bssid, uint32_t now) const {
+    const ApFail *e = apFind(id, bssid);
+    return e && e->roamFails && now - e->roamAt < roamWindowMs(e->roamFails);
+  }
+
+  // Joined id on bssid: its record goes (rotation and window start over there).
+  void apClear(const char *id, const uint8_t *bssid) {
+    if (!bssid) {
+      return;
+    }
+    for (uint8_t i = 0; i < kWifiMaxCreds; i++) {
+      if (!apFail_[i].id[0] || strcmp(apFail_[i].id, id) != 0) {
+        continue;
+      }
+      for (uint8_t k = 0; k < kWifiApFailMax; k++) {
+        ApFail &e = apFail_[i].e[k];
+        if (e.used && memcmp(e.bssid, bssid, 6) == 0) {
+          memset(&e, 0, sizeof(e));
+        }
+      }
+    }
+  }
+
+  // A day without a new failure: forgotten (resets the escalation; keeps unsigned differences
+  // far from their wrap).
+  void apPrune(uint32_t now) {
+    for (uint8_t i = 0; i < kWifiMaxCreds; i++) {
+      if (!apFail_[i].id[0]) {
+        continue;
+      }
+      bool any = false;
+      for (uint8_t k = 0; k < kWifiApFailMax; k++) {
+        ApFail &e = apFail_[i].e[k];
+        if (e.used && now - e.at > kWifiApFailForgetMs) {
+          memset(&e, 0, sizeof(e));
+        }
+        any = any || e.used;
+      }
+      if (!any) {
+        memset(&apFail_[i], 0, sizeof(apFail_[i]));
+      }
+    }
   }
 
   JoinAction startConnScan(uint8_t purpose, uint32_t now) {
@@ -683,6 +915,8 @@ class WifiJoin {
     phase_ = p;
     phaseAt_ = now;
     wifiCopyStr(target_, sizeof(target_), creds_[c.cred].id);
+    targetSeen_ = c.seen;
+    memcpy(targetBssid_, c.bssid, 6);
     a.kind = JOIN_CONNECT;
     wifiCopyStr(a.id, sizeof(a.id), creds_[c.cred].id);
     a.hasBssid = c.seen;
@@ -693,11 +927,16 @@ class WifiJoin {
     return a;
   }
 
-  void arrived(uint32_t now) {
+  // bssid: the access point it is on (nullptr: unknown, as after Improv).
+  void arrived(uint32_t now, const uint8_t *bssid) {
     on_ = true;
     phase_ = P_ON;
     const int k = credIndex(target_);
     wifiCopyStr(onId_, sizeof(onId_), k >= 0 ? target_ : "");
+    wifiCopyStr(heldId_, sizeof(heldId_), onId_);  // "" when the target is unknown
+    if (k >= 0) {
+      apClear(target_, bssid);
+    }
     onRole_ = k >= 0 ? creds_[k].role : static_cast<uint8_t>(WIFI_PRIMARY);
     lastConnScan_ = now;
     chipRestartUsed_ = false;  // the outage is over

@@ -29,6 +29,7 @@
   pwsh -NoProfile -File scripts/remote-build.ps1
   pwsh -NoProfile -File scripts/remote-build.ps1 -WorkingTree -NoWait
   pwsh -NoProfile -File scripts/remote-build.ps1 -HostAlias zenbooktom-build
+  pwsh -NoProfile -File scripts/remote-build.ps1 -SerialDebug 1 -ExtraDefines POWER_LIGHT_SLEEP=1
 #>
 [CmdletBinding()]
 param(
@@ -46,7 +47,9 @@ param(
     [switch]$Clean,
     # -1: the SERIAL_DEBUG of config.h here (0 without one). 0 or 1: that value.
     [ValidateRange(-1, 1)]
-    [int]$SerialDebug = -1
+    [int]$SerialDebug = -1,
+    # NAME or NAME=VALUE defines for this build (scripts/build-firmware.ps1 -ExtraDefines), e.g. POWER_LIGHT_SLEEP=1.
+    [string[]]$ExtraDefines = @()
 )
 
 # The build PCs, in order of preference. One Round build at a time on each (the lock file
@@ -114,6 +117,12 @@ try {
 
     $buildArgs = @("-SerialDebug $SerialDebug", "-BuildPath 'D:\hue-build\obj\$name-$sketch'")
     if ($Clean) { $buildArgs += '-Clean' }
+    # Checked here too: the list goes into a command line on the build PC.
+    $defines = @($ExtraDefines | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($d in $defines) {
+        if ($d -notmatch '^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.-]+)?$') { throw "remote-build: bad define '$d' (NAME or NAME=VALUE)" }
+    }
+    if ($defines) { $buildArgs += "-ExtraDefines '$($defines -join ',')'" }
 
     function Invoke-Ssh([string]$Alias, [string]$Command) {
         # Hides OpenSSH's post-quantum key exchange notice; everything else is shown.
@@ -251,7 +260,7 @@ try {
         git push -q -f "$($h.Alias):$RemoteRepo" "${commit}:$ref"
         if ($LASTEXITCODE -ne 0) { Write-Host "remote-build: could not send to $($h.Alias); skipped"; continue }
         $reachable += $h
-        Write-Host "remote-build: building on $($h.Alias) if its slot is free (SERIAL_DEBUG $SerialDebug)"
+        Write-Host "remote-build: building on $($h.Alias) if its slot is free (SERIAL_DEBUG $SerialDebug$(if ($defines) { ', ' + ($defines -join ' ') }))"
         $r = Invoke-RemoteBuild $h 0
         if ($r.Code -eq 3) { continue }
         $result = $r; $builtOn = $h; break

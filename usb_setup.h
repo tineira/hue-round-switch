@@ -157,7 +157,7 @@ inline void improvStartScan() {
 // must be cut (without erasing NVS) or scanNetworks keeps failing.
 inline void improvKickScan() {
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
+  powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
   WiFi.disconnect(false, false);
   WiFi.scanDelete();
   WiFi.scanNetworks(true, true);  // async, include hidden networks (same as Simple)
@@ -272,7 +272,7 @@ inline void improvOnWifi(const uint8_t *p, uint8_t inner) {
   gImprovScanDefer = false;
   WiFi.scanDelete();
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
+  powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
   WiFi.disconnect(false, false);
   gWifiStaForgotten = false;
   // Stored (primary, new u id) only once the join works: a failed join stores nothing.
@@ -397,7 +397,7 @@ inline bool wifiForgetSta() {
   gImprovScanDefer = false;
   WiFi.scanDelete();
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
+  powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
   esp_wifi_disconnect();
   wifi_config_t conf;
   memset(&conf, 0, sizeof(conf));

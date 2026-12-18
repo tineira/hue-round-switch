@@ -1,0 +1,115 @@
+#pragma once
+
+// Battery life on the wall (TIN-1774 phase 1): which power saving applies on this loop pass.
+// Pure (no hardware calls), so the host tests check every condition; power.h fills PowerIn from
+// the firmware's state and carries out PowerOut.
+//
+// Core 3.3.12 is built without power management (no CONFIG_PM_ENABLE, no tickless idle), so the
+// chip never light-sleeps on its own. The levers that work without a core rebuild:
+// - Wi-Fi modem sleep (MIN_MODEM): the radio wakes for each DTIM beacon. Only while the screen is
+//   dark, so a person at the switch never waits for a beacon.
+// - The loop waits instead of spinning while the screen is dark (core 1 otherwise runs flat out).
+// - CPU at 80 MHz while the screen is dark.
+// - Manual light sleep in slices of up to 1 s, behind POWER_LIGHT_SLEEP (off in the product build
+//   until a board test shows that Wi-Fi survives it).
+// On USB (a computer is connected) and without a battery: none of it, as before.
+
+#include <stdint.h>
+
+struct PowerIn {
+  bool usbHost;          // a USB host seen in the last few seconds (debounced)
+  bool battery;          // the battery pin reads a cell (not "no battery")
+  bool forceBattery;     // POWER_ON_USB build: save power on USB too (to measure with logs)
+  bool screenDark;       // backlight off (asleep after the timeout, or a quiet boot)
+  bool quietBoot;        // the screen is dark because of a quiet boot
+  bool wifiUp;           // associated with an IP
+  bool wifiJoining;      // the join state machine joins or scans
+  bool usbWifiBusy;      // Improv scans or joins
+  bool updating;         // an update over Wi-Fi (its screen, download or restart)
+  bool otaWaiting;       // the running image waits for its confirmation
+  bool touch;            // a finger on the glass, the touch INT low, or a gesture in flight
+  bool consoleBusy;      // a console call in flight or queued
+  bool hueBusy;          // the Hue worker runs, has a job queued, or waits for a link deadline
+  bool battEmpty;        // "Charge battery" comes next
+  bool lightSleepBuilt;  // POWER_LIGHT_SLEEP
+  bool modemOnly;        // POWER_MODEM_ONLY: a measuring build with Wi-Fi power saving alone
+};
+
+enum PowerWait : uint8_t {
+  POWER_WAIT_NONE = 0,  // the loop runs at once again
+  POWER_WAIT_LOOP,      // the loop task waits kPowerLoopWaitMs (the CPU idles)
+  POWER_WAIT_SLEEP,     // manual light sleep, up to kPowerSliceMs
+};
+
+struct PowerOut {
+  bool onBattery;
+  bool modemSleep;  // Wi-Fi MIN_MODEM (else NONE)
+  bool slowCpu;     // 80 MHz (else 240 MHz)
+  PowerWait wait;
+};
+
+static const uint32_t kPowerLoopWaitMs = 20;    // the loop's wait while dark
+static const uint32_t kPowerSliceMs = 1000;     // one light sleep, at most (beacon timeout is 6 s)
+static const uint32_t kPowerUsbHoldMs = 3000;   // a USB host counts this long after its last frame
+static const uint32_t kPowerCpuSlowMhz = 80;    // lowest that keeps Wi-Fi and the 80 MHz APB
+static const uint32_t kPowerCpuFullMhz = 240;
+
+inline PowerOut powerDecide(const PowerIn &in) {
+  PowerOut o = {false, false, false, POWER_WAIT_NONE};
+  o.onBattery = in.battery && (!in.usbHost || in.forceBattery);
+  if (!o.onBattery || !in.screenDark) {
+    return o;
+  }
+  // The radio is needed in full while it joins, scans, takes an Improv network or downloads.
+  const bool radioOwned = in.wifiJoining || in.usbWifiBusy || in.updating;
+  o.modemSleep = in.wifiUp && !radioOwned;
+  if (in.modemOnly) {
+    return o;  // the measuring level "modem sleep only": full CPU, no wait, no light sleep
+  }
+  o.slowCpu = !in.updating && !in.usbWifiBusy && !in.touch;
+  if (in.touch || in.usbWifiBusy || in.updating) {
+    return o;
+  }
+  o.wait = POWER_WAIT_LOOP;
+  // Light sleep stops every task for the slice: only with nothing in flight, on a network that
+  // is up and not changing, and never in the way of an update's confirmation or "Charge battery".
+  if (in.lightSleepBuilt && !in.quietBoot && in.wifiUp && !in.wifiJoining && !in.consoleBusy && !in.hueBusy &&
+      !in.otaWaiting && !in.battEmpty) {
+    o.wait = POWER_WAIT_SLEEP;
+  }
+  return o;
+}
+
+// Debug readout on Ready (SERIAL_DEBUG 1): Wi-Fi drops since boot (connected, then down; a roam,
+// a driver restart or an access point reboot counts too) and, in POWER_LIGHT_SLEEP builds, the
+// share of the last minute spent in light sleep. Written by the loop.
+inline int gPowerDbgWifiDrops = 0;
+inline int gPowerDbgSleepPct = 0;
+
+// A USB host is "seen" while frames arrive, and for kPowerUsbHoldMs after (the core's check reads
+// the start-of-frame counter and can miss one now and then).
+struct PowerUsbSeen {
+  bool ever;
+  uint32_t lastMs;
+};
+
+inline bool powerUsbHost(PowerUsbSeen *s, bool pluggedNow, uint32_t nowMs) {
+  if (pluggedNow) {
+    s->ever = true;
+    s->lastMs = nowMs;
+    return true;
+  }
+  return s->ever && nowMs - s->lastMs < kPowerUsbHoldMs;
+}
+
+// Debug readout: the draw estimated from the battery level's fall while on battery. pctPerHour10
+// is tenths of a percent per hour; capMah the cell. -1: not enough data yet (under 10 minutes, or
+// the level did not move).
+inline int powerEstMa(int startPct, int nowPct, uint32_t elapsedMs, int capMah) {
+  if (elapsedMs < 10UL * 60UL * 1000UL || startPct < 0 || nowPct < 0 || nowPct > startPct) {
+    return -1;
+  }
+  const uint64_t dropPctMs = static_cast<uint64_t>(startPct - nowPct) * 3600000ULL;
+  // mA = (pct dropped / 100) * capMah / hours
+  return static_cast<int>(dropPctMs * static_cast<uint64_t>(capMah) / (100ULL * elapsedMs));
+}

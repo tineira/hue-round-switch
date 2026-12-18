@@ -3,6 +3,8 @@
 #include <math.h>
 #include "battery_level.h"
 #include "channels.h"
+#include "power_policy.h"
+#include "status_text.h"
 #include "display.h"
 #include "fill_dim.h"
 #include "hue_job.h"
@@ -42,6 +44,8 @@ static const int16_t kBtnRadius = 88;
 static const int16_t kRingGrabInner = 96;
 static const int16_t kRingOuter = 118;
 static const int16_t kRingInner = 104;
+static_assert(kBtnRadius == kStatusDiscR && kRingInner == kStatusRingIn && kRingOuter == kStatusRingOut,
+              "status_text.h checks the status text against these circles");
 static const float kLevelStartDeg = 135.0f;
 static const float kLevelSpanDeg = 270.0f;
 static const int16_t kDotsY = 197;
@@ -104,15 +108,34 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 // voltage from kBattPinPerCell, the level before hysteresis) at the top of the circle on Ready,
 // above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
 static const int16_t kBattDbgY = 50;
-inline int uiBattDbgKey() { return gBattDbgMv < 0 ? -1 : gBattDbgMv * 256 + (gBattDbgPct + 1); }
+// TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test). Light sleep
+// builds show "87% w0 s93 u121" instead: level, drops, % of the last minute in light sleep, and
+// minutes since boot (the test needs the sleep to have run, for long enough, without a restart).
+#if defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP
+inline int uiBattDbgKey() {
+  if (gBattDbgMv < 0) {
+    return -1;
+  }
+  const int up = (int)(millis() / 60000UL);
+  return (((gBattDbgPct + 1) * 64 + (gPowerDbgWifiDrops & 63)) * 128 + gPowerDbgSleepPct) * 1024 + (up & 1023);
+}
+inline void uiBattDbgText(char *buf, size_t n) {
+  snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
+}
+#else
+inline int uiBattDbgKey() {
+  return gBattDbgMv < 0 ? -1 : (gBattDbgMv * 256 + (gBattDbgPct + 1)) * 64 + (gPowerDbgWifiDrops & 63);
+}
 inline void uiBattDbgText(char *buf, size_t n) {
   if (gBattDbgPct < 0) {
-    snprintf(buf, n, "%dmV no batt", gBattDbgMv);
+    snprintf(buf, n, "%dmV no batt w%d", gBattDbgMv, gPowerDbgWifiDrops);
   } else {
     const int cell = (int)(battCellMv((float)gBattDbgMv) + 5.0f) / 10;  // centivolts
-    snprintf(buf, n, "%dmV %d.%02dV %d%%", gBattDbgMv, cell / 100, cell % 100, gBattDbgPct);
+    snprintf(buf, n, "%dmV %d.%02dV %d%% w%d", gBattDbgMv, cell / 100, cell % 100, gBattDbgPct,
+             gPowerDbgWifiDrops);
   }
 }
+#endif
 #endif
 static const unsigned long kStateFreshMs = 5000;  // Older on/off state: a toggle asks the Bridge first
 static const unsigned long kRefreshAfterCmdMs = 1500;
@@ -1285,7 +1308,7 @@ inline void uiFillDraw() {
   }
 #if SERIAL_DEBUG
   if (draw[6] && w.battDbg >= 0) {
-    char buf[24];
+    char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     uiFillText(buf, kBattDbgY, kFontSceneClassic, t->mute, t->ink, w, 1);
   }
@@ -1563,7 +1586,7 @@ inline void uiDrawReadyFace() {
   }
 #if SERIAL_DEBUG
   if (gBattDbgMv >= 0) {
-    char buf[24];
+    char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
   }
@@ -1577,6 +1600,16 @@ inline void uiDrawReadyFace() {
   // Console token rejected: a quiet marker; the switch keeps working from NVS.
   if (gConsoleAuthRejected) {
     dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
+  }
+}
+
+// A status screen's text (status_text.h): each line centred, in the theme's ink or muted colour.
+inline void uiDrawStatusLines(StatusScreen st, const char *version) {
+  const PageTheme *t = uiTheme();
+  StatusLine lines[2];
+  const uint8_t n = statusLines(st, version, lines);
+  for (uint8_t i = 0; i < n; i++) {
+    displayTextCenter(lines[i].text, lines[i].cy, *lines[i].font, lines[i].mute ? t->mute : t->ink);
   }
 }
 
@@ -1618,66 +1651,44 @@ inline void uiPaint() {
     dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, ring);
   }
 
-  const char *line = "";
-  switch (gUi) {
-    case UI_BOOT:
-      line = "";
-      break;
-    case UI_WIFI:
-      line = "Wi-Fi...";
-      break;
-    case UI_WIFI_FAIL:
-      line = "No Wi-Fi";
-      break;
-    case UI_NO_BRIDGE:
-      line = "No Bridge";
-      break;
-    case UI_LOADING:
-      line = "Loading...";
-      break;
-    case UI_PAIRING:
-      line = "Press Bridge button";
-      break;
-    case UI_EMPTY:
-    case UI_READY:
-      break;
-    case UI_BUSY:
-      line = "...";
-      break;
-    case UI_ERROR:
-      line = "Hue error";
-      break;
-    case UI_TOKEN:
-      line = "Token rejected";
-      break;
-    case UI_UPDATING:
-      break;
-  }
-  if (gUi == UI_BOOT) {
 #ifndef FIRMWARE_VERSION
 #define FIRMWARE_VERSION "?"
 #endif
-    displayTextCenter("Round", 92, kFontStatus, t->mute);
-    displayTextCenter(FIRMWARE_VERSION, 120, kFontStatusLarge, t->ink);
-  } else if (gUi == UI_WIFI) {
-    displayTextCenter(line, 148, kFontStatus, t->ink);
-    displayTextCenter(FIRMWARE_VERSION, 176, kFontStatus, t->mute);
-  } else if (gUi != UI_READY && gUi != UI_EMPTY) {
-    // The token screen's second line is the widest: both lines sit 4 px higher so it clears
-    // the ring.
-    displayTextCenter(line, gUi == UI_TOKEN ? 144 : 148, kFontStatus, t->ink);
+  // The lines come from status_text.h, which the host tests render (TIN-1516).
+  StatusScreen st = ST_COUNT;
+  switch (gUi) {
+    case UI_WIFI:
+      st = ST_WIFI;
+      break;
+    case UI_WIFI_FAIL:
+      st = ST_WIFI_FAIL;
+      break;
+    case UI_NO_BRIDGE:
+      st = ST_NO_BRIDGE;
+      break;
+    case UI_LOADING:
+      st = ST_LOADING;
+      break;
+    case UI_PAIRING:
+      st = ST_PAIRING;
+      break;
+    case UI_BUSY:
+      st = ST_BUSY;
+      break;
+    case UI_ERROR:
+      st = ST_ERROR;
+      break;
+    case UI_TOKEN:
+      st = ST_TOKEN;
+      break;
+    case UI_BOOT:
+      st = ST_BOOT;
+      break;
+    default:
+      break;
   }
-
-  if (gUi == UI_WIFI_FAIL) {
-    displayTextCenter("Plug the antenna", 168, kFontStatus, t->mute);
-  } else if (gUi == UI_LOADING) {
-    displayTextCenter("Connecting", 166, kFontStatus, t->mute);
-  } else if (gUi == UI_PAIRING) {
-    displayTextCenter("on the Hue Bridge", 166, kFontStatus, t->mute);
-  } else if (gUi == UI_NO_BRIDGE) {
-    displayTextCenter("same LAN as Bridge", 166, kFontStatus, t->mute);
-  } else if (gUi == UI_TOKEN) {
-    displayTextCenter("Set a new one in Setup", 162, kFontStatus, t->mute);
+  if (st != ST_COUNT) {
+    uiDrawStatusLines(st, FIRMWARE_VERSION);
   }
 
   if (gUi == UI_READY) {
@@ -1704,7 +1715,7 @@ inline void uiPaintBatteryEmpty() {
   dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 1, t->error);
   dispDrawCircle(kScreenCx, kScreenCy, kRingOuter, t->error);
   uiBattIcon(kScreenCx, 112, 48, 24, 2, 4, t->ink, t->error);
-  displayTextCenter("Charge battery", 148, kFontStatus, t->ink);
+  uiDrawStatusLines(ST_CHARGE, "");
 #if SERIAL_DEBUG
   // Debug builds: what the halt read at the last wake, and the wakes since it began.
   if (gBattWakeMv >= 0) {
@@ -2137,13 +2148,14 @@ inline bool uiDimPut(int pct) {
     return false;
   }
   pct = uiClampPct(pct);
-  // The same level again is skipped only when the light was already on: from off the PUT is
-  // what turns it on, even at the level the Bridge last had.
-  const bool wasOn = gDragSnap.lightKnown && gDragSnap.lightOn;
-  if (pct == gBriLastSent && wasOn) {
+  // The same level again is skipped only when the light was already on, and that is recent: from
+  // off the PUT is what turns it on, even at the level the Bridge last had, and a light turned off
+  // elsewhere since the last read gets the PUT too (TIN-1521).
+  const unsigned long age = gLightStateMs ? millis() - gLightStateMs : ~0UL;
+  if (hueDimSkipRepeat(pct, gBriLastSent, gDragSnap.lightKnown, gDragSnap.lightOn, age)) {
     return true;
   }
-  if (!hueJobArmDim(p->id, pct)) {
+  if (!hueJobArmDim(p->id, pct, false, gDragSnap.lightKnown, gDragSnap.lightOn)) {
     // Nothing was sent: put back what the face showed before the drag.
     uiFbRestore(gDragSnap);
     uiSyncFace();

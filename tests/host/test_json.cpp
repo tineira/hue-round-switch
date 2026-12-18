@@ -95,6 +95,25 @@ static void testHueState() {
   CHECK_STR(dim, "{\"dimming\":{\"brightness\":40}}");
   hueDimPayload(dim, sizeof(dim), 40, hueDimGroupTurnsOn(false, false));  // state not read
   CHECK_STR(dim, "{\"dimming\":{\"brightness\":40}}");
+  CHECK(!hueDimGroupTurnsOn(false, true));  // not read: the read value is ignored
+  CHECK(hueDimGroupTurnsOn(true, false, true, true));  // read wins over the face
+  CHECK(!hueDimGroupTurnsOn(true, true, true, false));
+  // Not read (TIN-1521): the face decides. Showed off: on + brightness; showed on, or unknown:
+  // brightness only.
+  hueDimPayload(dim, sizeof(dim), 40, hueDimGroupTurnsOn(false, false, true, false));
+  CHECK_STR(dim, "{\"on\":{\"on\":true},\"dimming\":{\"brightness\":40}}");
+  hueDimPayload(dim, sizeof(dim), 40, hueDimGroupTurnsOn(false, false, true, true));
+  CHECK_STR(dim, "{\"dimming\":{\"brightness\":40}}");
+  hueDimPayload(dim, sizeof(dim), 40, hueDimGroupTurnsOn(false, true, false, false));
+  CHECK_STR(dim, "{\"dimming\":{\"brightness\":40}}");
+  // Same level on release (TIN-1521): skipped only when on and recent.
+  CHECK(hueDimSkipRepeat(40, 40, true, true, 1000));
+  CHECK(!hueDimSkipRepeat(40, 40, true, true, kDimSameFreshMs));      // stale: send again
+  CHECK(!hueDimSkipRepeat(40, 40, true, true, ~0UL));                // never read
+  CHECK(!hueDimSkipRepeat(40, 40, true, false, 1000));               // off: the PUT turns it on
+  CHECK(!hueDimSkipRepeat(40, 40, false, true, 1000));               // unknown
+  CHECK(!hueDimSkipRepeat(41, 40, true, true, 1000));                // another level
+  CHECK(!hueDimSkipRepeat(40, -1, true, true, 1000));                // nothing sent yet
   hueDimPayload(dim, sizeof(dim), 0, false);
   CHECK_STR(dim, "{\"dimming\":{\"brightness\":1}}");
   hueDimPayload(dim, sizeof(dim), 250, true);

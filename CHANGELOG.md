@@ -4,6 +4,15 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.13.0 — 2026-12-17
+
+- The Round lasts much longer on battery. While the screen is dark it saves power on Wi-Fi and runs slower; your first touch wakes it at full speed, so taps, dimming and swipes respond as before. Connected to a computer, it works as before.
+- On a page whose dimmer controls a whole room or zone, dimming a room that showed as off now turns it on even when the Hue Bridge is slow to report its state. Sliding back to the brightness you set last turns the lights on again if someone switched them off elsewhere in the meantime.
+- With a mesh Wi-Fi, if one access point refuses the switch, it tries another access point of the same network next time, and it waits longer each time before it tries again to move to an access point that refused it. If such a move fails, it goes straight back to the access point it was on.
+- If the power fails while you save a Wi-Fi network over USB, the switch keeps the network you saved, and setting up Wi-Fi over USB right after the switch starts keeps your other networks.
+- The Wi-Fi network saved before version 0.11.0 is now kept even when its name has unusual characters.
+- A correction to the 0.10.0 notes: on the Fill look, the height of your finger sets the brightness even at the sides of the circle, and the light turns off only when you let go in a narrow band at the very bottom of the circle. A tap that turns a page back on brings back the brightness it had before; a tap that recalls a scene uses the scene's brightness.
+
 ### 0.12.0 — 2026-12-16
 
 - The Round can now run on a battery. When the battery is at 20% or less, a small battery appears above the page name; it turns red at 10%.
