@@ -78,7 +78,7 @@ void setup() {
   digitalWrite(LED_BUILTIN, LOW);
 
 #if SERIAL_DEBUG
-  if (!txRing) {
+  if (!txRing && HWCDC::isPlugged()) {
     // The core fell back to a 256 B ring, less than the room log lines leave free
     // (kLogTxReserve), so every log line is dropped. Say so once, directly.
     Serial.println("log: no 2 KB USB TX ring, log lines are dropped");

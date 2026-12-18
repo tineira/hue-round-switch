@@ -14,6 +14,7 @@
 
 #if DISPLAY_TIMING
 
+#include <HWCDC.h>
 #include <stdarg.h>
 
 // Timing lines never wait for the USB host: a line that does not fit in the free TX buffer is
@@ -32,7 +33,8 @@ inline void perfPrintf(const char *fmt, ...) {
     return;
   }
   const size_t len = n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
-  const int room = Serial.availableForWrite() - kLogTxReserve;
+  // No USB host seen: drop, as log.h does.
+  const int room = HWCDC::isPlugged() ? Serial.availableForWrite() - kLogTxReserve : -1;
   if (room < 0 || (size_t)room < len) {
     gPerfDropped++;
     return;
