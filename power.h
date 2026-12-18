@@ -19,7 +19,12 @@
 // powerPmPlan); no manual slices, no setCpuFrequencyMhz().
 //
 // POWER_ON_USB 1 (a measuring build): power saving applies on USB too, so a debug build can log
-// touch-to-Hue times with modem sleep and 80 MHz in effect. POWER_MODEM_ONLY 1 (a measuring
+// touch-to-Hue times with modem sleep and 80 MHz in effect. With POWER_PM (TIN-1798, a test bench
+// on USB) it applies the dark-screen policy on USB exactly as on battery, with or without a cell:
+// Wi-Fi power save (and its listen interval), the dark CPU maximum, the loop's wait and the
+// readout. The IDF still holds its own NO_LIGHT_SLEEP lock while a USB host sends frames
+// (CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION), so on USB the chip does not light-sleep: s and k stay
+// near 0, and only the frequency and the radio follow the policy. POWER_MODEM_ONLY 1 (a measuring
 // build): Wi-Fi power saving alone, to measure each level's share. Never in a product build.
 
 #include <Arduino.h>
@@ -51,8 +56,8 @@
 #if POWER_PM
 #include <esp_pm.h>
 #include <hal/gpio_ll.h>
-#if POWER_LIGHT_SLEEP || POWER_ON_USB || POWER_MODEM_ONLY
-#error "POWER_PM replaces the manual light sleep and the measuring builds: build it alone"
+#if POWER_LIGHT_SLEEP || POWER_MODEM_ONLY
+#error "POWER_PM replaces the manual light sleep and the modem-only build: build it alone"
 #endif
 #if DISPLAY_TIMING
 // DISPLAY_TIMING is SERIAL_DEBUG by default (perf.h): a debug PM build passes DISPLAY_TIMING=0.
@@ -372,10 +377,11 @@ inline uint32_t gPmDbgBattSleepsAtStart = 0;
 inline uint64_t gPmDbgMinSleptAtStart = 0;
 inline uint32_t gPmDbgMin[5] = {0, 0, 0, 0, 0};  // sleeps, timer, gpio, wifi, other at the minute's start
 
-inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, int battMv) {
+inline void powerPmDbgTick(unsigned long now, const PowerOut &o, bool dark, int battPct, int battMv) {
   const uint64_t nowUs = esp_timer_get_time();
   const uint64_t slept = gPmSleptUs;
-  if (o.onBattery && battPct >= 0) {
+  // POWER_ON_USB (a test bench): counts from the first pass the policy applies, cell or not.
+  if (o.onBattery && (battPct >= 0 || POWER_ON_USB)) {
     if (!gPowerBattRun) {
       gPowerBattRun = true;
       gPowerBattMs = now;
@@ -421,6 +427,19 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, in
       static_cast<unsigned long>(d[2]), static_cast<unsigned long>(d[3]), static_cast<unsigned long>(d[4]),
       gPowerDbgSleepPct, gPowerDbgWifiDrops, onBattMin, gPowerBattMv, battMv, gPowerBattPct, battPct, estMa);
   gPowerWindowMs = now;
+  // TIN-1798: while dark under the policy, the Ready line's fields and the last console poll, to
+  // read from serial on a test bench. s and k count since the policy started applying.
+  if (dark && o.onBattery) {
+    const uint32_t pollEnd = gPowerDbgPollEndMs;
+    const bool polled = pollEnd != 0;
+    const long agoMs = static_cast<long>(now - pollEnd);  // the job may finish after this pass began
+    LOG("power: dark s%d k%d w%d d%d b%d, wifi ps %s, pm max %lu MHz; last console poll %lds ago, rtt %lums, "
+        "code %d\n",
+        gPowerDbgSleepPct, gPowerDbgWakesPerMin, gPowerDbgWifiDrops, gPowerDbgDtim, gPowerDbgBeaconTu,
+        gPowerPs == WIFI_PS_NONE ? "off" : (gPowerPs == WIFI_PS_MAX_MODEM ? "max modem" : "min modem"),
+        static_cast<unsigned long>(gPmMaxMhz), polled ? (agoMs < 0 ? 0L : agoMs / 1000L) : -1L,
+        static_cast<unsigned long>(gPowerDbgPollRttMs), static_cast<int>(gPowerDbgPollCode));
+  }
 }
 #endif
 
@@ -441,7 +460,7 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
   powerPmCpu(p.cpuMax);
   powerPmAwake(p.awake);
 #if SERIAL_DEBUG
-  powerPmDbgTick(now, o, battPct, battMv);
+  powerPmDbgTick(now, o, in.screenDark, battPct, battMv);
 #else
   (void)now;
   (void)battPct;

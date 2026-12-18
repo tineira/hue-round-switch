@@ -322,6 +322,9 @@ static void powerLoopTick(unsigned long now) {
   memset(&in, 0, sizeof(in));
   in.usbHost = powerUsbHostNow(now);
   in.battery = gBattHave && gBattPct >= 0;
+#if POWER_PM && POWER_ON_USB
+  in.battery = true;  // a test bench on USB (TIN-1798): the policy applies with or without a cell
+#endif
   in.forceBattery = POWER_ON_USB != 0;
   in.screenDark = gScreenIdle;
   in.quietBoot = gScreenQuiet;

@@ -139,6 +139,11 @@ inline int gPowerDbgSleepPct = 0;
 inline int gPowerDbgWakesPerMin = -1;
 inline int gPowerDbgDtim = 0;
 inline int gPowerDbgBeaconTu = 0;
+// The last console poll (console job, read by the loop's serial line): millis() at its end (0:
+// none yet), how long the GET took, its HTTP code.
+inline volatile uint32_t gPowerDbgPollEndMs = 0;
+inline volatile uint32_t gPowerDbgPollRttMs = 0;
+inline volatile int gPowerDbgPollCode = 0;
 
 // Light sleeps per minute over onBatteryUs. -1: under a minute.
 inline int powerPmWakesPerMin(uint32_t sleeps, uint64_t onBatteryUs) {
