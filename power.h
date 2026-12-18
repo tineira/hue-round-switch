@@ -23,8 +23,9 @@
 // on USB) it applies the dark-screen policy on USB exactly as on battery, with or without a cell:
 // Wi-Fi power save (and its listen interval), the dark CPU maximum, the loop's wait and the
 // readout. The IDF still holds its own NO_LIGHT_SLEEP lock while a USB host sends frames
-// (CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION), so on USB the chip does not light-sleep: s and k stay
-// near 0, and only the frequency and the radio follow the policy. POWER_MODEM_ONLY 1 (a measuring
+// (CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION), and the bench build also holds the APB at 80 MHz and
+// forbids light sleep while a host is seen (powerPmUsbHold), so on USB s and k stay near 0, the
+// CPU stays at the PM's maximum, and only the radio follows the policy. POWER_MODEM_ONLY 1 (a measuring
 // build): Wi-Fi power saving alone, to measure each level's share. Never in a product build.
 
 #include <Arduino.h>
@@ -281,11 +282,43 @@ static esp_err_t IRAM_ATTR powerPmSleepExit(int64_t sleptUs, void * /*arg*/) {
 
 // Once, early in setup (loop task), before the Hue and console tasks start. The loop holds both
 // of its locks until the policy first allows sleep, so nothing sleeps during the boot.
+#if POWER_ON_USB
+// USB test bench (TIN-1798): while a USB host is seen, the APB clock stays at 80 MHz and the chip
+// never light-sleeps, whatever the policy says. A bench run on debug-pm-li10-usb (63feebe) lost
+// its serial output for good the first time the loop let go of every lock on USB (CPU and APB
+// down to 40 MHz, light sleep allowed): the USB Serial/JTAG link does not survive it. With this
+// hold the APB_MAX mode runs the CPU at the PM's maximum (pm_impl.c:475-485: 240, or 80 with
+// POWER_PM_DARK_MAX_MHZ=80), so on USB only the radio follows the policy.
+inline esp_pm_lock_handle_t gPmUsbApb = nullptr;    // ESP_PM_APB_FREQ_MAX
+inline esp_pm_lock_handle_t gPmUsbAwake = nullptr;  // ESP_PM_NO_LIGHT_SLEEP
+inline bool gPmUsbHeld = false;
+
+inline void powerPmUsbHold(bool want) {
+  if (!gPmUsbApb || !gPmUsbAwake || want == gPmUsbHeld) {
+    return;
+  }
+  if (want) {
+    esp_pm_lock_acquire(gPmUsbApb);
+    esp_pm_lock_acquire(gPmUsbAwake);
+  } else {
+    esp_pm_lock_release(gPmUsbAwake);
+    esp_pm_lock_release(gPmUsbApb);
+  }
+  gPmUsbHeld = want;
+  LOG("power: usb hold %s\n", want ? "on (APB 80 MHz, no light sleep)" : "off");
+}
+#endif
+
 inline void powerPmBegin() {
   gPmLoopTask = xTaskGetCurrentTaskHandle();
   pmLocksBegin();
   esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "loop-cpu", &gPmLoopCpu);
   esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "loop-awake", &gPmLoopAwake);
+#if POWER_ON_USB
+  esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "usb-apb", &gPmUsbApb);
+  esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "usb-awake", &gPmUsbAwake);
+  powerPmUsbHold(true);  // until the loop sees no host
+#endif
   powerPmCpu(true);
   powerPmAwake(true);
   esp_pm_config_t cfg = {};
@@ -457,6 +490,9 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
   powerPmMax(o.slowCpu ? POWER_PM_DARK_MAX_MHZ : kPowerPmMaxMhz);
 #endif
   const PowerPmPlan p = powerPmPlan(o);
+#if POWER_ON_USB
+  powerPmUsbHold(in.usbHost);  // before the loop lets go of its own locks
+#endif
   powerPmCpu(p.cpuMax);
   powerPmAwake(p.awake);
 #if SERIAL_DEBUG
