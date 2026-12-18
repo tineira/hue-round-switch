@@ -277,7 +277,7 @@ inline void improvOnWifi(const uint8_t *p, uint8_t inner) {
   gWifiStaForgotten = false;
   // Stored (primary, new u id) only once the join works: a failed join stores nothing.
   wifiNetImprovBegin(ssid, pass);
-  WiFi.begin(ssid, pass);
+  wifiStaBegin(ssid, pass);  // wifi_listen.h
   memset(pass, 0, sizeof(pass));
   gImprovConnecting = true;
   gImprovConnectAt = millis();

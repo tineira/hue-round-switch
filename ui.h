@@ -113,16 +113,38 @@ static const int16_t kBattDbgY = 50;
 // minutes since boot (the test needs the sleep to have run, for long enough, without a restart).
 // PM core builds (POWER_PM, TIN-1793) show the same line; there s is the % of the time since the
 // switch went on battery spent in the IDF's automatic light sleep.
+// TIN-1798: PM core builds add " k<n>" (light sleeps per minute since on battery, after the
+// first minute) and " d<n>" (the access point's DTIM period, once read; " b<TU>" after it if
+// the beacon interval is not 100 TU), e.g. "87% w0 s93 u121 k640 d1".
 #if (defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP) || (defined(POWER_PM) && POWER_PM)
+inline void uiBattDbgText(char *buf, size_t n) {
+  int len = snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct,
+                     millis() / 60000UL);
+#if defined(POWER_PM) && POWER_PM
+  if (len > 0 && (size_t)len < n && gPowerDbgWakesPerMin >= 0) {
+    len += snprintf(buf + len, n - len, " k%d", gPowerDbgWakesPerMin);
+  }
+  if (len > 0 && (size_t)len < n && gPowerDbgDtim > 0) {
+    len += snprintf(buf + len, n - len, " d%d", gPowerDbgDtim);
+  }
+  if (len > 0 && (size_t)len < n && gPowerDbgBeaconTu > 0 && gPowerDbgBeaconTu != 100) {
+    len += snprintf(buf + len, n - len, " b%d", gPowerDbgBeaconTu);
+  }
+#endif
+  (void)len;
+}
+// The line itself, hashed (FNV-1a): it repaints whenever any part of it changes.
 inline int uiBattDbgKey() {
   if (gBattDbgMv < 0) {
     return -1;
   }
-  const int up = (int)(millis() / 60000UL);
-  return (((gBattDbgPct + 1) * 64 + (gPowerDbgWifiDrops & 63)) * 128 + gPowerDbgSleepPct) * 1024 + (up & 1023);
-}
-inline void uiBattDbgText(char *buf, size_t n) {
-  snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
+  char buf[48];
+  uiBattDbgText(buf, sizeof(buf));
+  uint32_t h = 2166136261u;
+  for (const char *c = buf; *c; c++) {
+    h = (h ^ (uint8_t)*c) * 16777619u;
+  }
+  return (int)(h & 0x7fffffffu);
 }
 #else
 inline int uiBattDbgKey() {
@@ -1310,7 +1332,7 @@ inline void uiFillDraw() {
   }
 #if SERIAL_DEBUG
   if (draw[6] && w.battDbg >= 0) {
-    char buf[32];
+    char buf[48];
     uiBattDbgText(buf, sizeof(buf));
     uiFillText(buf, kBattDbgY, kFontSceneClassic, t->mute, t->ink, w, 1);
   }
@@ -1588,7 +1610,7 @@ inline void uiDrawReadyFace() {
   }
 #if SERIAL_DEBUG
   if (gBattDbgMv >= 0) {
-    char buf[32];
+    char buf[48];
     uiBattDbgText(buf, sizeof(buf));
     displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
   }

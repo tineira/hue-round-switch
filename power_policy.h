@@ -133,6 +133,20 @@ inline int powerPmSleepPct(uint64_t sleptUs, uint64_t onBatteryUs) {
 // share of the last minute spent in light sleep. Written by the loop.
 inline int gPowerDbgWifiDrops = 0;
 inline int gPowerDbgSleepPct = 0;
+// TIN-1798 (POWER_PM debug builds): light sleeps per minute since the switch went on battery (-1:
+// not on battery, or under a minute), and the access point's DTIM period and beacon interval in
+// TU from one of its beacons (0: not read yet; wifi_beacon.h).
+inline int gPowerDbgWakesPerMin = -1;
+inline int gPowerDbgDtim = 0;
+inline int gPowerDbgBeaconTu = 0;
+
+// Light sleeps per minute over onBatteryUs. -1: under a minute.
+inline int powerPmWakesPerMin(uint32_t sleeps, uint64_t onBatteryUs) {
+  if (onBatteryUs < 60000000ULL) {
+    return -1;
+  }
+  return static_cast<int>(static_cast<uint64_t>(sleeps) * 60000000ULL / onBatteryUs);
+}
 
 // A USB host is "seen" while frames arrive, and for kPowerUsbHoldMs after (the core's check reads
 // the start-of-frame counter and can miss one now and then).

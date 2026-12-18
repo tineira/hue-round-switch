@@ -243,9 +243,20 @@ static void testPmSleepPct() {
   CHECK_EQ(powerPmSleepPct(week / 2, week), 50);
 }
 
+static void testPmWakesPerMin() {
+  CHECK_EQ(powerPmWakesPerMin(0, 0), -1);
+  CHECK_EQ(powerPmWakesPerMin(500, 59999999ULL), -1);  // under a minute
+  CHECK_EQ(powerPmWakesPerMin(600, 60000000ULL), 600);
+  CHECK_EQ(powerPmWakesPerMin(1200, 120000000ULL), 600);
+  // DTIM 1 (about 586 beacons a minute) for a week does not overflow.
+  const uint64_t week = 7ULL * 24ULL * 3600ULL * 1000000ULL;
+  CHECK_EQ(powerPmWakesPerMin(586U * 7U * 24U * 60U, week), 586);
+}
+
 int main() {
   testPmPlan();
   testPmSleepPct();
+  testPmWakesPerMin();
   testIdle();
   testUsbAndNoBattery();
   testScreenAwake();

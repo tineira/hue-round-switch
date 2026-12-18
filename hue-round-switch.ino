@@ -21,6 +21,7 @@ String gHueAppKey;
 #include "usb_setup.h"
 #include "battery.h"
 #include "power.h"
+#include "wifi_beacon.h"
 
 // The core would confirm a freshly updated image at startup; this firmware confirms it after
 // its first successful console poll instead (ota.h), so a new image that cannot get that far
@@ -174,6 +175,7 @@ static void wifiTick(unsigned long now) {
       LOG("IP: %s\n", WiFi.localIP().toString().c_str());
       LOG("mac %s\n", deviceMacHex().c_str());
       digitalWrite(LED_BUILTIN, HIGH);
+      beaconReset();  // debug readout (TIN-1798): read this access point's beacon
       gHueWifiEpoch++;
       hueJobNotify();
     }
@@ -375,6 +377,9 @@ void loop() {
   }
   CRUMB(CRUMB_WIFI);
   wifiTick(now);
+  // Debug readout (TIN-1798, POWER_PM debug builds; nothing otherwise): the access point's DTIM.
+  beaconTick(now, gWifiWasUp && !gWifiStaForgotten && !gScreenIdle && !gWifiJoin.joining() &&
+                      !gWifiJoin.scanning() && !gWifiScanOurs && !usbWifiBusy() && gUi != UI_UPDATING);
   CRUMB(CRUMB_HUE_BIND);
   hueBindTick();
   CRUMB(CRUMB_CONSOLE);

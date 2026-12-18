@@ -32,6 +32,7 @@
 #include "perf.h"
 #include "power_policy.h"
 #include "touch.h"
+#include "wifi_listen.h"
 
 #ifndef POWER_LIGHT_SLEEP
 #define POWER_LIGHT_SLEEP 0
@@ -96,7 +97,8 @@ inline void powerWifiPsSet(wifi_ps_type_t ps, bool force) {
   const bool ok = WiFi.setSleep(ps);
   gPowerPs = ps;
   gPowerPsKnown = ok;
-  LOG("power: wifi power save %s%s\n", ps == WIFI_PS_NONE ? "off" : "min modem", ok ? "" : " (FAILED)");
+  LOG("power: wifi power save %s%s\n", ps == WIFI_PS_NONE ? "off" : (ps == WIFI_PS_MAX_MODEM ? "max modem" : "min modem"),
+      ok ? "" : " (FAILED)");
 }
 
 // Setup, Improv and the driver restart: full radio now; the loop lowers it when allowed.
@@ -120,6 +122,35 @@ inline volatile uint32_t gPmWakeTimer = 0;
 inline volatile uint32_t gPmWakeGpio = 0;
 inline volatile uint32_t gPmWakeWifi = 0;
 inline volatile uint32_t gPmWakeOther = 0;
+
+// Experiment (TIN-1798): POWER_PM_DARK_MAX_MHZ (80 or 160; 0 = off) lowers the PM's maximum
+// CPU frequency while the policy allows a slow CPU (dark on battery, nothing that needs speed).
+// The Wi-Fi driver takes ESP_PM_CPU_FREQ_MAX for each beacon wake and each frame (IDF
+// low-power-mode-wifi.rst:148), so at 240 MHz every wake runs at 240. At 80 and 160 the APB clock
+// stays 80 MHz (pm_impl.c:480), so the display SPI and the ADC keep their clock. powerCpuFull()
+// puts 240 back before the panel wakes.
+#ifndef POWER_PM_DARK_MAX_MHZ
+#define POWER_PM_DARK_MAX_MHZ 0
+#endif
+#if POWER_PM_DARK_MAX_MHZ != 0 && POWER_PM_DARK_MAX_MHZ != 80 && POWER_PM_DARK_MAX_MHZ != 160
+#error "POWER_PM_DARK_MAX_MHZ is 0 (off), 80 or 160"
+#endif
+inline uint32_t gPmMaxMhz = 0;  // the maximum esp_pm_configure() last accepted
+
+inline void powerPmMax(uint32_t mhz) {
+  if (!gPmReady || mhz == gPmMaxMhz) {
+    return;
+  }
+  esp_pm_config_t cfg = {};
+  cfg.max_freq_mhz = static_cast<int>(mhz);
+  cfg.min_freq_mhz = static_cast<int>(kPowerPmMinMhz);
+  cfg.light_sleep_enable = true;
+  const esp_err_t err = esp_pm_configure(&cfg);
+  if (err == ESP_OK) {
+    gPmMaxMhz = mhz;
+  }
+  LOG("power: pm max %lu MHz%s\n", static_cast<unsigned long>(mhz), err == ESP_OK ? "" : " (FAILED)");
+}
 
 inline void powerPmCpu(bool want) {
   if (!gPmLoopCpu || want == gPmLoopCpuHeld) {
@@ -151,6 +182,9 @@ inline void powerCpuSet(uint32_t mhz) { powerPmCpu(mhz >= kPowerCpuFullMhz); }
 // SPI clock of the display is set from the 80 MHz APB clock, which only a held CPU_FREQ_MAX
 // lock guarantees.
 inline void powerCpuFull() {
+#if POWER_PM_DARK_MAX_MHZ
+  powerPmMax(kPowerPmMaxMhz);
+#endif
   powerPmCpu(true);
   powerPmAwake(true);
 }
@@ -255,6 +289,7 @@ inline void powerPmBegin() {
   cfg.light_sleep_enable = true;
   const esp_err_t err = esp_pm_configure(&cfg);
   gPmReady = err == ESP_OK;
+  gPmMaxMhz = gPmReady ? kPowerPmMaxMhz : 0;
   LOG("power: pm %d-%lu MHz, light sleep: %s\n", cfg.min_freq_mhz, static_cast<unsigned long>(cfg.max_freq_mhz),
       gPmReady ? "on" : esp_err_to_name(err));
 #if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
@@ -333,6 +368,7 @@ inline void powerDbgTick(unsigned long now, const PowerOut &o, int battPct, int 
 // went on battery; a serial line each minute with the sleeps and wake causes of that minute.
 inline uint64_t gPmDbgBattStartUs = 0;
 inline uint64_t gPmDbgBattSleptAtStart = 0;
+inline uint32_t gPmDbgBattSleepsAtStart = 0;
 inline uint64_t gPmDbgMinSleptAtStart = 0;
 inline uint32_t gPmDbgMin[5] = {0, 0, 0, 0, 0};  // sleeps, timer, gpio, wifi, other at the minute's start
 
@@ -347,11 +383,14 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, in
       gPowerBattMv = battMv;
       gPmDbgBattStartUs = nowUs;
       gPmDbgBattSleptAtStart = slept;
+      gPmDbgBattSleepsAtStart = gPmSleeps;
     }
     const int pct = powerPmSleepPct(slept - gPmDbgBattSleptAtStart, nowUs - gPmDbgBattStartUs);
     gPowerDbgSleepPct = pct < 0 ? 0 : pct;
+    gPowerDbgWakesPerMin = powerPmWakesPerMin(gPmSleeps - gPmDbgBattSleepsAtStart, nowUs - gPmDbgBattStartUs);
   } else {
     gPowerBattRun = false;
+    gPowerDbgWakesPerMin = -1;
   }
   if (gPowerWindowMs == 0) {
     gPowerWindowMs = now;
@@ -394,7 +433,10 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
     LOG("power: %s\n", o.onBattery ? "on battery: power saving on" : "on USB or no battery: power saving off");
   }
   gPowerLast = o;
-  powerWifiPsSet(o.modemSleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE, false);
+  powerWifiPsSet(o.modemSleep ? wifiDarkPs(in.consoleBusy) : WIFI_PS_NONE, false);
+#if POWER_PM_DARK_MAX_MHZ
+  powerPmMax(o.slowCpu ? POWER_PM_DARK_MAX_MHZ : kPowerPmMaxMhz);
+#endif
   const PowerPmPlan p = powerPmPlan(o);
   powerPmCpu(p.cpuMax);
   powerPmAwake(p.awake);
@@ -423,7 +465,7 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
     LOG("power: %s\n", o.onBattery ? "on battery: power saving on" : "on USB or no battery: power saving off");
   }
   gPowerLast = o;
-  powerWifiPsSet(o.modemSleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE, false);
+  powerWifiPsSet(o.modemSleep ? wifiDarkPs(in.consoleBusy) : WIFI_PS_NONE, false);
   powerCpuSet(o.slowCpu ? kPowerCpuSlowMhz : kPowerCpuFullMhz);
 #if SERIAL_DEBUG
   powerDbgTick(now, o, battPct, battMv);
