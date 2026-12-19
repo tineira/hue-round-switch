@@ -85,11 +85,6 @@ inline WdtHit gWdtLast = {};
 inline bool gWdtLastValid = false;
 
 extern "C" IRAM_ATTR void esp_task_wdt_isr_user_handler(void) {
-  if (gWdtHit.magic != kCrumbMagic) {
-    gWdtHit.magic = kCrumbMagic;
-    gWdtHit.resets = 0;
-  }
-  gWdtHit.resets = gWdtHit.resets + 1;
   gWdtHit.tick = xTaskGetTickCountFromISR();
   for (int c = 0; c < 2; c++) {
     TaskHandle_t t = xTaskGetCurrentTaskHandleForCore(c);
@@ -157,6 +152,7 @@ inline void crumbBoot() {
   if (why == ESP_RST_TASK_WDT) {
     reason = 1;
     if (gWdtHit.magic == kCrumbMagic) {
+      gWdtHit.resets = gWdtHit.resets + 1;  // counted here: IDF calls the hook more than once per reset
       gWdtLast = gWdtHit;
       gWdtLast.task[0][15] = 0;
       gWdtLast.task[1][15] = 0;

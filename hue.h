@@ -129,6 +129,22 @@ inline void hueNoteAuth(int code, const String *body, bool withKey) {
 // so setInsecure() skips validating that CA (LAN only, not cloud).
 static const unsigned long kHueConnIdleMs = 60000;
 
+// A TLS client that gives the CPU away for a tick each time it polls and finds no data. The core's
+// Stream::timedRead (HTTPClient reads a body through it) spins on available() without yielding, so
+// a Bridge that stalls mid-response kept the hueJob task (core 0, above idle) busy past the 5 s
+// task watchdog and reset the switch (TIN-1798 bench, 2026-12-19). With the yield the idle task
+// runs and the wait costs no CPU.
+class HueTlsClient : public NetworkClientSecure {
+public:
+  int available() override {
+    const int n = NetworkClientSecure::available();
+    if (n <= 0) {
+      vTaskDelay(1);
+    }
+    return n;
+  }
+};
+
 inline NetworkClientSecure *gHueTls = nullptr;
 inline HTTPClient *gHueConnHttp = nullptr;
 inline String gHueConnHost;
@@ -164,7 +180,7 @@ inline bool hueUrlHost(const String &url, String *host) {
 inline int hueConnRequest(const String &url, const char *method, const char *body, String *response,
                           Stream *sink, int timeoutMs) {
   if (!gHueTls) {
-    gHueTls = new NetworkClientSecure();
+    gHueTls = new HueTlsClient();
     gHueTls->setInsecure();
     gHueConnHttp = new HTTPClient();
   }
@@ -238,7 +254,7 @@ inline int hueConnRequest(const String &url, const char *method, const char *bod
 inline int hueHttpOnce(const String &url, const char *method, const char *body, String *response, bool insecure,
                        int timeoutMs = 8000) {
   hueConnClose();
-  NetworkClientSecure client;
+  HueTlsClient client;
   if (insecure) {
     client.setInsecure();
   } else {
