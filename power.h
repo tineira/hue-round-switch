@@ -128,6 +128,12 @@ inline volatile uint32_t gPmWakeTimer = 0;
 inline volatile uint32_t gPmWakeGpio = 0;
 inline volatile uint32_t gPmWakeWifi = 0;
 inline volatile uint32_t gPmWakeOther = 0;
+// TIN-1798: light sleeps by length, to see the radio's pace: under 50 ms (a timer or a frame),
+// 50-199 ms (about one beacon, 102 ms at 100 TU) and 200 ms or more (several beacons skipped, as
+// a listen interval should allow).
+inline volatile uint32_t gPmSleepsShort = 0;
+inline volatile uint32_t gPmSleepsBeacon = 0;
+inline volatile uint32_t gPmSleepsLong = 0;
 
 // Experiment (TIN-1798): POWER_PM_DARK_MAX_MHZ (80 or 160; 0 = off) lowers the PM's maximum
 // CPU frequency while the policy allows a slow CPU (dark on battery, nothing that needs speed).
@@ -262,6 +268,13 @@ static esp_err_t IRAM_ATTR powerPmSleepExit(int64_t sleptUs, void * /*arg*/) {
   }
   gPmSleptUs = gPmSleptUs + static_cast<uint64_t>(sleptUs);
   gPmSleeps = gPmSleeps + 1;
+  if (sleptUs < 50000) {
+    gPmSleepsShort = gPmSleepsShort + 1;
+  } else if (sleptUs < 200000) {
+    gPmSleepsBeacon = gPmSleepsBeacon + 1;
+  } else {
+    gPmSleepsLong = gPmSleepsLong + 1;
+  }
   switch (esp_sleep_get_wakeup_cause()) {
     case ESP_SLEEP_WAKEUP_TIMER:
       gPmWakeTimer = gPmWakeTimer + 1;
@@ -388,7 +401,7 @@ inline void powerDbgTick(unsigned long now, const PowerOut &o, int battPct, int 
   const int estMa = gPowerBattRun ? powerEstMa(gPowerBattPct, battPct, now - gPowerBattMs, kPowerDbgCapMah) : -1;
   LOG("power: %s, wifi ps %s, cpu %lu MHz, asleep %d%% (%lu sleeps, %lu touch wakes), loop waits %d%%, "
       "wifi drops %d; on battery %lu min, %d -> %d mV, %d -> %d%%, est %d mA\n",
-      o.onBattery ? "battery" : "usb", gPowerPs == WIFI_PS_NONE ? "off" : "min modem",
+      o.onBattery ? "battery" : "usb", gPowerPs == WIFI_PS_NONE ? "off" : (gPowerPs == WIFI_PS_MAX_MODEM ? "max modem" : "min modem"),
       static_cast<unsigned long>(getCpuFrequencyMhz()), sleepPct, static_cast<unsigned long>(gPowerSleeps),
       static_cast<unsigned long>(gPowerTouchWakes), waitPct, gPowerDbgWifiDrops, onBattMin, gPowerBattMv, battMv,
       gPowerBattPct, battPct, estMa);
@@ -411,14 +424,33 @@ inline uint64_t gPmDbgMinSleptAtStart = 0;
 inline uint32_t gPmDbgMin[5] = {0, 0, 0, 0, 0};  // sleeps, timer, gpio, wifi, other at the minute's start
 
 inline uint32_t gPmDbgPasses = 0;  // loop passes (powerTick calls) since boot
+inline uint32_t gPmDbgBattWifiAtStart = 0;
+inline uint32_t gPmDbgBattShortAtStart = 0;
+inline uint32_t gPmDbgBattBeaconAtStart = 0;
+inline uint32_t gPmDbgBattLongAtStart = 0;
+// The battery run that ended last (a test bench plugged back in, TIN-1798), for the serial line.
+inline bool gPmDbgLastRun = false;
+inline unsigned long gPmDbgLastRunMin = 0;
+inline int gPmDbgLastRunS = 0;
+inline int gPmDbgLastRunK = -1;
+inline int gPmDbgLastRunPctFrom = -1;
+inline int gPmDbgLastRunPctTo = -1;
+inline uint32_t gPmDbgLastRunSleeps[4] = {0, 0, 0, 0};  // wifi wakes, short, beacon, long
 
 inline void powerPmDbgTick(unsigned long now, const PowerOut &o, const PowerIn &in, int battPct, int battMv) {
   const bool dark = in.screenDark;
   gPmDbgPasses++;
   const uint64_t nowUs = esp_timer_get_time();
   const uint64_t slept = gPmSleptUs;
-  // POWER_ON_USB (a test bench): counts from the first pass the policy applies, cell or not.
-  if (o.onBattery && (battPct >= 0 || POWER_ON_USB)) {
+  // A test bench (POWER_ON_USB) applies the policy on USB too, but the run counts only while no
+  // USB host is seen: from the unplug, not from the boot (TIN-1798). Plugged back in, the run's
+  // figures stay on the screen and in the serial line ("last battery run").
+#if POWER_ON_USB
+  const bool battRun = o.onBattery && !in.usbHost;
+#else
+  const bool battRun = o.onBattery && battPct >= 0;
+#endif
+  if (battRun) {
     if (!gPowerBattRun) {
       gPowerBattRun = true;
       gPowerBattMs = now;
@@ -427,13 +459,38 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, const PowerIn &
       gPmDbgBattStartUs = nowUs;
       gPmDbgBattSleptAtStart = slept;
       gPmDbgBattSleepsAtStart = gPmSleeps;
+      gPmDbgBattWifiAtStart = gPmWakeWifi;
+      gPmDbgBattShortAtStart = gPmSleepsShort;
+      gPmDbgBattBeaconAtStart = gPmSleepsBeacon;
+      gPmDbgBattLongAtStart = gPmSleepsLong;
     }
-    const int pct = powerPmSleepPct(slept - gPmDbgBattSleptAtStart, nowUs - gPmDbgBattStartUs);
+    const uint64_t runUs = nowUs - gPmDbgBattStartUs;
+    const uint32_t runSleeps = gPmSleeps - gPmDbgBattSleepsAtStart;
+    const int pct = powerPmSleepPct(slept - gPmDbgBattSleptAtStart, runUs);
     gPowerDbgSleepPct = pct < 0 ? 0 : pct;
-    gPowerDbgWakesPerMin = powerPmWakesPerMin(gPmSleeps - gPmDbgBattSleepsAtStart, nowUs - gPmDbgBattStartUs);
+    gPowerDbgWakesPerMin = powerPmWakesPerMin(runSleeps, runUs);
+    gPowerDbgAvgSleepMs =
+        runSleeps ? static_cast<int>((slept - gPmDbgBattSleptAtStart) / 1000ULL / runSleeps) : -1;
   } else {
+#if POWER_ON_USB
+    if (gPowerBattRun) {
+      gPmDbgLastRun = true;
+      gPmDbgLastRunMin = (now - gPowerBattMs) / 60000UL;
+      gPmDbgLastRunS = gPowerDbgSleepPct;
+      gPmDbgLastRunK = gPowerDbgWakesPerMin;
+      gPmDbgLastRunPctFrom = gPowerBattPct;
+      gPmDbgLastRunPctTo = battPct;
+      gPmDbgLastRunSleeps[0] = gPmWakeWifi - gPmDbgBattWifiAtStart;
+      gPmDbgLastRunSleeps[1] = gPmSleepsShort - gPmDbgBattShortAtStart;
+      gPmDbgLastRunSleeps[2] = gPmSleepsBeacon - gPmDbgBattBeaconAtStart;
+      gPmDbgLastRunSleeps[3] = gPmSleepsLong - gPmDbgBattLongAtStart;
+    }
+    gPowerBattRun = false;  // the screen keeps the run's s, k and a until the next unplug
+#else
     gPowerBattRun = false;
     gPowerDbgWakesPerMin = -1;
+    gPowerDbgAvgSleepMs = -1;
+#endif
   }
   if (gPowerWindowMs == 0) {
     gPowerWindowMs = now;
@@ -478,6 +535,22 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, const PowerIn &
         static_cast<unsigned long>(gPowerDbgPollRttMs), static_cast<int>(gPowerDbgPollCode),
         static_cast<unsigned long>(gPmDbgPasses), in.wifiUp ? "up" : "down", in.consoleBusy ? "busy" : "idle",
         in.hueBusy ? "busy" : "idle", static_cast<unsigned long>(gLogDropped));
+    if (gPowerBattRun) {
+      LOG("power: this battery run: avg sleep %d ms; sleeps: %lu wifi wakes, %lu under 50 ms, %lu 50-199 ms, "
+          "%lu 200 ms or more; listen interval %d\n",
+          gPowerDbgAvgSleepMs, static_cast<unsigned long>(gPmWakeWifi - gPmDbgBattWifiAtStart),
+          static_cast<unsigned long>(gPmSleepsShort - gPmDbgBattShortAtStart),
+          static_cast<unsigned long>(gPmSleepsBeacon - gPmDbgBattBeaconAtStart),
+          static_cast<unsigned long>(gPmSleepsLong - gPmDbgBattLongAtStart), gWifiListenReadback);
+    }
+  }
+  if (gPmDbgLastRun && !gPowerBattRun) {
+    LOG("power: last battery run %lu min, s%d k%d a%d, %d -> %d%%; sleeps: %lu wifi wakes, %lu under 50 ms, "
+        "%lu 50-199 ms, %lu 200 ms or more; listen interval %d\n",
+        gPmDbgLastRunMin, gPmDbgLastRunS, gPmDbgLastRunK, gPowerDbgAvgSleepMs, gPmDbgLastRunPctFrom,
+        gPmDbgLastRunPctTo, static_cast<unsigned long>(gPmDbgLastRunSleeps[0]),
+        static_cast<unsigned long>(gPmDbgLastRunSleeps[1]), static_cast<unsigned long>(gPmDbgLastRunSleeps[2]),
+        static_cast<unsigned long>(gPmDbgLastRunSleeps[3]), gWifiListenReadback);
   }
 }
 #endif

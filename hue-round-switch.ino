@@ -176,6 +176,8 @@ static void wifiTick(unsigned long now) {
       LOG("mac %s\n", deviceMacHex().c_str());
       digitalWrite(LED_BUILTIN, HIGH);
       beaconReset();  // debug readout (TIN-1798): read this access point's beacon
+      wifiListenRead();
+      LOG("wifi: listen interval %d (asked %d)\n", gWifiListenReadback, WIFI_LISTEN_INTERVAL);
       gHueWifiEpoch++;
       hueJobNotify();
     }

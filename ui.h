@@ -115,7 +115,9 @@ static const int16_t kBattDbgY = 50;
 // switch went on battery spent in the IDF's automatic light sleep.
 // TIN-1798: PM core builds add " k<n>" (light sleeps per minute since on battery, after the
 // first minute) and " d<n>" (the access point's DTIM period, once read; " b<TU>" after it if
-// the beacon interval is not 100 TU), e.g. "87% w0 s93 u121 k640 d1".
+// the beacon interval is not 100 TU), e.g. "87% w0 s93 u121 k640 a70 d1"; " a<ms>" is the average
+// light sleep since on battery. A test bench (POWER_ON_USB) counts s, k and a from the unplug and
+// keeps them on the screen once plugged back in.
 #if (defined(POWER_LIGHT_SLEEP) && POWER_LIGHT_SLEEP) || (defined(POWER_PM) && POWER_PM)
 inline void uiBattDbgText(char *buf, size_t n) {
   int len = snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct,
@@ -123,6 +125,9 @@ inline void uiBattDbgText(char *buf, size_t n) {
 #if defined(POWER_PM) && POWER_PM
   if (len > 0 && (size_t)len < n && gPowerDbgWakesPerMin >= 0) {
     len += snprintf(buf + len, n - len, " k%d", gPowerDbgWakesPerMin);
+  }
+  if (len > 0 && (size_t)len < n && gPowerDbgAvgSleepMs >= 0) {
+    len += snprintf(buf + len, n - len, " a%d", gPowerDbgAvgSleepMs);
   }
   if (len > 0 && (size_t)len < n && gPowerDbgDtim > 0) {
     len += snprintf(buf + len, n - len, " d%d", gPowerDbgDtim);

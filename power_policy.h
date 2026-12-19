@@ -166,6 +166,9 @@ inline int gPowerDbgSleepPct = 0;
 // not on battery, or under a minute), and the access point's DTIM period and beacon interval in
 // TU from one of its beacons (0: not read yet; wifi_beacon.h).
 inline int gPowerDbgWakesPerMin = -1;
+// Average light sleep in ms since the battery run started (the Ready line's " a", TIN-1798);
+// -1 before any sleep.
+inline int gPowerDbgAvgSleepMs = -1;
 inline int gPowerDbgDtim = 0;
 inline int gPowerDbgBeaconTu = 0;
 // The last console poll (console job, read by the loop's serial line): millis() at its end (0:

@@ -34,6 +34,19 @@ inline wifi_ps_type_t wifiDarkPs(bool call) {
 #endif
 }
 
+// The listen interval the driver holds for the station, read back at each Wi-Fi up edge (debug
+// readout, TIN-1798); -1 before the first read or if the read fails.
+inline int gWifiListenReadback = -1;
+inline void wifiListenRead() {
+  wifi_config_t conf;
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) {
+    gWifiListenReadback = conf.sta.listen_interval;
+    memset(&conf, 0, sizeof(conf));
+  } else {
+    gWifiListenReadback = -1;
+  }
+}
+
 // Every join of the firmware (the join cycle and Improv) goes through here.
 inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0, const uint8_t *bssid = nullptr) {
 #if WIFI_LISTEN_INTERVAL
