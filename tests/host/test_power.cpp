@@ -243,9 +243,54 @@ static void testPmSleepPct() {
   CHECK_EQ(powerPmSleepPct(week / 2, week), 50);
 }
 
+// The USB listen window (as hue-round-switch#40): a sleeping plan stays awake 500 ms every 20 s,
+// and its block never runs past the next window.
+static void testUsbListen() {
+  const PowerPmPlan sleep = powerPmPlan(powerDecide(idleOnBattery(true)));
+  CHECK(!sleep.awake);
+  int awakeMs = 0;
+  for (uint32_t t = 0; t < 2 * kPowerUsbListenEveryMs; t++) {
+    const PowerPmPlan p = powerPmUsbListen(sleep, t);
+    const bool in = (t % kPowerUsbListenEveryMs) < kPowerUsbListenMs;
+    CHECK_EQ(p.awake, in);
+    CHECK(!p.cpuMax);
+    if (in) {
+      awakeMs++;
+      CHECK_EQ(p.waitMs, kPowerLoopWaitMs);
+      CHECK(!p.touchWake);
+    } else {
+      CHECK(p.touchWake);
+      CHECK(p.waitMs >= 1 && p.waitMs <= kPowerPmWaitMs);
+      CHECK((t % kPowerUsbListenEveryMs) + p.waitMs <= kPowerUsbListenEveryMs);
+    }
+  }
+  CHECK_EQ(awakeMs, 2 * (int)kPowerUsbListenMs);
+  // A plan that holds the awake lock already is not changed.
+  PowerIn lit = idleOnBattery(true);
+  lit.screenDark = false;
+  const PowerPmPlan q = powerPmPlan(powerDecide(lit));
+  const PowerPmPlan r = powerPmUsbListen(q, 100);
+  CHECK(r.awake && r.cpuMax && r.waitMs == q.waitMs && !r.touchWake);
+  // millis() wrap: the window math stays in range.
+  const PowerPmPlan w = powerPmUsbListen(sleep, 0xFFFFFFFFu);
+  CHECK(w.waitMs >= 1 && w.waitMs <= kPowerPmWaitMs);
+}
+
+static void testPmWakesPerMin() {
+  CHECK_EQ(powerPmWakesPerMin(0, 0), -1);
+  CHECK_EQ(powerPmWakesPerMin(500, 59999999ULL), -1);  // under a minute
+  CHECK_EQ(powerPmWakesPerMin(600, 60000000ULL), 600);
+  CHECK_EQ(powerPmWakesPerMin(1200, 120000000ULL), 600);
+  // DTIM 1 (about 586 beacons a minute) for a week does not overflow.
+  const uint64_t week = 7ULL * 24ULL * 3600ULL * 1000000ULL;
+  CHECK_EQ(powerPmWakesPerMin(586U * 7U * 24U * 60U, week), 586);
+}
+
 int main() {
   testPmPlan();
   testPmSleepPct();
+  testPmWakesPerMin();
+  testUsbListen();
   testIdle();
   testUsbAndNoBattery();
   testScreenAwake();

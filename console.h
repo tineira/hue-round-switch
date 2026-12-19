@@ -8,6 +8,7 @@
 #include <string.h>
 #include "config.h"
 #include "pm_lock.h"
+#include "power_policy.h"
 #include "channels.h"
 #include "recipes.h"
 #include "hue_job.h"
@@ -362,8 +363,15 @@ inline void consoleFetchConfigHttp() {
   String body;
   uint32_t pollSec = 0;
   bool truncated = false;
+  const uint32_t t0 = millis();
   const int code = consoleHttp("GET", path, nullptr, &body, &pollSec, &truncated);
-  LOG("console GET config %d poll %us\n", code, static_cast<unsigned>(pollSec));
+  const uint32_t t1 = millis();
+  // Debug readout (TIN-1798): the serial line while dark shows the last poll and its time.
+  gPowerDbgPollRttMs = t1 - t0;
+  gPowerDbgPollCode = code;
+  gPowerDbgPollEndMs = t1 == 0 ? 1 : t1;
+  LOG("console GET config %d poll %us in %lums\n", code, static_cast<unsigned>(pollSec),
+      static_cast<unsigned long>(t1 - t0));
   if (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT) {
     gConsolePollSec = pollSec;
     otaPollAccepted();

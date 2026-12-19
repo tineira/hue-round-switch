@@ -28,6 +28,7 @@
 #include <mbedtls/ecdh.h>
 #include <mbedtls/ecp.h>
 #include <mbedtls/gcm.h>
+#include "wifi_listen.h"
 #include <mbedtls/hkdf.h>
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
@@ -850,7 +851,7 @@ inline void wifiNetDoJoin(const JoinAction &a) {
   gWifiJoinDisc = gStaDisc;
   gWifiJoinAt = millis();
   gWifiJoinGone = false;
-  WiFi.begin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr);
+  wifiStaBegin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr);  // wifi_listen.h
   wifiZero(&c, sizeof(c));
 }
 

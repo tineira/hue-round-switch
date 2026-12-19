@@ -118,6 +118,35 @@ inline PowerPmPlan powerPmPlan(const PowerOut &o) {
   return p;
 }
 
+// USB listen window (POWER_PM builds; as hue-round-switch#40, TIN-1797): light sleep turns the USB
+// port off, so a computer plugged into a sleeping switch never sees it. Every
+// kPowerUsbListenEveryMs the loop stays awake for kPowerUsbListenMs, long enough for a host to see
+// the port (attach debounce 100 ms, then a reset) and start sending frames; from then on the USB
+// host counts. Cost: about 2.5% of the time awake.
+static const uint32_t kPowerUsbListenEveryMs = 20000;
+static const uint32_t kPowerUsbListenMs = 500;
+
+// The window over a plan that may sleep (p.awake false): inside the window the loop holds its
+// no-sleep lock and polls every kPowerLoopWaitMs; outside it, the block ends at the next window.
+// nowMs: millis(), read right before the block. A plan that holds the awake lock is returned as is.
+inline PowerPmPlan powerPmUsbListen(PowerPmPlan p, uint32_t nowMs) {
+  if (p.awake) {
+    return p;
+  }
+  const uint32_t phase = nowMs % kPowerUsbListenEveryMs;
+  if (phase < kPowerUsbListenMs) {
+    p.awake = true;
+    p.waitMs = kPowerLoopWaitMs;
+    p.touchWake = false;
+    return p;
+  }
+  const uint32_t untilNext = kPowerUsbListenEveryMs - phase;
+  if (untilNext < p.waitMs) {
+    p.waitMs = untilNext;
+  }
+  return p;
+}
+
 // Debug readout (POWER_PM builds): % of the time on battery spent in light sleep. -1: not on
 // battery yet.
 inline int powerPmSleepPct(uint64_t sleptUs, uint64_t onBatteryUs) {
@@ -133,6 +162,28 @@ inline int powerPmSleepPct(uint64_t sleptUs, uint64_t onBatteryUs) {
 // share of the last minute spent in light sleep. Written by the loop.
 inline int gPowerDbgWifiDrops = 0;
 inline int gPowerDbgSleepPct = 0;
+// TIN-1798 (POWER_PM debug builds): light sleeps per minute since the switch went on battery (-1:
+// not on battery, or under a minute), and the access point's DTIM period and beacon interval in
+// TU from one of its beacons (0: not read yet; wifi_beacon.h).
+inline int gPowerDbgWakesPerMin = -1;
+// Average light sleep in ms since the battery run started (the Ready line's " a", TIN-1798);
+// -1 before any sleep.
+inline int gPowerDbgAvgSleepMs = -1;
+inline int gPowerDbgDtim = 0;
+inline int gPowerDbgBeaconTu = 0;
+// The last console poll (console job, read by the loop's serial line): millis() at its end (0:
+// none yet), how long the GET took, its HTTP code.
+inline volatile uint32_t gPowerDbgPollEndMs = 0;
+inline volatile uint32_t gPowerDbgPollRttMs = 0;
+inline volatile int gPowerDbgPollCode = 0;
+
+// Light sleeps per minute over onBatteryUs. -1: under a minute.
+inline int powerPmWakesPerMin(uint32_t sleeps, uint64_t onBatteryUs) {
+  if (onBatteryUs < 60000000ULL) {
+    return -1;
+  }
+  return static_cast<int>(static_cast<uint64_t>(sleeps) * 60000000ULL / onBatteryUs);
+}
 
 // A USB host is "seen" while frames arrive, and for kPowerUsbHoldMs after (the core's check reads
 // the start-of-frame counter and can miss one now and then).
