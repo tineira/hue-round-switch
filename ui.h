@@ -118,9 +118,9 @@ static const int16_t kBattDbgY = 50;
 #define DEBUG_TEXT_BIG 0
 #endif
 #if DEBUG_TEXT_BIG
-static const int16_t kBattDbgY2 = 64;
-#define kBattDbgFont kFigtreeSemiBold24
-static const int16_t kBattDbgRow1Y = 40;
+static const int16_t kBattDbgY2 = 62;
+#define kBattDbgFont kFigtreeMedium14  // a step above the 12 px line; 24 px was too big (Tomas)
+static const int16_t kBattDbgRow1Y = 44;
 #else
 #define kBattDbgFont kFontSceneClassic
 static const int16_t kBattDbgRow1Y = kBattDbgY;
