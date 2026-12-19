@@ -103,11 +103,28 @@ static const int16_t kBattChipPadY = 3;
 static const int16_t kBattChipPadX = 6;
 static const int16_t kBattChipH = kBattSignH + 2 * kBattChipPadY;
 static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 2 px nub
+#ifndef DEBUG_TEXT_BIG
+#define DEBUG_TEXT_BIG 0  // bench builds: the debug readout in two big rows (below)
+#endif
 #if SERIAL_DEBUG
 // Debug builds only (TIN-1771 calibration): "1995mV 4.02V 80%" (smoothed pin mV, the cell
 // voltage from kBattPinPerCell, the level before hysteresis) at the top of the circle on Ready,
 // above the sign, whatever the level; "no batt" below kBattNoneMv. Product builds have none of it.
 static const int16_t kBattDbgY = 50;
+// DEBUG_TEXT_BIG (bench builds, TIN-1798): the line in two rows of the name font, easier to read
+// at arm's length: "97% s93 a186" over "u116 w1 k301". The battery sign gives way to it (the
+// level is on the first row); serial keeps the full line.
+#ifndef DEBUG_TEXT_BIG
+#define DEBUG_TEXT_BIG 0
+#endif
+#if DEBUG_TEXT_BIG
+static const int16_t kBattDbgY2 = 64;
+#define kBattDbgFont kFigtreeSemiBold24
+static const int16_t kBattDbgRow1Y = 40;
+#else
+#define kBattDbgFont kFontSceneClassic
+static const int16_t kBattDbgRow1Y = kBattDbgY;
+#endif
 // TIN-1774: " w<n>" after it counts Wi-Fi drops since boot (the light sleep test). Light sleep
 // builds show "87% w0 s93 u121" instead: level, drops, % of the last minute in light sleep, and
 // minutes since boot (the test needs the sleep to have run, for long enough, without a restart).
@@ -138,6 +155,24 @@ inline void uiBattDbgText(char *buf, size_t n) {
 #endif
   (void)len;
 }
+#if DEBUG_TEXT_BIG
+// The two rows of the big readout (POWER_PM bench builds): level, sleep and average sleep, then
+// minutes since boot, Wi-Fi drops and sleeps per minute.
+inline void uiBattDbgRows(char *r1, size_t n1, char *r2, size_t n2) {
+  int len = snprintf(r1, n1, "%d%% s%d", gBattDbgPct, gPowerDbgSleepPct);
+#if defined(POWER_PM) && POWER_PM
+  if (len > 0 && (size_t)len < n1 && gPowerDbgAvgSleepMs >= 0) {
+    snprintf(r1 + len, n1 - len, " a%d", gPowerDbgAvgSleepMs);
+  }
+#endif
+  len = snprintf(r2, n2, "u%lu w%d", millis() / 60000UL, gPowerDbgWifiDrops);
+#if defined(POWER_PM) && POWER_PM
+  if (len > 0 && (size_t)len < n2 && gPowerDbgWakesPerMin >= 0) {
+    snprintf(r2 + len, n2 - len, " k%d", gPowerDbgWakesPerMin);
+  }
+#endif
+}
+#endif
 // The line itself, hashed (FNV-1a): it repaints whenever any part of it changes.
 inline int uiBattDbgKey() {
   if (gBattDbgMv < 0) {
@@ -1140,7 +1175,12 @@ static const UiFillElem kFillElemDots = {
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
 static const UiFillElem kFillElemBatt = {kBattSignY - kBattChipH / 2 - 1, kBattSignY + kBattChipH / 2 + 1};
 #if SERIAL_DEBUG
-static const UiFillElem kFillElemBattDbg = uiFillTextElem(kFontSceneClassic, kBattDbgY);
+#if DEBUG_TEXT_BIG
+static const UiFillElem kFillElemBattDbg = {uiFillTextElem(kBattDbgFont, kBattDbgRow1Y).y0,
+                                            uiFillTextElem(kBattDbgFont, kBattDbgY2).y1};
+#else
+static const UiFillElem kFillElemBattDbg = uiFillTextElem(kBattDbgFont, kBattDbgRow1Y);
+#endif
 #endif
 
 // A battery outline centred on (cx, cy): body w x h with a stroke-wide outline, a nub on the right
@@ -1331,15 +1371,22 @@ inline void uiFillDraw() {
   if (draw[4] && w.token) {
     dispFillCircle(kScreenCx, kTokenMarkY, 4, t->error);
   }
-  if (draw[5]) {
+  if (draw[5] && !(SERIAL_DEBUG && DEBUG_TEXT_BIG)) {
     // The page's fill colour, not the rows under the sign: the chip stays the same while dimming.
     uiDrawBattSign(t, w.batt, t->fillOn, t->fillOn);
   }
 #if SERIAL_DEBUG
   if (draw[6] && w.battDbg >= 0) {
+#if DEBUG_TEXT_BIG
+    char r1[24], r2[24];
+    uiBattDbgRows(r1, sizeof(r1), r2, sizeof(r2));
+    uiFillText(r1, kBattDbgRow1Y, kBattDbgFont, t->ink, t->ink, w, 1);
+    uiFillText(r2, kBattDbgY2, kBattDbgFont, t->ink, t->ink, w, 1);
+#else
     char buf[48];
     uiBattDbgText(buf, sizeof(buf));
     uiFillText(buf, kBattDbgY, kFontSceneClassic, t->mute, t->ink, w, 1);
+#endif
   }
 #endif
 }
@@ -1611,13 +1658,22 @@ inline void uiDrawReadyFace() {
       const uint16_t fill = uiFillCol(t);
       bgA = bgB = gUiPressed ? (lit ? t->accent : colorMix565(fill, t->ink, 80)) : fill;
     }
-    uiDrawBattSign(t, battSignKey(gBattShownPct, kBattSignInner), bgA, bgB);
+    if (!(SERIAL_DEBUG && DEBUG_TEXT_BIG)) {
+      uiDrawBattSign(t, battSignKey(gBattShownPct, kBattSignInner), bgA, bgB);
+    }
   }
 #if SERIAL_DEBUG
   if (gBattDbgMv >= 0) {
+#if DEBUG_TEXT_BIG
+    char r1[24], r2[24];
+    uiBattDbgRows(r1, sizeof(r1), r2, sizeof(r2));
+    displayTextCenter(r1, kBattDbgRow1Y, kBattDbgFont, uiInkCol(t));
+    displayTextCenter(r2, kBattDbgY2, kBattDbgFont, uiInkCol(t));
+#else
     char buf[48];
     uiBattDbgText(buf, sizeof(buf));
     displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
+#endif
   }
 #endif
 

@@ -134,6 +134,10 @@ inline volatile uint32_t gPmWakeOther = 0;
 inline volatile uint32_t gPmSleepsShort = 0;
 inline volatile uint32_t gPmSleepsBeacon = 0;
 inline volatile uint32_t gPmSleepsLong = 0;
+// TIN-1798: finer sleep lengths, to find the timer that cuts the sleeps short. Upper edges in ms;
+// the last bin is anything longer.
+static const uint16_t kPmBinEdgesMs[7] = {20, 60, 120, 200, 300, 600, 1100};
+inline volatile uint32_t gPmBins[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 // Experiment (TIN-1798): POWER_PM_DARK_MAX_MHZ (80 or 160; 0 = off) lowers the PM's maximum
 // CPU frequency while the policy allows a slow CPU (dark on battery, nothing that needs speed).
@@ -274,6 +278,14 @@ static esp_err_t IRAM_ATTR powerPmSleepExit(int64_t sleptUs, void * /*arg*/) {
     gPmSleepsBeacon = gPmSleepsBeacon + 1;
   } else {
     gPmSleepsLong = gPmSleepsLong + 1;
+  }
+  {
+    const int64_t ms = sleptUs / 1000;
+    int b = 0;
+    while (b < 7 && ms >= kPmBinEdgesMs[b]) {
+      b++;
+    }
+    gPmBins[b] = gPmBins[b] + 1;
   }
   switch (esp_sleep_get_wakeup_cause()) {
     case ESP_SLEEP_WAKEUP_TIMER:
@@ -437,6 +449,92 @@ inline int gPmDbgLastRunPctFrom = -1;
 inline int gPmDbgLastRunPctTo = -1;
 inline uint32_t gPmDbgLastRunSleeps[4] = {0, 0, 0, 0};  // wifi wakes, short, beacon, long
 
+// TIN-1798: the run's sleep-length bins and each task's CPU time over the run (FreeRTOS run time
+// stats, microseconds), to name what wakes the chip while it is dark.
+inline uint32_t gPmDbgBinsAtStart[8] = {};
+inline uint32_t gPmDbgLastRunBins[8] = {};
+static const int kPmDbgTasks = 32;
+struct PmDbgTaskTime {
+  char name[16];
+  uint32_t us;
+};
+inline PmDbgTaskTime gPmDbgTasksAtStart[kPmDbgTasks] = {};
+inline int gPmDbgTasksAtStartN = 0;
+inline PmDbgTaskTime gPmDbgLastRunTasks[8] = {};  // the run's busiest tasks, most first
+inline int gPmDbgLastRunTasksN = 0;
+
+inline int powerPmDbgTaskTimes(PmDbgTaskTime *out, int max) {
+  static TaskStatus_t st[kPmDbgTasks];
+  const UBaseType_t n = uxTaskGetSystemState(st, kPmDbgTasks, nullptr);
+  int k = 0;
+  for (UBaseType_t i = 0; i < n && k < max; i++, k++) {
+    strncpy(out[k].name, st[i].pcTaskName, sizeof(out[k].name) - 1);
+    out[k].name[sizeof(out[k].name) - 1] = 0;
+    out[k].us = st[i].ulRunTimeCounter;
+  }
+  return k;
+}
+
+inline void powerPmDbgRunStart() {
+  for (int b = 0; b < 8; b++) {
+    gPmDbgBinsAtStart[b] = gPmBins[b];
+  }
+  gPmDbgTasksAtStartN = powerPmDbgTaskTimes(gPmDbgTasksAtStart, kPmDbgTasks);
+}
+
+inline void powerPmDbgRunEnd() {
+  for (int b = 0; b < 8; b++) {
+    gPmDbgLastRunBins[b] = gPmBins[b] - gPmDbgBinsAtStart[b];
+  }
+  static PmDbgTaskTime now[kPmDbgTasks];
+  const int n = powerPmDbgTaskTimes(now, kPmDbgTasks);
+  gPmDbgLastRunTasksN = 0;
+  for (int i = 0; i < n; i++) {
+    if (strncmp(now[i].name, "IDLE", 4) == 0) {
+      continue;  // the idle tasks count the sleep too, and wrap
+    }
+    uint32_t d = now[i].us;
+    for (int j = 0; j < gPmDbgTasksAtStartN; j++) {
+      if (strcmp(now[i].name, gPmDbgTasksAtStart[j].name) == 0) {
+        d = now[i].us - gPmDbgTasksAtStart[j].us;
+        break;
+      }
+    }
+    // Insert into the top 8, most CPU first.
+    int pos = gPmDbgLastRunTasksN;
+    while (pos > 0 && gPmDbgLastRunTasks[pos - 1].us < d) {
+      pos--;
+    }
+    if (pos >= 8) {
+      continue;
+    }
+    const int last = gPmDbgLastRunTasksN < 8 ? gPmDbgLastRunTasksN : 7;
+    for (int m = last; m > pos; m--) {
+      gPmDbgLastRunTasks[m] = gPmDbgLastRunTasks[m - 1];
+    }
+    gPmDbgLastRunTasks[pos] = now[i];
+    gPmDbgLastRunTasks[pos].us = d;
+    if (gPmDbgLastRunTasksN < 8) {
+      gPmDbgLastRunTasksN++;
+    }
+  }
+}
+
+inline void powerPmDbgLogRunDetail(const uint32_t *bins, const PmDbgTaskTime *tasks, int nTasks, unsigned long min) {
+  LOG("power: run sleep lengths: <20 %lu, 20-59 %lu, 60-119 %lu, 120-199 %lu, 200-299 %lu, 300-599 %lu, "
+      "600-1099 %lu, 1100+ %lu\n",
+      static_cast<unsigned long>(bins[0]), static_cast<unsigned long>(bins[1]), static_cast<unsigned long>(bins[2]),
+      static_cast<unsigned long>(bins[3]), static_cast<unsigned long>(bins[4]), static_cast<unsigned long>(bins[5]),
+      static_cast<unsigned long>(bins[6]), static_cast<unsigned long>(bins[7]));
+  char line[200];
+  int len = snprintf(line, sizeof(line), "power: run cpu ms/min:");
+  for (int i = 0; i < nTasks && len > 0 && (size_t)len < sizeof(line); i++) {
+    const unsigned long perMin = min ? tasks[i].us / 1000UL / min : tasks[i].us / 1000UL;
+    len += snprintf(line + len, sizeof(line) - len, " %s %lu", tasks[i].name, perMin);
+  }
+  LOG("%s\n", line);
+}
+
 inline void powerPmDbgTick(unsigned long now, const PowerOut &o, const PowerIn &in, int battPct, int battMv) {
   const bool dark = in.screenDark;
   gPmDbgPasses++;
@@ -463,6 +561,7 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, const PowerIn &
       gPmDbgBattShortAtStart = gPmSleepsShort;
       gPmDbgBattBeaconAtStart = gPmSleepsBeacon;
       gPmDbgBattLongAtStart = gPmSleepsLong;
+      powerPmDbgRunStart();
     }
     const uint64_t runUs = nowUs - gPmDbgBattStartUs;
     const uint32_t runSleeps = gPmSleeps - gPmDbgBattSleepsAtStart;
@@ -484,6 +583,7 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, const PowerIn &
       gPmDbgLastRunSleeps[1] = gPmSleepsShort - gPmDbgBattShortAtStart;
       gPmDbgLastRunSleeps[2] = gPmSleepsBeacon - gPmDbgBattBeaconAtStart;
       gPmDbgLastRunSleeps[3] = gPmSleepsLong - gPmDbgBattLongAtStart;
+      powerPmDbgRunEnd();
     }
     gPowerBattRun = false;  // the screen keeps the run's s, k and a until the next unplug
 #else
@@ -551,6 +651,7 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, const PowerIn &
         gPmDbgLastRunPctTo, static_cast<unsigned long>(gPmDbgLastRunSleeps[0]),
         static_cast<unsigned long>(gPmDbgLastRunSleeps[1]), static_cast<unsigned long>(gPmDbgLastRunSleeps[2]),
         static_cast<unsigned long>(gPmDbgLastRunSleeps[3]), gWifiListenReadback);
+    powerPmDbgLogRunDetail(gPmDbgLastRunBins, gPmDbgLastRunTasks, gPmDbgLastRunTasksN, gPmDbgLastRunMin);
   }
 }
 #endif
