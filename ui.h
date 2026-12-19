@@ -168,9 +168,13 @@ inline void uiBattDbgRows(char *r1, size_t n1, char *r2, size_t n2) {
   len = snprintf(r2, n2, "u%lu w%d", millis() / 60000UL, gPowerDbgWifiDrops);
 #if defined(POWER_PM) && POWER_PM
   if (len > 0 && (size_t)len < n2 && gPowerDbgWakesPerMin >= 0) {
-    snprintf(r2 + len, n2 - len, " k%d", gPowerDbgWakesPerMin);
+    len += snprintf(r2 + len, n2 - len, " k%d", gPowerDbgWakesPerMin);
   }
 #endif
+  // Watchdog resets since power-on (crumb.h), shown only once there is one.
+  if (len > 0 && (size_t)len < n2 && gWdtHit.magic == kCrumbMagic && gWdtHit.resets > 0) {
+    snprintf(r2 + len, n2 - len, " r%lu", (unsigned long)gWdtHit.resets);
+  }
 }
 #endif
 // The line itself, hashed (FNV-1a): it repaints whenever any part of it changes.

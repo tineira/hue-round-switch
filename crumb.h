@@ -71,6 +71,37 @@ struct CrumbState {
 
 RTC_NOINIT_ATTR inline CrumbState gCrumb;
 
+// The task watchdog's own hook (IDF calls it from its interrupt, before the reset): which task ran
+// on each core when it fired, kept across the reset (TIN-1798 bench: the panic print is lost when
+// no host listens). RTC memory, so only a power cut clears it; resets counts them since then.
+struct WdtHit {
+  uint32_t magic;
+  uint32_t resets;
+  uint32_t tick;
+  char task[2][16];
+};
+RTC_NOINIT_ATTR inline WdtHit gWdtHit;
+inline WdtHit gWdtLast = {};
+inline bool gWdtLastValid = false;
+
+extern "C" IRAM_ATTR void esp_task_wdt_isr_user_handler(void) {
+  if (gWdtHit.magic != kCrumbMagic) {
+    gWdtHit.magic = kCrumbMagic;
+    gWdtHit.resets = 0;
+  }
+  gWdtHit.resets = gWdtHit.resets + 1;
+  gWdtHit.tick = xTaskGetTickCountFromISR();
+  for (int c = 0; c < 2; c++) {
+    TaskHandle_t t = xTaskGetCurrentTaskHandleForCore(c);
+    const char *n = t ? pcTaskGetName(t) : "?";
+    int i = 0;
+    for (; i < 15 && n && n[i]; i++) {
+      gWdtHit.task[c][i] = n[i];
+    }
+    gWdtHit.task[c][i] = 0;
+  }
+}
+
 #define CRUMB(s) (gCrumb.stage = (uint8_t)(s), gCrumb.step = STEP_NONE)
 #define CRUMB_STEP(s) (gCrumb.step = (uint8_t)(s))
 
@@ -109,6 +140,11 @@ inline void crumbReport() {
   } else {
     LOG("last reset: %s (no breadcrumb)\n", kWhy[gCrumbLastReason & 3]);
   }
+  if (gWdtLastValid) {
+    LOG("last reset: task watchdog fired at %lu s with cpu0 \"%s\", cpu1 \"%s\" running; %lu watchdog resets since power-on\n",
+        (unsigned long)(gWdtLast.tick / configTICK_RATE_HZ), gWdtLast.task[0], gWdtLast.task[1],
+        (unsigned long)gWdtLast.resets);
+  }
 #endif
 }
 
@@ -120,6 +156,12 @@ inline void crumbBoot() {
   uint8_t reason = 0;
   if (why == ESP_RST_TASK_WDT) {
     reason = 1;
+    if (gWdtHit.magic == kCrumbMagic) {
+      gWdtLast = gWdtHit;
+      gWdtLast.task[0][15] = 0;
+      gWdtLast.task[1][15] = 0;
+      gWdtLastValid = true;
+    }
   } else if (why == ESP_RST_INT_WDT || why == ESP_RST_WDT) {
     reason = 2;
   } else if (why == ESP_RST_PANIC) {
@@ -133,6 +175,10 @@ inline void crumbBoot() {
     gCrumbLastStep = gCrumb.step;
     gCrumbLastPass = gCrumb.pass;
     crumbReport();
+  }
+  if (why == ESP_RST_POWERON || gWdtHit.magic != kCrumbMagic) {
+    memset(&gWdtHit, 0, sizeof(gWdtHit));
+    gWdtHit.magic = kCrumbMagic;
   }
   gCrumb.magic = kCrumbMagic;
   gCrumb.pass = 0;
