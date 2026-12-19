@@ -4,6 +4,7 @@
 #include <HTTPClient.h>
 #include <NetworkClient.h>
 #include <NetworkClientSecure.h>
+#include "tls_yield.h"
 #include <Preferences.h>
 #include <string.h>
 #include "config.h"
@@ -214,7 +215,8 @@ inline int consoleHttp(const char *method, const String &path, const char *body,
   HTTPClient http;
   http.setTimeout(15000);
 
-  NetworkClientSecure secure;
+  YieldTlsClient secure;
+  secure.arm(15000);
   NetworkClient plain;
   bool began = false;
   if (url.startsWith("https://")) {
@@ -255,6 +257,13 @@ inline int consoleHttp(const char *method, const String &path, const char *body,
     }
   }
   http.end();
+  if (secure.stalled()) {
+    // No data for the whole timeout with the socket open: drop the part that came.
+    code = HTTPC_ERROR_READ_TIMEOUT;
+    if (response) {
+      *response = "";
+    }
+  }
   consoleNoteHttp(code);
   return code;
 }

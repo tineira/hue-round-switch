@@ -2,6 +2,7 @@
 
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
+#include "tls_yield.h"
 #include <atomic>
 #include "config.h"
 #include "json_util.h"
@@ -129,56 +130,7 @@ inline void hueNoteAuth(int code, const String *body, bool withKey) {
 // so setInsecure() skips validating that CA (LAN only, not cloud).
 static const unsigned long kHueConnIdleMs = 60000;
 
-// A TLS client that gives the CPU away for a tick each time it polls and finds no data. The core's
-// Stream::timedRead (HTTPClient reads a body through it) spins on available() without yielding, so
-// a Bridge that stalls mid-response kept the hueJob task (core 0, above idle) busy past the 5 s
-// task watchdog and reset the switch (TIN-1798 bench, 2026-12-19). With the yield the idle task
-// runs and the wait costs no CPU.
-// The yield alone let a stalled body wait for ever: HTTPClient has no deadline on a known-length
-// body while the socket stays open, so hueJob held its locks, ignored taps and kept the switch
-// awake (fix check 3, Astra). arm() starts a request: once it has seen no data for stallMs, the
-// client closes the socket, the read ends, and stalled() tells the caller to drop the result.
-class HueTlsClient : public NetworkClientSecure {
-public:
-  void arm(uint32_t stallMs) {
-    stallMs_ = stallMs;
-    started_ = false;  // the clock starts at the first poll: the TLS handshake is not counted
-    stalled_ = false;
-  }
-  void disarm() {
-    stallMs_ = 0;
-  }
-  bool stalled() const {
-    return stalled_;
-  }
-  int available() override {
-    const int n = NetworkClientSecure::available();
-    if (stallMs_ && !started_) {
-      started_ = true;
-      lastDataMs_ = millis();
-    }
-    if (n > 0) {
-      lastDataMs_ = millis();
-      return n;
-    }
-    if (stallMs_ && millis() - lastDataMs_ >= stallMs_) {
-      stalled_ = true;
-      stallMs_ = 0;
-      stop();
-      return 0;
-    }
-    vTaskDelay(1);
-    return n;
-  }
-
-private:
-  uint32_t stallMs_ = 0;
-  uint32_t lastDataMs_ = 0;
-  bool started_ = false;
-  bool stalled_ = false;
-};
-
-inline HueTlsClient *gHueTls = nullptr;
+inline YieldTlsClient *gHueTls = nullptr;
 inline HTTPClient *gHueConnHttp = nullptr;
 inline String gHueConnHost;
 inline unsigned long gHueConnLastMs = 0;
@@ -213,7 +165,7 @@ inline bool hueUrlHost(const String &url, String *host) {
 inline int hueConnRequest(const String &url, const char *method, const char *body, String *response,
                           Stream *sink, int timeoutMs) {
   if (!gHueTls) {
-    gHueTls = new HueTlsClient();
+    gHueTls = new YieldTlsClient();
     gHueTls->setInsecure();
     gHueConnHttp = new HTTPClient();
   }
@@ -303,7 +255,7 @@ inline int hueConnRequest(const String &url, const char *method, const char *bod
 inline int hueHttpOnce(const String &url, const char *method, const char *body, String *response, bool insecure,
                        int timeoutMs = 8000) {
   hueConnClose();
-  HueTlsClient client;
+  YieldTlsClient client;
   if (insecure) {
     client.setInsecure();
   } else {
