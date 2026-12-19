@@ -175,6 +175,13 @@ inline void crumbBoot() {
   if (why == ESP_RST_POWERON || gWdtHit.magic != kCrumbMagic) {
     memset(&gWdtHit, 0, sizeof(gWdtHit));
     gWdtHit.magic = kCrumbMagic;
+  } else if (gWdtHit.resets > 0 && !gWdtLastValid) {
+    // An earlier boot of this power-on had a watchdog reset: keep reporting its culprit.
+    gWdtLast = gWdtHit;
+    gWdtLast.task[0][15] = 0;
+    gWdtLast.task[1][15] = 0;
+    gWdtLastValid = true;
+    gCrumbHaveReport = true;
   }
   gCrumb.magic = kCrumbMagic;
   gCrumb.pass = 0;

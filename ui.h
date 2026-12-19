@@ -173,7 +173,9 @@ inline void uiBattDbgRows(char *r1, size_t n1, char *r2, size_t n2) {
 #endif
   // Watchdog resets since power-on (crumb.h), shown only once there is one.
   if (len > 0 && (size_t)len < n2 && gWdtHit.magic == kCrumbMagic && gWdtHit.resets > 0) {
-    snprintf(r2 + len, n2 - len, " r%lu", (unsigned long)gWdtHit.resets);
+    // and the first letter of the task core 0 ran when it last fired (h: hueJob, l: loopTask, ...)
+    const char c0 = gWdtHit.task[0][0] ? gWdtHit.task[0][0] : '?';
+    snprintf(r2 + len, n2 - len, " r%lu%c", (unsigned long)gWdtHit.resets, c0);
   }
 }
 #endif
