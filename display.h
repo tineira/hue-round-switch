@@ -151,6 +151,13 @@ inline int8_t gDispBlState = -1;  // -1 unknown (boot), 0 off, 1 on
 inline void displayBl(bool on) {
   const gpio_num_t pin = static_cast<gpio_num_t>(kPinLcdBl);
   if (!on && gDispBlState == 0) {
+    // Drive the pad low again rather than trusting the last write: the pad is also U0TXD, and a
+    // dark switch on 0.14.0 kept the backlight lit while it held only the hold (Tomas, R2,
+    // 2026-12-19). pinMode routes the pad back to plain GPIO (it detaches LEDC once; later passes
+    // find it on GPIO already), and LEDC is attached again only when the backlight comes on.
+    gpio_hold_dis(pin);
+    pinMode(kPinLcdBl, OUTPUT);
+    digitalWrite(kPinLcdBl, LOW);
     gpio_hold_en(pin);
     return;
   }
