@@ -144,31 +144,25 @@ inline constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 // (TIN-1797); a frame waits on DMA, so dispCommit() takes it. Loop task only.
 inline void powerCpuFull();
 
-// analogWrite (LEDC, from the XTAL in this core) + hold so the UART does not drive it HIGH
-// again. The loop asks for off on every dark pass (ui.h): when it is off already, only the hold
-// is set again, so LEDC is not detached and attached once a second.
+// On: analogWrite (LEDC, from the XTAL in this core). Off: the pad back on plain GPIO, written low,
+// then held so the UART does not drive it HIGH again. Every off call writes it again (the loop
+// asks for off on every dark pass, ui.h): holding only the earlier level kept the backlight lit
+// on 0.14.0 (Round 2, 2026-12-19), and LEDC asked for duty 0 and then held at once could latch the
+// last PWM level HIGH (fix check 3). pinMode detaches LEDC the first time; later dark passes find
+// the pad on GPIO already, so nothing is attached or detached once a second.
 inline int8_t gDispBlState = -1;  // -1 unknown (boot), 0 off, 1 on
 inline void displayBl(bool on) {
   const gpio_num_t pin = static_cast<gpio_num_t>(kPinLcdBl);
-  if (!on && gDispBlState == 0) {
-    // Drive the pad low again rather than trusting the last write: the pad is also U0TXD, and a
-    // dark switch on 0.14.0 kept the backlight lit while it held only the hold (Tomas, R2,
-    // 2026-12-19). pinMode routes the pad back to plain GPIO (it detaches LEDC once; later passes
-    // find it on GPIO already), and LEDC is attached again only when the backlight comes on.
-    gpio_hold_dis(pin);
-    pinMode(kPinLcdBl, OUTPUT);
+  gDispBlState = on ? 1 : 0;
+  gpio_hold_dis(pin);
+  pinMode(kPinLcdBl, OUTPUT);
+  if (!on) {
     digitalWrite(kPinLcdBl, LOW);
     gpio_hold_en(pin);
     return;
   }
-  gDispBlState = on ? 1 : 0;
-  gpio_hold_dis(pin);
-  pinMode(kPinLcdBl, OUTPUT);
   gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_3);
-  analogWrite(kPinLcdBl, on ? 255 : 0);
-  if (!on) {
-    gpio_hold_en(pin);
-  }
+  analogWrite(kPinLcdBl, 255);
 }
 
 // ---------------------------------------------------------------- damage and commit

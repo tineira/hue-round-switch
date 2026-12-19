@@ -134,18 +134,51 @@ static const unsigned long kHueConnIdleMs = 60000;
 // a Bridge that stalls mid-response kept the hueJob task (core 0, above idle) busy past the 5 s
 // task watchdog and reset the switch (TIN-1798 bench, 2026-12-19). With the yield the idle task
 // runs and the wait costs no CPU.
+// The yield alone let a stalled body wait for ever: HTTPClient has no deadline on a known-length
+// body while the socket stays open, so hueJob held its locks, ignored taps and kept the switch
+// awake (fix check 3, Astra). arm() starts a request: once it has seen no data for stallMs, the
+// client closes the socket, the read ends, and stalled() tells the caller to drop the result.
 class HueTlsClient : public NetworkClientSecure {
 public:
+  void arm(uint32_t stallMs) {
+    stallMs_ = stallMs;
+    started_ = false;  // the clock starts at the first poll: the TLS handshake is not counted
+    stalled_ = false;
+  }
+  void disarm() {
+    stallMs_ = 0;
+  }
+  bool stalled() const {
+    return stalled_;
+  }
   int available() override {
     const int n = NetworkClientSecure::available();
-    if (n <= 0) {
-      vTaskDelay(1);
+    if (stallMs_ && !started_) {
+      started_ = true;
+      lastDataMs_ = millis();
     }
+    if (n > 0) {
+      lastDataMs_ = millis();
+      return n;
+    }
+    if (stallMs_ && millis() - lastDataMs_ >= stallMs_) {
+      stalled_ = true;
+      stallMs_ = 0;
+      stop();
+      return 0;
+    }
+    vTaskDelay(1);
     return n;
   }
+
+private:
+  uint32_t stallMs_ = 0;
+  uint32_t lastDataMs_ = 0;
+  bool started_ = false;
+  bool stalled_ = false;
 };
 
-inline NetworkClientSecure *gHueTls = nullptr;
+inline HueTlsClient *gHueTls = nullptr;
 inline HTTPClient *gHueConnHttp = nullptr;
 inline String gHueConnHost;
 inline unsigned long gHueConnLastMs = 0;
@@ -203,12 +236,15 @@ inline int hueConnRequest(const String &url, const char *method, const char *bod
     const bool reused = gHueTls->connected();
     const unsigned long t0 = millis();
     HTTPClient &http = *gHueConnHttp;
+    const int readMs = timeoutMs > 0 ? timeoutMs : 8000;
+    gHueTls->arm(readMs);
     if (!http.begin(*gHueTls, url)) {
+      gHueTls->disarm();
       return -1;
     }
     http.setReuse(true);
     http.setConnectTimeout(3000);
-    http.setTimeout(timeoutMs > 0 ? timeoutMs : 8000);
+    http.setTimeout(readMs);
     if (sentKey) {
       http.addHeader("hue-application-key", key);
     }
@@ -232,8 +268,21 @@ inline int hueConnRequest(const String &url, const char *method, const char *bod
       }
     }
     http.end();
+    gHueTls->disarm();
+    if (gHueTls->stalled()) {
+      // Part of the answer only: drop it, and no second attempt (the command may have run).
+      code = HTTPC_ERROR_READ_TIMEOUT;
+      if (response) {
+        *response = "";
+      }
+      denied = "";
+    }
     LOG("hue %s %s %d %lums %s\n", method, url.substring(8 + host.length()).c_str(), code, millis() - t0,
         reused ? "reuse" : "new");
+    if (gHueTls->stalled()) {
+      hueConnClose();
+      break;
+    }
     if (code > 0) {
       gHueConnHost = host;
       gHueConnLastMs = millis();
@@ -261,12 +310,14 @@ inline int hueHttpOnce(const String &url, const char *method, const char *body, 
     client.useBuiltinCACertBundle();
   }
   HTTPClient http;
+  const int readMs = timeoutMs > 0 ? timeoutMs : 8000;
+  client.arm(readMs);
   if (!http.begin(client, url)) {
     return -1;
   }
   http.setReuse(false);
   http.setConnectTimeout(3000);
-  http.setTimeout(timeoutMs > 0 ? timeoutMs : 8000);
+  http.setTimeout(readMs);
   if (body) {
     http.addHeader("Content-Type", "application/json");
   }
@@ -280,6 +331,12 @@ inline int hueHttpOnce(const String &url, const char *method, const char *body, 
     *response = code > 0 ? http.getString() : String();
   }
   http.end();
+  if (client.stalled()) {
+    code = HTTPC_ERROR_READ_TIMEOUT;
+    if (response) {
+      *response = "";
+    }
+  }
   return code;
 }
 
