@@ -665,7 +665,7 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
     LOG("power: %s\n", o.onBattery ? "on battery: power saving on" : "on USB or no battery: power saving off");
   }
   gPowerLast = o;
-  powerWifiPsSet(o.modemSleep ? wifiDarkPs(in.consoleBusy) : WIFI_PS_NONE, false);
+  powerWifiPsSet(o.modemSleep ? wifiDarkPs(in.consoleBusy || in.hueBusy) : WIFI_PS_NONE, false);
 #if POWER_PM_DARK_MAX_MHZ
   powerPmMax(o.slowCpu ? POWER_PM_DARK_MAX_MHZ : kPowerPmMaxMhz);
 #endif
@@ -701,7 +701,7 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
     LOG("power: %s\n", o.onBattery ? "on battery: power saving on" : "on USB or no battery: power saving off");
   }
   gPowerLast = o;
-  powerWifiPsSet(o.modemSleep ? wifiDarkPs(in.consoleBusy) : WIFI_PS_NONE, false);
+  powerWifiPsSet(o.modemSleep ? wifiDarkPs(in.consoleBusy || in.hueBusy) : WIFI_PS_NONE, false);
   powerCpuSet(o.slowCpu ? kPowerCpuSlowMhz : kPowerCpuFullMhz);
 #if SERIAL_DEBUG
   powerDbgTick(now, o, battPct, battMv);

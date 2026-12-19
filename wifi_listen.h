@@ -22,9 +22,11 @@
 #error "WIFI_LISTEN_INTERVAL is 0 (off) or 1-10 beacon intervals"
 #endif
 
-// The power save while the screen is dark on battery. call: a console call is in flight; with a
-// listen interval it waits for the DTIM pace instead, so a TLS exchange with the console does not
-// stall up to N beacons per round trip.
+// The power save while the screen is dark on battery. call: a console call or Hue work (a job, a
+// snapshot, a link retry) is in flight; with a listen interval it waits for the DTIM pace instead,
+// so a TLS exchange does not stall up to N beacons per round trip. Hue work counts too: a snapshot
+// read at the N-beacon pace kept the Hue task polling the socket past the 5 s task watchdog
+// (TIN-1798 bench, 2026-12-19).
 inline wifi_ps_type_t wifiDarkPs(bool call) {
 #if WIFI_LISTEN_INTERVAL
   return call ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM;
