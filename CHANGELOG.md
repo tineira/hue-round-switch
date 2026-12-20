@@ -7,7 +7,7 @@ Start a bullet with `Important: ` when the person must know or do something befo
 ### 0.14.0 — 2026-12-18
 
 - The Round lasts several times longer on battery. While the screen is dark and nothing is happening, it now sleeps between Wi-Fi checks and stays on your network. Your first touch wakes it at full speed, so taps, dimming and swipes respond as before. Connected to a computer, it works as before.
-- To connect the switch to a computer (for Setup or an update over USB), touch the screen so it lights, then plug it in. While the screen is dark the computer does not see it; a touch makes it show up.
+- If a computer does not find the switch when you plug it in while its screen is dark, touch the screen: it shows up.
 
 ### 0.13.0 — 2026-12-17
 

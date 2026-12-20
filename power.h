@@ -21,7 +21,7 @@
 //   the ADC reads under PM_HOLD() (battery.h). The backlight LEDC and the touch I2C run from the
 //   XTAL in this core and do not depend on the APB.
 // - USB: light sleep turns the USB Serial/JTAG pad off (ESP-IDF sleep_modes.c, sleep_console.c; the
-//   S3 has no USB wake), so a computer plugged into a sleeping switch does not see it until a touch
+//   S3 has no USB wake), so a computer plugged into a sleeping switch may not see it until a touch
 //   wakes it; once the computer sends frames, the core's USB monitor and the USB host rule keep the
 //   switch awake.
 // - "Charge battery" (battery.h) sleeps by hand with powerLightSleep(): minutes at a time with the

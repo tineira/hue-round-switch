@@ -15,7 +15,8 @@
 // - Light sleep: the loop gives up its no-sleep lock and blocks for up to kPowerPmWaitMs. Only
 //   on battery, dark, on a network that is up and not changing, with nothing in flight.
 // - Light sleep turns the USB port off (its pull-up), so a computer plugged into a sleeping switch
-//   does not see it until a touch wakes it; from then on the USB host counts and nothing sleeps.
+//   may not see it until a touch wakes it (in the board test Windows found it by itself, between
+//   sleeps); from then on the USB host counts and nothing sleeps.
 //   A short awake window every 20 s was tried and removed (TIN-1797 board test): Windows began to
 //   enumerate in the window, the chip slept again mid-way, and Windows marked the port "not
 //   recognized" without retrying.
