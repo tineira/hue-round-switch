@@ -14,6 +14,7 @@
 
 #if DISPLAY_TIMING
 
+#include <HWCDC.h>
 #include <stdarg.h>
 
 // Timing lines never wait for the USB host: a line that does not fit in the free TX buffer is
@@ -32,7 +33,8 @@ inline void perfPrintf(const char *fmt, ...) {
     return;
   }
   const size_t len = n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
-  const int room = Serial.availableForWrite() - kLogTxReserve;
+  // No USB host seen: drop, as log.h does.
+  const int room = HWCDC::isPlugged() ? Serial.availableForWrite() - kLogTxReserve : -1;
   if (room < 0 || (size_t)room < len) {
     gPerfDropped++;
     return;
@@ -74,9 +76,13 @@ static void IRAM_ATTR perfTouchEdgeIsr() {
   }
 }
 
+// Since 0.14.0 (TIN-1797) the touch INT's interrupt belongs to power.h (it wakes the loop from
+// light sleep), so this hook is not attached: touch times count from when the loop sees the touch,
+// and the "touch -> hue result" line is not printed (gPerfLastEdgeUs stays 0).
 inline void perfBegin(int touchIntPin) {
-  attachInterrupt(digitalPinToInterrupt(touchIntPin), perfTouchEdgeIsr, FALLING);
-  LOGLN("[disp] timing on");
+  (void)touchIntPin;
+  (void)perfTouchEdgeIsr;
+  LOGLN("[disp] timing on (no touch INT edge: power.h owns the pin)");
 }
 
 inline void perfLogMs(const char *prefix, const char *name, uint32_t us) {

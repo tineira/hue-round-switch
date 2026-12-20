@@ -1,4 +1,5 @@
 #pragma once
+#include "tls_yield.h"
 
 // Update over Wi-Fi (console docs/archive/specs/ota-round.md, on top of ota.md §4). Ported from the Simple
 // switch's ota.h; shared per chip family only, so this copy is the Round's own.
@@ -340,10 +341,12 @@ inline bool otaDownload(const OtaOffer &o) {
     return false;
   }
   const String url = consoleBaseUrl() + o.url;
+  // The clients first: ~HTTPClient stops its client, so that must still exist.
+  YieldTlsClient secure;
+  secure.arm(15000);
+  NetworkClient plain;
   HTTPClient http;
   http.setTimeout(15000);
-  NetworkClientSecure secure;
-  NetworkClient plain;
   bool began = false;
   if (url.startsWith("https://")) {
     secure.useBuiltinCACertBundle();

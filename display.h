@@ -139,16 +139,30 @@ inline constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 // D6 = GPIO43 = U0TXD. Pull-up R18 on the Round: if the pad floats, the backlight stays ON.
-// analogWrite (LEDC) + hold so the UART does not drive it HIGH again.
+// power.h: full CPU speed and no light sleep until the next loop pass. The display SPI is clocked
+// from the APB, which drops below 80 MHz when both cores idle and no lock asks for full speed
+// (TIN-1797); a frame waits on DMA, so dispCommit() takes it. Loop task only.
+inline void powerCpuFull();
+
+// On: analogWrite (LEDC, from the XTAL in this core). Off: the pad back on plain GPIO, written low,
+// then held so the UART does not drive it HIGH again. Every off call writes it again (the loop
+// asks for off on every dark pass, ui.h): holding only the earlier level kept the backlight lit
+// on 0.14.0 (Round 2, 2026-12-19), and LEDC asked for duty 0 and then held at once could latch the
+// last PWM level HIGH (fix check 3). pinMode detaches LEDC the first time; later dark passes find
+// the pad on GPIO already, so nothing is attached or detached once a second.
+inline int8_t gDispBlState = -1;  // -1 unknown (boot), 0 off, 1 on
 inline void displayBl(bool on) {
   const gpio_num_t pin = static_cast<gpio_num_t>(kPinLcdBl);
+  gDispBlState = on ? 1 : 0;
   gpio_hold_dis(pin);
   pinMode(kPinLcdBl, OUTPUT);
-  gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_3);
-  analogWrite(kPinLcdBl, on ? 255 : 0);
   if (!on) {
+    digitalWrite(kPinLcdBl, LOW);
     gpio_hold_en(pin);
+    return;
   }
+  gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_3);
+  analogWrite(kPinLcdBl, 255);
 }
 
 // ---------------------------------------------------------------- damage and commit
@@ -263,6 +277,7 @@ inline void dispCommit() {
   if (!gDisplayOk || !gCanvas || (!gDispDirtyAny && !gDispForce)) {
     return;
   }
+  powerCpuFull();  // the SPI clock assumes an 80 MHz APB
 #if DISPLAY_TIMING
   const uint32_t t0 = micros();
 #endif
@@ -478,8 +493,6 @@ inline void displayIdlePanel() {
 // Sleep out without the library's 120 ms wait: the next commit writes the frame kLcdWakeSettleMs
 // later, and dispBlTick switches the backlight on kLcdWakeBlMs after the wake, so the page
 // appears finished and the panel is stable when it is lit.
-inline void powerCpuFull();  // power.h: full CPU speed again before any wake (TIN-1774)
-
 inline void displayWakePanel() {
   powerCpuFull();
   if (!gDisplayOk) {

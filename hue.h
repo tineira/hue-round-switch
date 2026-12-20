@@ -2,6 +2,7 @@
 
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
+#include "tls_yield.h"
 #include <atomic>
 #include "config.h"
 #include "json_util.h"
@@ -129,7 +130,7 @@ inline void hueNoteAuth(int code, const String *body, bool withKey) {
 // so setInsecure() skips validating that CA (LAN only, not cloud).
 static const unsigned long kHueConnIdleMs = 60000;
 
-inline NetworkClientSecure *gHueTls = nullptr;
+inline YieldTlsClient *gHueTls = nullptr;
 inline HTTPClient *gHueConnHttp = nullptr;
 inline String gHueConnHost;
 inline unsigned long gHueConnLastMs = 0;
@@ -164,7 +165,7 @@ inline bool hueUrlHost(const String &url, String *host) {
 inline int hueConnRequest(const String &url, const char *method, const char *body, String *response,
                           Stream *sink, int timeoutMs) {
   if (!gHueTls) {
-    gHueTls = new NetworkClientSecure();
+    gHueTls = new YieldTlsClient();
     gHueTls->setInsecure();
     gHueConnHttp = new HTTPClient();
   }
@@ -187,12 +188,15 @@ inline int hueConnRequest(const String &url, const char *method, const char *bod
     const bool reused = gHueTls->connected();
     const unsigned long t0 = millis();
     HTTPClient &http = *gHueConnHttp;
+    const int readMs = timeoutMs > 0 ? timeoutMs : 8000;
+    gHueTls->arm(readMs);
     if (!http.begin(*gHueTls, url)) {
+      gHueTls->disarm();
       return -1;
     }
     http.setReuse(true);
     http.setConnectTimeout(3000);
-    http.setTimeout(timeoutMs > 0 ? timeoutMs : 8000);
+    http.setTimeout(readMs);
     if (sentKey) {
       http.addHeader("hue-application-key", key);
     }
@@ -216,8 +220,21 @@ inline int hueConnRequest(const String &url, const char *method, const char *bod
       }
     }
     http.end();
+    gHueTls->disarm();
+    if (gHueTls->stalled()) {
+      // Part of the answer only: drop it, and no second attempt (the command may have run).
+      code = HTTPC_ERROR_READ_TIMEOUT;
+      if (response) {
+        *response = "";
+      }
+      denied = "";
+    }
     LOG("hue %s %s %d %lums %s\n", method, url.substring(8 + host.length()).c_str(), code, millis() - t0,
         reused ? "reuse" : "new");
+    if (gHueTls->stalled()) {
+      hueConnClose();
+      break;
+    }
     if (code > 0) {
       gHueConnHost = host;
       gHueConnLastMs = millis();
@@ -238,19 +255,21 @@ inline int hueConnRequest(const String &url, const char *method, const char *bod
 inline int hueHttpOnce(const String &url, const char *method, const char *body, String *response, bool insecure,
                        int timeoutMs = 8000) {
   hueConnClose();
-  NetworkClientSecure client;
+  YieldTlsClient client;
   if (insecure) {
     client.setInsecure();
   } else {
     client.useBuiltinCACertBundle();
   }
   HTTPClient http;
+  const int readMs = timeoutMs > 0 ? timeoutMs : 8000;
+  client.arm(readMs);
   if (!http.begin(client, url)) {
     return -1;
   }
   http.setReuse(false);
   http.setConnectTimeout(3000);
-  http.setTimeout(timeoutMs > 0 ? timeoutMs : 8000);
+  http.setTimeout(readMs);
   if (body) {
     http.addHeader("Content-Type", "application/json");
   }
@@ -264,6 +283,12 @@ inline int hueHttpOnce(const String &url, const char *method, const char *body, 
     *response = code > 0 ? http.getString() : String();
   }
   http.end();
+  if (client.stalled()) {
+    code = HTTPC_ERROR_READ_TIMEOUT;
+    if (response) {
+      *response = "";
+    }
+  }
   return code;
 }
 

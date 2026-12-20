@@ -4,9 +4,11 @@
 #include <HTTPClient.h>
 #include <NetworkClient.h>
 #include <NetworkClientSecure.h>
+#include "tls_yield.h"
 #include <Preferences.h>
 #include <string.h>
 #include "config.h"
+#include "pm_lock.h"
 #include "channels.h"
 #include "recipes.h"
 #include "hue_job.h"
@@ -210,11 +212,12 @@ inline int consoleHttp(const char *method, const String &path, const char *body,
     *pollSec = 0;
   }
   const String url = consoleBaseUrl() + path;
+  // The clients first: ~HTTPClient stops its client, so that must still exist.
+  YieldTlsClient secure;
+  secure.arm(15000);
+  NetworkClient plain;
   HTTPClient http;
   http.setTimeout(15000);
-
-  NetworkClientSecure secure;
-  NetworkClient plain;
   bool began = false;
   if (url.startsWith("https://")) {
     secure.useBuiltinCACertBundle();
@@ -254,6 +257,13 @@ inline int consoleHttp(const char *method, const String &path, const char *body,
     }
   }
   http.end();
+  if (secure.stalled()) {
+    // No data for the whole timeout with the socket open: drop the part that came.
+    code = HTTPC_ERROR_READ_TIMEOUT;
+    if (response) {
+      *response = "";
+    }
+  }
   consoleNoteHttp(code);
   return code;
 }
@@ -501,6 +511,9 @@ inline void consoleJobTask(void * /*arg*/) {
       gConsoleDoRegister = false;
       gConsoleWorkerBusy = true;
       portEXIT_CRITICAL(&gConsoleMux);
+      // Power management (pm_lock.h): the poll, the register call, an update's download and its
+      // confirmation run at full speed and the chip does not light-sleep inside them.
+      PM_HOLD();
 
       if (doRegister) {
         consoleRegister();

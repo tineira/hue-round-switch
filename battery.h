@@ -6,6 +6,7 @@
 #include <esp_sleep.h>
 #include <HWCDC.h>
 #include "battery_level.h"
+#include "pm_lock.h"
 #include "display.h"
 #include "log.h"
 #include "power.h"
@@ -52,7 +53,24 @@ inline int gBattPct = -1;  // from the smoothed voltage, before hysteresis
 inline unsigned long gBattLastMs = 0;
 inline unsigned long gBattLogMs = 0;
 
+// After light sleep the ADC may not read right at once (TIN-1771: a halt on a charger never
+// restarted, while the boot reading was well above kBattBackPct). Since 0.14.0 the switch
+// light-sleeps between any two readings, so every reading does what the wake check did: the pin's
+// ADC channel set up again, a settle time, a few reads dropped, then the average. Awake and at
+// full speed for all of it (PM_HOLD, pm_lock.h): about 55 ms every kBattPeriodMs.
+static const unsigned long kBattWakeSettleMs = 50;
+static const int kBattWakeDrop = 4;
+
 inline int battReadMv() {
+  PM_HOLD();
+  // A read first: the first one at boot sets the pin up as an ADC channel, which the
+  // attenuation call below needs (else the core logs "Pin is not configured as analog channel").
+  (void)analogReadMilliVolts(kPinBatt);
+  analogSetPinAttenuation(kPinBatt, ADC_11db);
+  delay(kBattWakeSettleMs);
+  for (int i = 0; i < kBattWakeDrop; i++) {
+    (void)analogReadMilliVolts(kPinBatt);
+  }
   int32_t sum = 0;
   for (int i = 0; i < kBattSamples; i++) {
     sum += (int32_t)analogReadMilliVolts(kPinBatt);
@@ -102,20 +120,10 @@ inline void battTick(unsigned long now, bool touching, bool radioBusy) {
 
 inline bool battEmpty() { return battPctEmpty(gBattShownPct); }
 
-// A reading for the wake check: averaged, not smoothed (the radio is off).
-// After light sleep the ADC may not read right at once (TIN-1771: a halt on a charger never
-// restarted, while the boot reading was well above kBattBackPct). So: one read as it comes (kept
-// for the log and the debug lines), the pin's ADC channel set up again, a settle time, a few
-// reads dropped, then the usual average.
-static const unsigned long kBattWakeSettleMs = 50;
-static const int kBattWakeDrop = 4;
+// A reading for the wake check: averaged, not smoothed (the radio is off). One read as it comes
+// first (kept for the log and the debug lines), then the settled reading (battReadMv).
 inline bool battBackUp() {
   const int first = (int)analogReadMilliVolts(kPinBatt);
-  analogSetPinAttenuation(kPinBatt, ADC_11db);
-  delay(kBattWakeSettleMs);
-  for (int i = 0; i < kBattWakeDrop; i++) {
-    (void)analogReadMilliVolts(kPinBatt);
-  }
   const int mv = battReadMv();
   const int pct = battPctFromMv((float)mv);
   gBattWakeFirstMv = first;
@@ -165,6 +173,9 @@ inline bool battHostWait(unsigned long waitMs) {
 inline void battEmptyHalt(bool show) {
   LOG("battery empty (%d%%): Charge battery, then sleep\n", gBattShownPct);
   disableLoopWDT();  // the loop task stays in here; light sleep pauses for minutes
+  // The loop's locks (power.h): full speed for the screen and the ADC, and no automatic light
+  // sleep; this loop sleeps by hand below. Held until the restart.
+  powerCpuFull();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   gBattTimerWakes = 0;
