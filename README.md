@@ -6,6 +6,11 @@ Same console as `hue-simple-switch`: [hue.tineira.com](https://hue.tineira.com).
 
 The contract this firmware implements lives in the console repo: `hue-switch-console/docs/device-api.md`, `docs/usb-protocol.md` (the USB side), `docs/definitions.md`, and the pages contract in `docs/round-pages.md`.
 
+## Tabletop enclosure
+
+The [T4 R4 enclosure](hardware/enclosure/T4-R4/) was validated on two assembled switches.
+The package includes printable parts, an OrcaSlicer project, a 3D viewer and assembly instructions.
+
 ## Setup
 
 What to buy and how the three parts go together (no soldering): the build guide at [hue.tineira.com/how-to](https://hue.tineira.com/how-to?product=round#build).
