@@ -67,3 +67,7 @@ python ../build.py
 ```
 
 The expected body bounds are 52 × 52 × 30.48 mm. The cover bounds are 47.4 × 47.4 × 5 mm. The script only rebuilds the geometry. Re-slice any modified parts.
+
+## License
+
+The design files here are [CERN-OHL-P-2.0](../../LICENSE). [build.py](build.py) is software and stays [MIT](../../../LICENSE), like the rest of this repository.

@@ -118,7 +118,10 @@ Sponsorship helps pay for development and does not unlock anything.
 
 ## License
 
-Copyright (c) 2026 Tomas Neira and contributors. [MIT](LICENSE).
+Copyright (c) 2026 Tomas Neira and contributors. [MIT](LICENSE), except the
+enclosure designs in `hardware/` (meshes, slicer project, G-code, viewer and previews),
+which are [CERN-OHL-P-2.0](hardware/LICENSE). Their generator scripts (`*.py`) are software
+and stay MIT.
 
 The image also links open-source components under their own licenses, listed in
 [`THIRD_PARTY.json`](THIRD_PARTY.json). The Arduino-ESP32 core is LGPL-2.1-or-later:
