@@ -14,10 +14,11 @@
 //   lock; the IDF itself holds full speed on a core while any task runs there).
 // - Light sleep: the loop gives up its no-sleep lock and blocks for up to kPowerPmWaitMs. Only
 //   on battery, dark, on a network that is up and not changing, with nothing in flight.
-// - A USB listen window (powerPmUsbListen): light sleep turns the USB port off (its pull-up), so a
-//   computer plugged into a sleeping switch never sees it. Every kPowerUsbListenEveryMs the loop
-//   stays awake for kPowerUsbListenMs, long enough for a computer to see the port and start
-//   sending frames; from then on the USB host counts and nothing sleeps.
+// - Light sleep turns the USB port off (its pull-up), so a computer plugged into a sleeping switch
+//   does not see it until a touch wakes it; from then on the USB host counts and nothing sleeps.
+//   A short awake window every 20 s was tried and removed (TIN-1797 board test): Windows began to
+//   enumerate in the window, the chip slept again mid-way, and Windows marked the port "not
+//   recognized" without retrying.
 // On USB (a computer is connected) and without a battery: none of it, as before 0.13.0.
 
 #include <stdint.h>
@@ -57,11 +58,6 @@ static const uint32_t kPowerCpuFullMhz = 240;
 static const uint32_t kPowerPmMaxMhz = kPowerCpuFullMhz;  // as the lit screen ran in 0.13.0
 static const uint32_t kPowerPmMinMhz = 40;                // the XTAL, undivided (the PM accepts down to 10)
 static const uint32_t kPowerPmWaitMs = 1000;              // the loop's longest block while it may sleep
-// USB 2.0: a host waits at least 100 ms after it sees a device (attach debounce), then resets the
-// port (10-50 ms) and starts sending frames. 500 ms leaves room for a slow host. Cost: about
-// 2.5% of the time awake without sleep (about 0.5 mA at about 20 mA awake and idle).
-static const uint32_t kPowerUsbListenEveryMs = 20000;
-static const uint32_t kPowerUsbListenMs = 500;
 
 inline PowerOut powerDecide(const PowerIn &in) {
   PowerOut o = {false, false, false, POWER_WAIT_NONE};
@@ -117,28 +113,6 @@ inline PowerPmPlan powerPmPlan(const PowerOut &o) {
       p.waitMs = kPowerPmWaitMs;
       p.touchWake = true;
       break;
-  }
-  return p;
-}
-
-// The USB listen window over a plan that may sleep (p.awake false): inside the window the loop
-// holds its no-sleep lock and polls every kPowerLoopWaitMs; outside it, the block ends at the next
-// window. nowMs: millis(), which keeps time across light sleep (tickless idle). A plan that holds
-// the awake lock already is returned as it is.
-inline PowerPmPlan powerPmUsbListen(PowerPmPlan p, uint32_t nowMs) {
-  if (p.awake) {
-    return p;
-  }
-  const uint32_t phase = nowMs % kPowerUsbListenEveryMs;
-  if (phase < kPowerUsbListenMs) {
-    p.awake = true;
-    p.waitMs = kPowerLoopWaitMs;
-    p.touchWake = false;
-    return p;
-  }
-  const uint32_t untilNext = kPowerUsbListenEveryMs - phase;
-  if (untilNext < p.waitMs) {
-    p.waitMs = untilNext;
   }
   return p;
 }

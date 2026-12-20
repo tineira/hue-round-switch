@@ -234,51 +234,6 @@ static void testPmPlan() {
   CHECK(kPowerPmWaitMs * 4 <= 5000);
 }
 
-// The USB listen window (TIN-1797 review): a sleeping plan stays awake 500 ms every 20 s, and its
-// block never runs past the next window, so a window is never skipped.
-static void testUsbListen() {
-  const PowerPmPlan sleep = powerPmPlan(powerDecide(idleOnBattery()));
-  CHECK(!sleep.awake);
-  int awakeMs = 0;
-  for (uint32_t t = 0; t < 2 * kPowerUsbListenEveryMs; t++) {
-    const PowerPmPlan p = powerPmUsbListen(sleep, t);
-    const bool in = (t % kPowerUsbListenEveryMs) < kPowerUsbListenMs;
-    CHECK_EQ(p.awake, in);
-    CHECK(!p.cpuMax);
-    if (in) {
-      awakeMs++;
-      CHECK_EQ(p.waitMs, kPowerLoopWaitMs);
-      CHECK(!p.touchWake);
-    } else {
-      CHECK(p.touchWake);
-      CHECK(p.waitMs >= 1 && p.waitMs <= kPowerPmWaitMs);
-      // The block ends at or before the next window starts.
-      CHECK((t % kPowerUsbListenEveryMs) + p.waitMs <= kPowerUsbListenEveryMs);
-    }
-  }
-  CHECK_EQ(awakeMs, 2 * (int)kPowerUsbListenMs);
-  // At least 100 ms attach debounce plus the reset; the share awake stays small.
-  CHECK(kPowerUsbListenMs >= 300);
-  CHECK(kPowerUsbListenMs * 100 / kPowerUsbListenEveryMs <= 3);
-  // A plan that holds the awake lock already is not changed.
-  PowerIn lit = idleOnBattery();
-  lit.screenDark = false;
-  const PowerPmPlan q = powerPmPlan(powerDecide(lit));
-  const PowerPmPlan r = powerPmUsbListen(q, 100);
-  CHECK(r.awake && r.cpuMax && r.waitMs == q.waitMs && !r.touchWake);
-  // The time is read right before the block (power.h): after a 55 ms battery reading late in a
-  // period, the block still ends at the window, and the window keeps its full length.
-  const uint32_t late = kPowerUsbListenEveryMs - 100 + 55;
-  CHECK_EQ(powerPmUsbListen(sleep, late).waitMs, 45);
-  CHECK_EQ(late + powerPmUsbListen(sleep, late).waitMs, kPowerUsbListenEveryMs);
-  // With the time from before the reading, the block would end 55 ms into the window.
-  const uint32_t stale = kPowerUsbListenEveryMs - 100;
-  CHECK(late + powerPmUsbListen(sleep, stale).waitMs - kPowerUsbListenEveryMs == 55);
-  // millis() wrap: the window math stays in range.
-  const PowerPmPlan w = powerPmUsbListen(sleep, 0xFFFFFFFFu);
-  CHECK(w.waitMs >= 1 && w.waitMs <= kPowerPmWaitMs);
-}
-
 static void testPmSleepPct() {
   CHECK_EQ(powerPmSleepPct(0, 0), -1);
   CHECK_EQ(powerPmSleepPct(0, 1000), 0);
@@ -292,7 +247,6 @@ static void testPmSleepPct() {
 int main() {
   testPmPlan();
   testPmSleepPct();
-  testUsbListen();
   testIdle();
   testUsbAndNoBattery();
   testScreenAwake();

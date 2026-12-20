@@ -21,9 +21,9 @@
 //   the ADC reads under PM_HOLD() (battery.h). The backlight LEDC and the touch I2C run from the
 //   XTAL in this core and do not depend on the APB.
 // - USB: light sleep turns the USB Serial/JTAG pad off (ESP-IDF sleep_modes.c, sleep_console.c; the
-//   S3 has no USB wake), so a computer plugged into a sleeping switch never sees it. The loop stays
-//   awake for a short window every 20 s (power_policy.h powerPmUsbListen); once the computer sends
-//   frames, the core's USB monitor and the USB host rule keep the switch awake.
+//   S3 has no USB wake), so a computer plugged into a sleeping switch does not see it until a touch
+//   wakes it; once the computer sends frames, the core's USB monitor and the USB host rule keep the
+//   switch awake.
 // - "Charge battery" (battery.h) sleeps by hand with powerLightSleep(): minutes at a time with the
 //   radio off, timer and touch wakes.
 
@@ -325,9 +325,7 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
   }
   gPowerLast = o;
   powerWifiPsSet(o.modemSleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE, false);
-  // A fresh time for the USB window: the pass may have run a battery reading (about 55 ms) since
-  // `now`, and a stale time would end the block that much into the window.
-  const PowerPmPlan p = powerPmUsbListen(powerPmPlan(o), static_cast<uint32_t>(millis()));
+  const PowerPmPlan p = powerPmPlan(o);
   powerPmCpu(p.cpuMax);
   powerPmAwake(p.awake);
 #if SERIAL_DEBUG
