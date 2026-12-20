@@ -183,6 +183,9 @@ try {
         # session namespace with a local desktop session.
         $remoteCmd = @"
 `$ErrorActionPreference = 'Stop'
+# The enclosure files under hardware/ are in Git LFS and the build repo has no LFS store: check out their
+# pointer files instead (the firmware build never reads them).
+`$env:GIT_LFS_SKIP_SMUDGE = '1'
 `$env:ARDUINO_DIRECTORIES_DATA = '$dataDir'
 `$env:ARDUINO_DIRECTORIES_USER = 'D:\hue-build\arduino-user'
 New-Item -ItemType Directory -Force 'D:\hue-build\arduino-user', '$dataDir' | Out-Null
@@ -257,7 +260,14 @@ try {
         $probe = $LASTEXITCODE
         $ErrorActionPreference = 'Stop'
         if ($probe -ne 0) { Write-Host "remote-build: $($h.Alias) not reachable; skipped"; continue }
-        git push -q -f "$($h.Alias):$RemoteRepo" "${commit}:$ref"
+        # The Git LFS pre-push hook cannot read an scp-style remote with a drive letter ("Invalid remote name"),
+        # and the build PC needs no LFS files: skip the LFS upload for this push only.
+        $env:GIT_LFS_SKIP_PUSH = '1'
+        try {
+            git push -q -f "$($h.Alias):$RemoteRepo" "${commit}:$ref"
+        } finally {
+            Remove-Item Env:GIT_LFS_SKIP_PUSH -ErrorAction SilentlyContinue
+        }
         if ($LASTEXITCODE -ne 0) { Write-Host "remote-build: could not send to $($h.Alias); skipped"; continue }
         $reachable += $h
         Write-Host "remote-build: building on $($h.Alias) if its slot is free (SERIAL_DEBUG $SerialDebug$(if ($defines) { ', ' + ($defines -join ' ') }))"
