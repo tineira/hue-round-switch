@@ -4,6 +4,13 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.15.0 — 2026-12-20
+
+- When you swipe to a page, it shows the lights the way the switch last saw them, at once, instead of "Off" for a moment. Until the Hue Bridge confirms, a Fill page shows the light as unsettled water and a Classic page lets the brightness ring pulse; when the Bridge answers, the water calms down and the level glides to the real one. A fast answer shows no animation.
+- The first time you open a page, or after a scene, the page waits with shallow, muted water (or a muted ring) instead of showing "Off" or a full level that is not real.
+- Turning on a room or zone that you turned off on the switch starts from the brightness it had, and on a Fill page the thin line while it is off now marks that brightness instead of sitting at the bottom.
+- The real brightness after a tap now shows sooner.
+
 ### 0.14.0 — 2026-12-20
 
 - The Round lasts several times longer on battery. While the screen is dark and nothing is happening, it now sleeps between Wi-Fi checks and stays on your network. Your first touch wakes it at full speed, so taps, dimming and swipes respond as before. Connected to a computer, it works as before.

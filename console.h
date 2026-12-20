@@ -12,6 +12,7 @@
 #include "channels.h"
 #include "recipes.h"
 #include "hue_job.h"
+#include "unconfirmed.h"
 #include "snapshot.h"
 #include "wifi_net.h"
 
@@ -468,6 +469,9 @@ inline void consoleApplyConfig(const char *body) {
     return;
   }
   gRecipeRev = rev;
+  // A page id can now point at other lights: what the switch remembered per page no longer holds
+  // (TIN-1874).
+  levelMemClear();
   // Recipes and pages first, the rev only after both (recipesSaveRev).
   const bool saved = recipesSaveData() && pagesSave() && recipesSaveRev();
   if (saved) {
