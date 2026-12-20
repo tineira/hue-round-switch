@@ -341,11 +341,12 @@ inline bool otaDownload(const OtaOffer &o) {
     return false;
   }
   const String url = consoleBaseUrl() + o.url;
-  HTTPClient http;
-  http.setTimeout(15000);
+  // The clients first: ~HTTPClient stops its client, so that must still exist.
   YieldTlsClient secure;
   secure.arm(15000);
   NetworkClient plain;
+  HTTPClient http;
+  http.setTimeout(15000);
   bool began = false;
   if (url.startsWith("https://")) {
     secure.useBuiltinCACertBundle();

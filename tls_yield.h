@@ -14,9 +14,13 @@
 // client closes the socket, the read ends, and stalled() tells the caller to drop the result.
 class YieldTlsClient : public NetworkClientSecure {
 public:
+  // The core's default is 120 s, all of it with the worker's locks held (fix check 4, Mythos).
+  YieldTlsClient() {
+    setHandshakeTimeout(15);
+  }
   void arm(uint32_t stallMs) {
     stallMs_ = stallMs;
-    started_ = false;  // the clock starts at the first poll: the TLS handshake is not counted
+    started_ = false;  // the clock starts at the first poll, before connecting: it covers the handshake too
     stalled_ = false;
   }
   void disarm() {

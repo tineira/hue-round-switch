@@ -212,12 +212,12 @@ inline int consoleHttp(const char *method, const String &path, const char *body,
     *pollSec = 0;
   }
   const String url = consoleBaseUrl() + path;
-  HTTPClient http;
-  http.setTimeout(15000);
-
+  // The clients first: ~HTTPClient stops its client, so that must still exist.
   YieldTlsClient secure;
   secure.arm(15000);
   NetworkClient plain;
+  HTTPClient http;
+  http.setTimeout(15000);
   bool began = false;
   if (url.startsWith("https://")) {
     secure.useBuiltinCACertBundle();
