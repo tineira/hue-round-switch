@@ -6,6 +6,11 @@ Same console as `hue-simple-switch`: [hue.tineira.com](https://hue.tineira.com).
 
 The contract this firmware implements lives in the console repo: `hue-switch-console/docs/device-api.md`, `docs/usb-protocol.md` (the USB side), `docs/definitions.md`, and the pages contract in `docs/round-pages.md`.
 
+## Tabletop enclosure
+
+The [T4 R4 enclosure](hardware/enclosure/T4-R4/) was validated on two assembled switches.
+The package includes printable parts, an OrcaSlicer project, a 3D viewer and assembly instructions.
+
 ## Setup
 
 What to buy and how the three parts go together (no soldering): the build guide at [hue.tineira.com/how-to](https://hue.tineira.com/how-to?product=round#build).
@@ -78,7 +83,7 @@ The Round runs on USB-C or on a **3.7 V single-cell LiPo** plugged into the Roun
 
 ## Release
 
-A push to `main` **is a release**. `.github/workflows/firmware.yml` builds the product image (`SERIAL_DEBUG` 0), checks `THIRD_PARTY.json` against `sketch.yaml`, and uploads the four installer parts to the console (`POST <console>/api/firmware/round`, where `<console>` is the `CONSOLE_UPLOAD_URL` repository variable, `https://hue.tineira.com` when unset) with this version's `CHANGELOG.md` entry as release notes and `THIRD_PARTY.json` as credits. The console's USB installer then offers that build to every Round plugged in over USB. A missing token (on this repo) or notes, a credits mismatch, or an upload error fails the run. The workflow also keeps the `usb-installer` GitHub Release as a download link. Pushes that change only docs (`*.md`, `docs/`) do not run it, except `CHANGELOG.md`, which re-sends the notes. To skip any other push, put `[skip ci]` in its commit message.
+A push to `main` **is a release**. `.github/workflows/firmware.yml` builds the product image (`SERIAL_DEBUG` 0), checks `THIRD_PARTY.json` against `sketch.yaml`, and uploads the four installer parts to the console (`POST <console>/api/firmware/round`, where `<console>` is the `CONSOLE_UPLOAD_URL` repository variable, `https://hue.tineira.com` when unset) with this version's `CHANGELOG.md` entry as release notes and `THIRD_PARTY.json` as credits. The console's USB installer then offers that build to every Round plugged in over USB. A missing token (on this repo) or notes, a credits mismatch, or an upload error fails the run. The workflow also keeps the `usb-installer` GitHub Release as a download link. Pushes that change only docs (`*.md`, `docs/`) or the enclosure files (`hardware/`) do not run it, except `CHANGELOG.md`, which re-sends the notes. To skip any other push, put `[skip ci]` in its commit message.
 
 - `FIRMWARE_VERSION` in `hue-round-switch.ino` is the version the console shows. Bump it for any change a board should pick up, and add a `### X.Y.Z — YYYY-MM-DD` entry at the top of this repo's `CHANGELOG.md` in the same commit (not the console's `docs/changelog.md`). A push without a bump re-sends the notes only (`409 version_exists` warning).
 - [`THIRD_PARTY.json`](THIRD_PARTY.json) credits the core, ESP-IDF and every library linked into the image; the console shows it on `/credits`. `scripts/check-credits.py` fails the pull request check and the release run if the core or any library pinned in `sketch.yaml` is missing from it or has a different version. Update it in the same commit as any core or library bump.
@@ -113,7 +118,10 @@ Sponsorship helps pay for development and does not unlock anything.
 
 ## License
 
-Copyright (c) 2026 Tomas Neira and contributors. [MIT](LICENSE).
+Copyright (c) 2026 Tomas Neira and contributors. [MIT](LICENSE), except the
+enclosure designs in `hardware/` (meshes, slicer project, G-code, viewer and previews),
+which are [CERN-OHL-P-2.0](hardware/LICENSE). Their generator scripts (`*.py`) are software
+and stay MIT.
 
 The image also links open-source components under their own licenses, listed in
 [`THIRD_PARTY.json`](THIRD_PARTY.json). The Arduino-ESP32 core is LGPL-2.1-or-later:

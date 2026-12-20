@@ -1,6 +1,6 @@
 name: firmware-binaries
 
-# Docs-only pushes don't release. CHANGELOG.md still does: a re-upload without a version bump
+# Docs-only and hardware-only pushes don't release. CHANGELOG.md still does: a re-upload without a version bump
 # updates that release's notes on the console. Skip any push by hand with [skip ci].
 on:
   push:
@@ -9,6 +9,7 @@ on:
       - '**'
       - '!**.md'
       - '!docs/**'
+      - '!hardware/**'
       - 'CHANGELOG.md'
   workflow_dispatch:
 
