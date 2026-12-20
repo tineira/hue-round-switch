@@ -7,6 +7,7 @@
 #include "status_text.h"
 #include "display.h"
 #include "fill_dim.h"
+#include "unconfirmed.h"
 #include "hue_job.h"
 #include "pages.h"
 #include "recipes.h"
@@ -223,8 +224,12 @@ inline UiFbSnap gDragSnap{};  // taken when a dim drag starts
 struct UiFillShown {
   bool valid;
   bool lit;
-  int16_t top;   // first filled row; kScreenH = no fill
+  int16_t top;   // first filled row; kScreenH = no fill (with waves: the mean surface row)
   int16_t line;  // the 1 px level line while off; -1 = none
+  uint16_t col;  // the water colour: fillOn, or muted while nothing is confirmed (TIN-1874)
+  bool wave;     // the surface moves (TIN-1874): rows waveTop..waveBot are drawn per column
+  int16_t waveTop, waveBot;
+  UnconfWave wv;
   bool drag;
   int num;       // level number while dragging; -1 = none, kFillNumOff = "Off"
   bool token;
@@ -295,6 +300,34 @@ inline int8_t gFillDimArmSign = 0;
 inline bool gFillDragStartLit = false;
 inline bool gFillDragHadSecond = false;
 inline bool gFillDragHadWait = false;
+// A value on the face the Bridge has not confirmed (TIN-1874, unconfirmed.h). LEVEL: the page's
+// remembered lit state (or the level before a tap turned the light on). BLANK: nothing to show
+// (no memory, a remembered off, a scene): shallow muted water on Fill, the muted track on Classic.
+// The logical state stays honest: remembered on/off is loaded with a state time of 0, so a tap
+// still asks the Bridge first (kStateFreshMs).
+enum UiUnconf : uint8_t { UNCONF_NONE = 0, UNCONF_LEVEL, UNCONF_BLANK };
+inline UiUnconf gUnconf = UNCONF_NONE;
+inline unsigned long gUnconfSinceMs = 0;
+inline unsigned long gUnconfFrameMs = 0;
+inline bool gUnconfDrawnMoving = false;  // the last frame drawn had motion: one still frame is owed
+// The Bridge answered: the motion fades out and the level glides from what was drawn.
+inline bool gSettle = false;
+inline unsigned long gSettleMs = 0;
+inline float gSettleFromPct = 0;
+inline float gSettleMotion = 0;
+inline bool gSettleBlank = false;
+// Classic: the level arc colour on the canvas (its breathing changes it), for the rim restore.
+inline uint16_t gLevelColShown = 0;
+inline uint16_t gLevelTrackShown = 0;
+// The readback after a command that left the level unconfirmed (TIN-1874 decision 5): an early
+// read kRefreshEarlyMs after the answer ends the wait; a second read at kRefreshAfterCmdMs checks
+// it and logs both, so the board test shows whether the early read can be trusted.
+static const unsigned long kRefreshEarlyMs = 200;
+enum UiReadback : uint8_t { RB_NONE = 0, RB_EARLY_DUE, RB_EARLY_SENT, RB_LATE_DUE, RB_LATE_SENT };
+inline UiReadback gReadback = RB_NONE;
+inline bool gReadbackEarlyOn = false;
+inline int gReadbackEarlyPct = -1;
+inline unsigned long gReadbackCmdMs = 0;
 
 inline void uiTouchRearm(unsigned long now, unsigned long ms) {
   gTouchRearmAt = now;
@@ -365,6 +398,112 @@ inline uint16_t uiSceneCol(const PageTheme *t) {
 
 inline uint16_t uiDotIdleCol(const PageTheme *t) {
   return colorMix565(t->ink, uiFillCol(t), 42);
+}
+
+// ---------------------------------------------------------------- unconfirmed level (TIN-1874)
+
+inline int uiClampPct(int v);
+
+// Starts (or keeps) showing an unconfirmed value; the grace time runs from the first start.
+inline void uiUnconfBegin(UiUnconf kind) {
+  if (gUnconf == UNCONF_NONE) {
+    gUnconfSinceMs = millis();
+    gUnconfFrameMs = 0;
+  }
+  gUnconf = kind;
+  gSettle = false;
+}
+
+// Forgets it without a settle (page change, a dim drag, a failed command).
+inline void uiUnconfDrop() {
+  gUnconf = UNCONF_NONE;
+  gSettle = false;
+  gUnconfDrawnMoving = false;
+}
+
+// Motion 0..1 now: the unconfirmed timeline, or the fade-out of a settle.
+inline float uiUnconfMotion(unsigned long now) {
+  if (gUnconf != UNCONF_NONE) {
+    return unconfMotion(gUnconfSinceMs, now);
+  }
+  if (gSettle) {
+    return gSettleMotion * unconfDamp(now - gSettleMs);
+  }
+  return 0.0f;
+}
+
+// BLANK during its grace time draws what the face had (no muted water yet, no "Off"); after it,
+// the muted water rises over the ramp.
+inline float uiUnconfBlankK(unsigned long now) {
+  const unsigned long t = now - gUnconfSinceMs;
+  if (t < kUnconfGraceMs) {
+    return 0.0f;
+  }
+  return t >= kUnconfGraceMs + kUnconfRampMs ? 1.0f : (float)(t - kUnconfGraceMs) / (float)kUnconfRampMs;
+}
+
+inline bool uiUnconfBlankShown(unsigned long now) {
+  return gUnconf == UNCONF_BLANK && uiUnconfBlankK(now) > 0.0f;
+}
+
+// The level the face draws now (Fill water height or Classic arc), before the answer is applied:
+// where a settle glides from.
+inline float uiLevelDrawnPct(unsigned long now);
+
+// The Bridge confirmed the state: glide from what is drawn to it. Call before the new state is
+// applied, so the drawn level is still the old one.
+inline void uiUnconfConfirmFrom(unsigned long now, float fromPct) {
+  if (gUnconf == UNCONF_NONE) {
+    return;
+  }
+  gSettleFromPct = fromPct;
+  gSettleMotion = unconfMotion(gUnconfSinceMs, now);
+  gSettleBlank = uiUnconfBlankShown(now);
+  gSettleMs = now;
+  gSettle = true;
+  gUnconf = UNCONF_NONE;
+  gUnconfFrameMs = 0;
+  gUnconfDrawnMoving = true;  // at least one frame with the confirmed state
+}
+
+inline void uiUnconfConfirm(unsigned long now) {
+  if (gUnconf != UNCONF_NONE) {
+    uiUnconfConfirmFrom(now, uiLevelDrawnPct(now));
+  }
+}
+
+// What the page's dimmer level is when known (100 without a dimmer: the fill is full when on).
+inline int uiLevelTargetPct() {
+  if (!uiHasDim()) {
+    return 100;
+  }
+  return gBriKnown ? uiClampPct(gBriPct) : 100;
+}
+
+// The settle glide, 0..1.
+inline float uiSettleGlide(unsigned long now) {
+  return unconfEaseInOut(unconfProgress(gSettleMs, now, kUnconfGlideMs));
+}
+
+inline bool uiSettleDone(unsigned long now) {
+  const unsigned long span = kUnconfSettleMs > kUnconfGlideMs ? kUnconfSettleMs : kUnconfGlideMs;
+  return (now - gSettleMs) >= span;
+}
+
+// The page's confirmed state, kept for the next swipe to it (unconfirmed.h).
+inline void uiRememberActive() {
+  LevelMem *m = levelMemSlot(pagesActiveId());
+  if (!m) {
+    return;
+  }
+  m->onKnown = gLightOnKnown;
+  m->on = gLightOn;
+  m->tapKnown = gTapOnKnown;
+  m->tapOn = gTapOn;
+  m->dblKnown = gDblOnKnown;
+  m->dblOn = gDblOn;
+  m->briKnown = gBriKnown;
+  m->bri = gBriPct;
 }
 
 inline float uiClockDeg(int16_t x, int16_t y) {
@@ -461,6 +600,48 @@ inline float uiLevelAngle(int pct) {
 
 inline void uiFillDraw();
 
+// Classic: the level the arc shows now (0 = track only). Unconfirmed BLANK shows the track only;
+// a settle glides from what was drawn.
+inline int uiClassicPct(unsigned long now) {
+  const int base = gBriKnown ? uiClampPct(gBriPct) : 0;
+  if (gUnconf == UNCONF_BLANK && uiUnconfBlankShown(now)) {
+    return 0;
+  }
+  if (gSettle) {
+    const float g = uiSettleGlide(now);
+    const int v = (int)lroundf(gSettleFromPct + ((float)base - gSettleFromPct) * g);
+    return v <= 0 ? 0 : uiClampPct(v);
+  }
+  return base;
+}
+
+// Fill: the water height now, in % (0 = empty).
+inline float uiFillPct(unsigned long now) {
+  if (gUnconf == UNCONF_BLANK && uiUnconfBlankShown(now)) {
+    return (float)kUnconfBlankPct * uiUnconfBlankK(now);
+  }
+  const float to = uiLightLit() ? (float)uiLevelTargetPct() : 0.0f;
+  if (gSettle) {
+    return gSettleFromPct + (to - gSettleFromPct) * uiSettleGlide(now);
+  }
+  return to;
+}
+
+inline float uiLevelDrawnPct(unsigned long now) { return uiFillFace() ? uiFillPct(now) : (float)uiClassicPct(now); }
+
+// Classic: the level arc and track colours now. The arc breathes while its level is unconfirmed
+// (K2); with nothing to show the whole track breathes in the muted colour (K3).
+inline void uiClassicLevelCols(const PageTheme *t, unsigned long now, uint16_t *arc, uint16_t *track) {
+  *arc = uiLightLit() ? t->accent : colorMix565(t->accent, t->ringTrack, 40);
+  *track = t->ringTrack;
+  const float motion = uiUnconfMotion(now);
+  if (gUnconf == UNCONF_BLANK && uiUnconfBlankShown(now)) {
+    *track = colorMix565(t->mute, t->ringTrack, (uint8_t)unconfBreathPct(motion, now));
+  } else if (motion > 0.0f) {
+    *arc = colorMix565(*arc, t->ringTrack, (uint8_t)unconfBreathPct(motion, now));
+  }
+}
+
 inline void uiDrawLevel() {
   if (gDisplayOk && !gScreenIdle && uiFillFace()) {
     uiFillDraw();  // on Fill the level is the fill height
@@ -473,9 +654,15 @@ inline void uiDrawLevel() {
   PERF_SCOPE("level");
   gRimDirty = true;
   const PageTheme *t = uiTheme();
-  const int pct = gBriKnown ? gBriPct : 0;
-  const uint16_t fillCol = uiLightLit() ? t->accent : colorMix565(t->accent, t->ringTrack, 40);
-  const uint16_t track = t->ringTrack;
+  const unsigned long now = millis();
+  const int pct = uiClassicPct(now);
+  uint16_t fillCol, track;
+  uiClassicLevelCols(t, now, &fillCol, &track);
+  if (fillCol != gLevelColShown || track != gLevelTrackShown) {
+    gBriShown = -1;  // a colour change repaints the whole arc
+  }
+  gLevelColShown = fillCol;
+  gLevelTrackShown = track;
   if (gBriShown < 0) {
     uiFillArcSpan(kLevelStartDeg, kLevelStartDeg + kLevelSpanDeg, track);
     if (pct > 0) {
@@ -789,8 +976,14 @@ inline void uiRimRestore(float s, float e) {
   uiArcWin(kRimRestoreOuter, kRimRestoreInner, s, e, t->bg);
   if (uiHasDim()) {
     const int pct = gBriShown >= 0 ? gBriShown : (gBriKnown ? gBriPct : 0);
-    const uint16_t fillCol = uiLightLit() ? t->accent : colorMix565(t->accent, t->ringTrack, 40);
-    uiLevelArcInWin(kLevelStartDeg, kLevelStartDeg + kLevelSpanDeg, s, e, t->ringTrack);
+    // The colours on the canvas (the arc breathes while unconfirmed, TIN-1874).
+    uint16_t fillCol = uiLightLit() ? t->accent : colorMix565(t->accent, t->ringTrack, 40);
+    uint16_t track = t->ringTrack;
+    if (gBriShown >= 0) {
+      fillCol = gLevelColShown;
+      track = gLevelTrackShown;
+    }
+    uiLevelArcInWin(kLevelStartDeg, kLevelStartDeg + kLevelSpanDeg, s, e, track);
     if (pct > 0) {
       uiLevelArcInWin(kLevelStartDeg, uiLevelAngle(pct), s, e, fillCol);
     }
@@ -1012,6 +1205,8 @@ inline void uiDrawPageDots(const PageTheme *t) { uiDrawPageDotsCols(t->ink, uiDo
 // ---------------------------------------------------------------- Fill face (TIN-1507)
 
 inline void uiFillWant(UiFillShown *w) {
+  const unsigned long now = millis();
+  const PageTheme *th = uiTheme();
   w->valid = true;
   w->lit = uiLightLit();
   const bool dim = uiHasDim();
@@ -1026,6 +1221,33 @@ inline void uiFillWant(UiFillShown *w) {
   int16_t lineH = h;
   w->drag = gDimDragging;
   w->num = -1;
+  w->col = th->fillOn;
+  w->wave = false;
+  w->waveTop = w->waveBot = -1;
+  // Unconfirmed (TIN-1874): the water at its drawn height, muted while nothing is shown, moving
+  // while the motion lasts; a settle glides to the real level (or drains before the off face).
+  bool blank = false;
+  if (!w->drag && (gUnconf != UNCONF_NONE || gSettle)) {
+    blank = uiUnconfBlankShown(now);
+    const float fp = uiFillPct(now);
+    const bool draining = gSettle && !w->lit && fp > 0.5f;
+    if (blank || draining) {
+      w->lit = true;
+      if (blank || gSettleBlank) {
+        w->col = colorMix565(th->mute, th->fillOff, 45);
+      }
+    }
+    if (w->lit) {
+      h = (int16_t)lroundf(fp * (float)kScreenH / 100.0f);
+      const float motion = uiUnconfMotion(now);
+      if (motion > 0.0f) {
+        w->wave = true;
+        w->wv = unconfWaveAt((float)(kScreenH - h), motion, now);
+        unconfWaveRows(w->wv, &w->waveTop, &w->waveBot);
+        h = (int16_t)(kScreenH - lroundf(w->wv.mean));  // the text and the rows outside the band
+      }
+    }
+  }
   if (w->drag) {
     // A Fill dim drag draws the level the fill has travelled to, not the finger's (TIN-1519); the
     // large % follows it. Emptied in the off zone, it shows "Off" and the line at the level from
@@ -1038,8 +1260,18 @@ inline void uiFillWant(UiFillShown *w) {
     lineKnown = dim && gFillDragSavedBriKnown;
     lineH = (int16_t)((uiClampPct(gFillDragSavedBri) * kScreenH + 50) / 100);
   }
+  if (h < 0) {
+    h = 0;
+  } else if (h > kScreenH) {
+    h = kScreenH;
+  }
   w->top = w->lit ? (int16_t)(kScreenH - h) : kScreenH;
   w->line = -1;
+  // No level line and no "Off" while the face waits for the Bridge with nothing to show.
+  const bool waiting = !w->drag && gUnconf == UNCONF_BLANK;
+  if (waiting) {
+    lineKnown = false;
+  }
   if ((!w->lit || w->num == kFillNumOff) && lineKnown) {
     const int16_t y = (int16_t)(kScreenH - lineH);
     w->line = y < 0 ? 0 : (y >= kScreenH ? (int16_t)(kScreenH - 1) : y);
@@ -1053,7 +1285,9 @@ inline void uiFillWant(UiFillShown *w) {
 #if SERIAL_DEBUG
   w->battDbg = uiBattDbgKey();
 #endif
-  if (!w->lit) {
+  if (waiting || (gSettle && w->lit && !uiLightLit())) {
+    w->scene[0] = 0;  // no claim while waiting; "Off" comes once the water has drained
+  } else if (!w->lit) {
     pageCopyField(w->scene, sizeof(w->scene), "Off");
   } else if (gSceneHave && gSceneName[0]) {
     pageCopyField(w->scene, sizeof(w->scene), gSceneName);
@@ -1064,9 +1298,49 @@ inline void uiFillWant(UiFillShown *w) {
 
 inline uint16_t uiFillRowCol(const PageTheme *t, const UiFillShown &w, int16_t y) {
   if (w.lit && y >= w.top) {
-    return t->fillOn;
+    return w.col;
   }
   return y == w.line ? t->ringTrack : t->bg;
+}
+
+// The moving surface (TIN-1874): rows ya..yb drawn column by column. Under the front wave the
+// water colour; between a higher back wave and the front, the back wave's lighter colour; above
+// both the background. Each edge's partly covered pixel is blended (no stair steps).
+inline void uiFillWaveRows(const PageTheme *t, const UiFillShown &w, int16_t ya, int16_t yb) {
+  if (ya > yb) {
+    return;
+  }
+  const uint16_t backCol = colorMix565(colorMix565(t->accent, w.col, 40), t->bg, 55);
+  auto span = [&](int16_t x, int a, int b, uint16_t c) {
+    if (a < ya) {
+      a = ya;
+    }
+    if (b > yb) {
+      b = yb;
+    }
+    if (a <= b) {
+      dispFillRect(x, (int16_t)a, 1, (int16_t)(b - a + 1), c);
+    }
+  };
+  for (int16_t x = 0; x < kScreenW; x++) {
+    const float yf = unconfFrontRow(w.wv, x);
+    const float yk = unconfBackRow(w.wv, x);
+    const int fTop = (int)ceilf(yf);  // first row fully under the front wave
+    const int kTop = (int)ceilf(yk);
+    const bool back = kTop < fTop;
+    // Background down to the first surface, the back wave, then the water.
+    const int firstSurf = back ? kTop : fTop;
+    span(x, ya, firstSurf - 2, t->bg);
+    if (back) {
+      const uint8_t ck = (uint8_t)lroundf(((float)kTop - yk) * 100.0f);  // back edge coverage
+      span(x, kTop - 1, kTop - 1, colorMix565(backCol, t->bg, ck));
+      span(x, kTop, fTop - 2, backCol);
+    }
+    const uint16_t above = back && fTop - 1 >= kTop ? backCol : t->bg;
+    const uint8_t cf = (uint8_t)lroundf(((float)fTop - yf) * 100.0f);  // front edge coverage
+    span(x, fTop - 1, fTop - 1, colorMix565(w.col, above, cf));
+    span(x, fTop, yb, w.col);
+  }
 }
 
 // Text whose glyphs take one colour over the background and another over the fill. When the
@@ -1194,9 +1468,16 @@ inline void uiFillDraw() {
     }
     return false;
   };
-  if (!o.valid || o.lit != w.lit) {
+  if (!o.valid || o.lit != w.lit || o.col != w.col) {
     mark(0, kScreenH - 1);
   } else {
+    // A moving surface repaints its band every frame, and the band it left (TIN-1874).
+    if (o.wave) {
+      mark(o.waveTop, o.waveBot);
+    }
+    if (w.wave) {
+      mark(w.waveTop, w.waveBot);
+    }
     if (o.top != w.top) {
       mark(o.top < w.top ? o.top : w.top, (o.top > w.top ? o.top : w.top) - 1);
     }
@@ -1263,15 +1544,30 @@ inline void uiFillDraw() {
     }
     any = true;
     // The run in up to three pieces: background, the level line, the fill.
-    const int split = w.lit ? (w.top < y ? y : (w.top > y1 + 1 ? y1 + 1 : w.top)) : y1 + 1;
-    if (split > y) {
-      dispFillRect(0, y, kScreenW, split - y, t->bg);
-    }
-    if (split <= y1) {
-      dispFillRect(0, split, kScreenW, y1 - split + 1, t->fillOn);
-    }
-    if (w.line >= y && w.line <= y1 && !(w.lit && w.line >= w.top)) {
-      dispHLine(0, w.line, kScreenW, t->ringTrack);
+    auto flat = [&](int a, int b) {
+      if (a > b) {
+        return;
+      }
+      const int split = w.lit ? (w.top < a ? a : (w.top > b + 1 ? b + 1 : w.top)) : b + 1;
+      if (split > a) {
+        dispFillRect(0, a, kScreenW, split - a, t->bg);
+      }
+      if (split <= b) {
+        dispFillRect(0, split, kScreenW, b - split + 1, w.col);
+      }
+      if (w.line >= a && w.line <= b && !(w.lit && w.line >= w.top)) {
+        dispHLine(0, w.line, kScreenW, t->ringTrack);
+      }
+    };
+    if (w.wave && w.waveTop <= y1 && w.waveBot >= y) {
+      // The surface band per column; flat above and below it.
+      const int a = w.waveTop > y ? w.waveTop : y;
+      const int b = w.waveBot < y1 ? w.waveBot : y1;
+      flat(y, a - 1);
+      uiFillWaveRows(t, w, (int16_t)a, (int16_t)b);
+      flat(b + 1, y1);
+    } else {
+      flat(y, y1);
     }
     y = y1 + 1;
   }
@@ -1512,6 +1808,7 @@ inline void uiFillMove(int16_t x, int16_t y) {
     gTouchMode = TOUCH_RING;  // a dim drag: the lift sends the level, never a tap
     gUiPressed = false;
     gDimDragging = true;
+    uiUnconfDrop();  // the finger sets the level now (TIN-1874)
     gDimHavePct = false;
     uiFillDimFromPoint(x, y);
     return;
@@ -1793,6 +2090,22 @@ inline void uiRefreshSoon(unsigned long delayMs) {
   gRefreshAtMs = millis() + delayMs;
 }
 
+// A command turned a dimmable light on (TIN-1874): its level is not confirmed until the readback.
+// A plain toggle keeps the level it had (unconfirmed LEVEL); a scene sets its own (BLANK). Off is
+// known at once: a settle drains whatever was waiting.
+// drawnBefore: uiLevelDrawnPct from before the command changed the state.
+inline void uiUnconfAfterOn(bool on, bool isScene, float drawnBefore) {
+  if (!on) {
+    uiUnconfConfirmFrom(millis(), drawnBefore);
+    return;
+  }
+  if (!uiHasDim()) {
+    uiUnconfDrop();  // full when on: nothing left to confirm
+    return;
+  }
+  uiUnconfBegin(isScene || !gBriKnown ? UNCONF_BLANK : UNCONF_LEVEL);
+}
+
 inline void uiApplyUserResult(const HueJobResult &r) {
   PERF_HUE_RESULT(r.ok);
   PERF_INPUT("hue result");
@@ -1823,6 +2136,7 @@ inline void uiApplyUserResult(const HueJobResult &r) {
     return;
   }
   if (!r.ok) {
+    uiUnconfDrop();  // the red rim tells it; the next read shows the truth
     if (mine) {
       // Back to what the face showed before this command (the scene cursor is back too).
       uiFbRestore(gFbSnap);
@@ -1842,6 +2156,7 @@ inline void uiApplyUserResult(const HueJobResult &r) {
     gRimUntilMs = millis() + kConfirmRingMs;
   }
   const unsigned long now = millis();
+  const float drawnBefore = uiLevelDrawnPct(now);  // where a settle starts (TIN-1874)
   bool paint = false;
   if (r.haveOn) {
     const bool split = uiSplitTwoLights();
@@ -1882,11 +2197,42 @@ inline void uiApplyUserResult(const HueJobResult &r) {
     gSceneHave = r.sceneHave;
     recipeCopyField(gSceneName, sizeof(gSceneName), r.sceneName);
   }
+  if (r.haveOn && r.kind == HUE_JOB_RECIPE) {
+    uiUnconfAfterOn(r.on, r.isScene, drawnBefore);
+  }
+  uiRememberActive();
   if (paint && !gScreenIdle) {
     uiSyncFace();
   }
-  // The Bridge is the truth: read it back once the transition settled.
-  uiRefreshSoon(kRefreshAfterCmdMs);
+  // The Bridge is the truth: read it back once the transition settled. A level the face shows as
+  // unconfirmed is read early, and checked again at the usual time (TIN-1874 decision 5).
+  if (gUnconf != UNCONF_NONE) {
+    gReadback = RB_EARLY_DUE;
+    gReadbackCmdMs = now;
+    uiRefreshSoon(kRefreshEarlyMs);
+  } else {
+    gReadback = RB_NONE;
+    uiRefreshSoon(kRefreshAfterCmdMs);
+  }
+}
+
+// The readback experiment (TIN-1874 decision 5): the early read's answer, and whether the usual
+// read agrees with it. Debug builds log both; the late read corrects the face if they differ.
+inline void uiReadbackNote(const HueJobResult &r, bool haveState, unsigned long now) {
+  if (gReadback == RB_EARLY_SENT) {
+    gReadbackEarlyOn = haveState && gLightOnKnown && gLightOn;
+    gReadbackEarlyPct = r.haveBri ? uiClampPct(r.pct) : -1;
+    LOG("readback early +%lums: %s %d%%\n", now - gReadbackCmdMs, gReadbackEarlyOn ? "on" : "off",
+        gReadbackEarlyPct);
+    gReadback = RB_LATE_DUE;
+    uiRefreshSoon(kRefreshAfterCmdMs > kRefreshEarlyMs ? kRefreshAfterCmdMs - kRefreshEarlyMs : 0);
+  } else if (gReadback == RB_LATE_SENT) {
+    const bool on = haveState && gLightOnKnown && gLightOn;
+    const int pct = r.haveBri ? uiClampPct(r.pct) : -1;
+    LOG("readback late +%lums: %s %d%% (%s)\n", now - gReadbackCmdMs, on ? "on" : "off", pct,
+        on == gReadbackEarlyOn && pct == gReadbackEarlyPct ? "same as early" : "DIFFERS from early");
+    gReadback = RB_NONE;
+  }
 }
 
 inline void uiApplyRefresh(const HueJobResult &r) {
@@ -1898,6 +2244,7 @@ inline void uiApplyRefresh(const HueJobResult &r) {
     return;
   }
   const unsigned long now = millis();
+  const float drawnBefore = uiLevelDrawnPct(now);  // where a settle starts (TIN-1874)
   bool paint = false;
   if (r.haveTapOn) {
     paint = paint || !gTapOnKnown || r.tapOn != gTapOn;
@@ -1946,6 +2293,15 @@ inline void uiApplyRefresh(const HueJobResult &r) {
       pagesSetLastSceneRid(r.sceneRid);
     }
   }
+  const bool haveState = r.haveOn || r.haveTapOn || r.haveDblOn;
+  if (haveState) {
+    uiRememberActive();
+    // Confirmed once on/off is read and, for a lit dimmable page, its level (TIN-1874).
+    if (gUnconf != UNCONF_NONE && gLightOnKnown && (!uiHasDim() || !uiLightLit() || r.haveBri)) {
+      uiUnconfConfirmFrom(now, drawnBefore);
+    }
+  }
+  uiReadbackNote(r, haveState, now);
   if (paint && !gScreenIdle) {
     uiSyncFace();
   }
@@ -1960,6 +2316,31 @@ inline void uiHueJobPoll() {
     } else {
       uiApplyUserResult(r);
     }
+  }
+}
+
+// The state the active page had when the switch last saw it, shown at once but unconfirmed until
+// the read lands (TIN-1874). Loaded with a state time of 0: old, so a tap asks the Bridge first.
+// A remembered off is not loaded: the face waits with nothing rather than show "Off".
+inline void uiUnconfLoadActive() {
+  uiUnconfDrop();
+  const LevelMem *mem = levelMemFind(pagesActiveId());
+  if (levelMemShowsLit(mem)) {
+    gLightOn = mem->onKnown && mem->on;
+    gLightOnKnown = mem->onKnown;
+    gTapOn = mem->tapOn;
+    gTapOnKnown = mem->tapKnown;
+    gDblOn = mem->dblOn;
+    gDblOnKnown = mem->dblKnown;
+    if (gTapOnKnown || gDblOnKnown) {
+      gLightOn = (gTapOnKnown && gTapOn) || (gDblOnKnown && gDblOn);
+      gLightOnKnown = true;
+    }
+    gBriKnown = mem->briKnown;
+    gBriPct = mem->bri;
+    uiUnconfBegin(UNCONF_LEVEL);
+  } else {
+    uiUnconfBegin(UNCONF_BLANK);
   }
 }
 
@@ -1981,11 +2362,14 @@ inline void uiOnPageChanged() {
   gSceneHave = false;
   gSceneName[0] = 0;
   gRefreshAt = false;
+  gReadback = RB_NONE;
   hueJobClearPending();
   uiFbCancel();  // the old page's comet or red rim does not follow; uiPaint repaints
   gNeedHueState = true;
+  uiUnconfLoadActive();
   const Page *p = pagesActive();
-  LOG("page %u/%u %s\n", gPageIndex + 1, gPageCount, p ? p->name : "");
+  LOG("page %u/%u %s (%s)\n", gPageIndex + 1, gPageCount, p ? p->name : "",
+      gUnconf == UNCONF_LEVEL ? "remembered" : "nothing remembered");
   if (!gScreenIdle && (gUi == UI_READY || gUi == UI_EMPTY)) {
     uiPaint();
   }
@@ -2002,6 +2386,7 @@ inline bool uiFireEvent(const char *event) {
   }
   PERF_FIRE(event);
   const unsigned long now = millis();
+  const float drawnBefore = uiLevelDrawnPct(now);  // where a settle starts (TIN-1874)
   const bool split = uiSplitTwoLights();
   const bool dbl = event && strcmp(event, "double_click") == 0;
   bool known = gLightOnKnown;
@@ -2043,6 +2428,7 @@ inline bool uiFireEvent(const char *event) {
     }
     gLightOn = (gTapOnKnown && gTapOn) || (gDblOnKnown && gDblOn);
     gLightOnKnown = true;
+    uiUnconfAfterOn(info.on, info.isScene, drawnBefore);
     uiSyncFace();
     return true;
   }
@@ -2056,6 +2442,7 @@ inline bool uiFireEvent(const char *event) {
     // For a scene tap the cursor already points at the scene being recalled.
     uiApplyLastSceneName();
   }
+  uiUnconfAfterOn(info.on, info.isScene, drawnBefore);
   uiSyncFace();
   return true;
 }
@@ -2104,6 +2491,9 @@ inline void uiTickMain(unsigned long now) {
     }
     if (gUi == UI_READY) {
       gNeedHueState = true;
+      if (!gLightOnKnown && !gTapOnKnown && !gDblOnKnown && gUnconf == UNCONF_NONE) {
+        uiUnconfLoadActive();  // first Ready since boot: wait honestly, never "Off" (TIN-1874)
+      }
     }
     uiPaint();
     return;
@@ -2124,11 +2514,17 @@ inline void uiTickMain(unsigned long now) {
         gNeedHueState = false;
         gRefreshAt = false;
         gLightPollMs = now;
+        gReadback = RB_NONE;  // this read replaces the readback
       }
     } else if (gRefreshAt && (long)(now - gRefreshAtMs) >= 0) {
       if (hueJobArmRefresh(id, true)) {
         gRefreshAt = false;
         gLightPollMs = now;
+        if (gReadback == RB_EARLY_DUE) {
+          gReadback = RB_EARLY_SENT;
+        } else if (gReadback == RB_LATE_DUE) {
+          gReadback = RB_LATE_SENT;
+        }
       }
     } else if (now - gLightPollMs >= kLightPollMs) {
       if (hueJobArmRefresh(id, true)) {
@@ -2138,8 +2534,40 @@ inline void uiTickMain(unsigned long now) {
   }
 }
 
+// Frames for an unconfirmed level and its settle (TIN-1874), at most every kUnconfFrameMs, only
+// while something moves; one more still frame when the motion ends.
+inline void uiUnconfTick(unsigned long now) {
+  if (gUnconf == UNCONF_NONE && !gSettle && !gUnconfDrawnMoving) {
+    return;
+  }
+  if (gScreenIdle || gUi != UI_READY || gUiPainted != UI_READY || gDimDragging) {
+    return;
+  }
+  if (gSettle && uiSettleDone(now)) {
+    gSettle = false;
+    gUnconfDrawnMoving = true;  // the final frame
+  }
+  const bool moving = gSettle || (gUnconf != UNCONF_NONE && unconfMoving(gUnconfSinceMs, now));
+  if (!moving && !gUnconfDrawnMoving) {
+    return;
+  }
+  if (moving && gUnconfFrameMs != 0 && (now - gUnconfFrameMs) < kUnconfFrameMs) {
+    return;
+  }
+  CRUMB_STEP(STEP_LEVEL);
+  PERF_SCOPE("unconfirmed");
+  gUnconfFrameMs = now;
+  gUnconfDrawnMoving = moving;
+  if (uiFillFace()) {
+    uiFillDraw();
+  } else {
+    uiDrawLevel();
+  }
+}
+
 inline void uiTick(unsigned long now) {
   uiTickMain(now);
+  uiUnconfTick(now);
   uiRimTick(now);  // last: the overlay goes on top of whatever this pass drew
 }
 
@@ -2640,6 +3068,7 @@ inline void uiPollTouch(unsigned long now) {
       gTouchMode = TOUCH_RING;
       uiFbTake(&gDragSnap);
       gDimDragging = true;
+      uiUnconfDrop();  // the finger sets the level now (TIN-1874)
       gDimHavePct = false;
       gSecondTap = false;
       LOG("ring raw %u,%u xy %d,%d full=%d\n", gTouchRawX, gTouchRawY, x, y,

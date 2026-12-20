@@ -641,7 +641,9 @@ inline bool hueJobRunRefresh(const HueJob &job) {
     if (hueGetLightState("grouped_light", job.dimGroupRid, &on, &pct)) {
       out.haveOn = true;
       out.on = on;
-      out.haveBri = true;
+      // A room or zone that is all off reports brightness 0 (the Bridge averages the lights that are
+      // on): not a level. The switch keeps the one it had, which the lights come back at (TIN-1874).
+      out.haveBri = on;
       out.pct = hueJobClampPct(pct);
     }
   } else if (lightsDim) {
@@ -685,7 +687,8 @@ inline bool hueJobRunRefresh(const HueJob &job) {
     if (hueGetLightState(job.rtype, job.rid, &on, &pct)) {
       out.haveOn = true;
       out.on = on;
-      out.haveBri = true;
+      // An off light keeps its brightness; an off group reports 0, which is not a level (above).
+      out.haveBri = on || strcmp(job.rtype, "light") == 0;
       out.pct = hueJobClampPct(pct);
     }
   }
