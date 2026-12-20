@@ -2249,12 +2249,11 @@ inline void uiReadbackNote(const HueJobResult &r, bool haveState, unsigned long 
     gReadbackEarlyOn = haveState && gLightOnKnown && gLightOn;
     gReadbackEarlyPct = haveState && r.haveBri ? uiClampPct(r.pct) : -1;
     LOG("readback early +%lums: %s %d%%\n", now - gReadbackCmdMs, state, gReadbackEarlyPct);
-    gReadback = haveState ? RB_LATE_DUE : RB_NONE;
-    if (haveState) {
-      // The check runs kRefreshAfterCmdMs after the answer, however long the early read took.
-      const unsigned long since = now - gReadbackCmdMs;
-      uiRefreshSoon(since < kRefreshAfterCmdMs ? kRefreshAfterCmdMs - since : 0);
-    }
+    // The check always follows, also after a failed early read: it is what confirms the level then.
+    // It runs kRefreshAfterCmdMs after the answer, however long the early read took.
+    gReadback = RB_LATE_DUE;
+    const unsigned long since = now - gReadbackCmdMs;
+    uiRefreshSoon(since < kRefreshAfterCmdMs ? kRefreshAfterCmdMs - since : 0);
   } else if (gReadback == RB_LATE_SENT) {
     const bool on = haveState && gLightOnKnown && gLightOn;
     const int pct = haveState && r.haveBri ? uiClampPct(r.pct) : -1;

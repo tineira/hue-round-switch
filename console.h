@@ -12,6 +12,7 @@
 #include "channels.h"
 #include "recipes.h"
 #include "hue_job.h"
+#include "unconfirmed.h"
 #include "snapshot.h"
 #include "wifi_net.h"
 
