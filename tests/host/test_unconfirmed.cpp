@@ -60,9 +60,12 @@ static void testTimeline() {
   // The same damping after an answer.
   CHECK(near(unconfDamp(0), 1.0f));
   CHECK(near(unconfDamp(kUnconfSettleMs), 0.0f));
-  // millis() wraps: the timeline is measured as now - since.
-  const unsigned long w = 0xFFFFFF00UL;
+  // millis() wraps: the timeline is measured as now - since. (unsigned long)-200 wraps on a 32-bit
+  // board and on a 64-bit host alike.
+  const unsigned long w = (unsigned long)-200;
+  CHECK(w + 3000 < w);  // the sum really wrapped
   CHECK(near(unconfMotion(w, w + 3000), 1.0f));
+  CHECK(near(unconfMotion(w, w + 100), 0.0f));  // still in the grace time across the wrap
 }
 
 static void testEase() {
@@ -102,10 +105,18 @@ static void testWave() {
       CHECK(b >= top + 1 && b <= bottom - 1);
     }
   }
-  // The surface really moves between frames.
+  // Both surfaces really move between frames, and the back wave is not flat.
   const UnconfWave a = unconfWaveAt(150.0f, 1.0f, 1000);
   const UnconfWave b = unconfWaveAt(150.0f, 1.0f, 1033);
   CHECK(!near(unconfFrontRow(a, 60), unconfFrontRow(b, 60), 0.01f));
+  CHECK(!near(unconfBackRow(a, 60), unconfBackRow(b, 60), 0.01f));
+  float lo = 1e9f, hi = -1e9f;
+  for (int x = 0; x < 240; x++) {
+    const float k = unconfBackRow(a, x);
+    lo = k < lo ? k : lo;
+    hi = k > hi ? k : hi;
+  }
+  CHECK(hi - lo > kUnconfWaveAmpPx * kUnconfBackAmpK);  // close to its full height over 240 px
 }
 
 static void testBreath() {
@@ -155,14 +166,23 @@ static void testMemory() {
   char id[8];
   for (int i = 0; i < kLevelMemSlots; i++) {
     snprintf(id, sizeof(id), "p%d", i);
-    levelMemSlot(id)->bri = i;
+    LevelMem *e = levelMemSlot(id);
+    e->bri = i + 10;
+    e->onKnown = true;
+    e->on = true;
+    e->briKnown = true;
   }
   levelMemSlot("p0");  // touched: no longer the oldest
   levelMemSlot("new");
   CHECK(levelMemFind("p0") != nullptr);
   CHECK(levelMemFind("p1") == nullptr);
   CHECK(levelMemFind("new") != nullptr);
-  CHECK(!levelMemFind("new")->onKnown);  // a reused slot starts empty
+  // A reused slot starts empty: nothing of the evicted page's state survives.
+  CHECK(!levelMemFind("new")->onKnown);
+  CHECK(!levelMemFind("new")->on);
+  CHECK(!levelMemFind("new")->briKnown);
+  CHECK_EQ(levelMemFind("new")->bri, 0);
+  CHECK(!levelMemShowsLit(levelMemFind("new")));
   // Ids are compared within the stored length (16 bytes, as Page::id).
   levelMemClear();
   LevelMem *l = levelMemSlot("0123456789abcdef-long");

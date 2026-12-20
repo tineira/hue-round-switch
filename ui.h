@@ -435,6 +435,9 @@ inline float uiUnconfMotion(unsigned long now) {
 // BLANK during its grace time draws what the face had (no muted water yet, no "Off"); after it,
 // the muted water rises over the ramp.
 inline float uiUnconfBlankK(unsigned long now) {
+  if (uiLightLit()) {
+    return 1.0f;  // lit with no known level (a scene, a tap from an unknown level): any height would be made up
+  }
   const unsigned long t = now - gUnconfSinceMs;
   if (t < kUnconfGraceMs) {
     return 0.0f;
@@ -454,6 +457,13 @@ inline float uiLevelDrawnPct(unsigned long now);
 // applied, so the drawn level is still the old one.
 inline void uiUnconfConfirmFrom(unsigned long now, float fromPct) {
   if (gUnconf == UNCONF_NONE) {
+    return;
+  }
+  if ((now - gUnconfSinceMs) < kUnconfGraceMs) {
+    // A fast answer shows no animation: the confirmed state is drawn as it is.
+    gUnconf = UNCONF_NONE;
+    gSettle = false;
+    gUnconfDrawnMoving = true;  // one frame with the confirmed state
     return;
   }
   gSettleFromPct = fromPct;
@@ -1800,6 +1810,10 @@ inline void uiFillMove(int16_t x, int16_t y) {
     uiFbTake(&gDragSnap);
     gFillDragStartLit = uiLightLit();
     gFillDragStartPct = uiLightLit() ? (gBriKnown ? uiClampPct(gBriPct) : 100) : 0;
+    if (gUnconf != UNCONF_NONE || gSettle) {
+      // Moving or muted water: the fill starts where it is drawn, not where it would settle.
+      gFillDragStartPct = (int)lroundf(uiFillPct(millis()));
+    }
     // The fill starts where it is drawn now (empty when off) and travels to the finger.
     gFillDimDrawn = (float)gFillDragStartPct;
     gFillDimStuck = false;
@@ -1829,10 +1843,22 @@ inline void uiFillMove(int16_t x, int16_t y) {
   }
 }
 
+inline void uiUnconfLoadActive();
+
+// An unknown state on Ready (the first Ready after boot, a wake, a failed command that put back an
+// unknown state) waits for the read instead of drawing "Off" (TIN-1874).
+inline void uiUnconfEnsure() {
+  if (gUi == UI_READY && gUnconf == UNCONF_NONE && !gSettle && !gDimDragging && !gLightOnKnown &&
+      !gTapOnKnown && !gDblOnKnown) {
+    uiUnconfLoadActive();
+  }
+}
+
 inline void uiDrawReadyFace() {
   if (!gDisplayOk || gScreenIdle) {
     return;
   }
+  uiUnconfEnsure();
   if (uiFillFace()) {
     uiFillDraw();
     return;
@@ -2200,7 +2226,6 @@ inline void uiApplyUserResult(const HueJobResult &r) {
   if (r.haveOn && r.kind == HUE_JOB_RECIPE) {
     uiUnconfAfterOn(r.on, r.isScene, drawnBefore);
   }
-  uiRememberActive();
   if (paint && !gScreenIdle) {
     uiSyncFace();
   }
@@ -2219,18 +2244,22 @@ inline void uiApplyUserResult(const HueJobResult &r) {
 // The readback experiment (TIN-1874 decision 5): the early read's answer, and whether the usual
 // read agrees with it. Debug builds log both; the late read corrects the face if they differ.
 inline void uiReadbackNote(const HueJobResult &r, bool haveState, unsigned long now) {
+  const char *state = !haveState ? "no read" : (gLightOnKnown && gLightOn ? "on" : "off");
   if (gReadback == RB_EARLY_SENT) {
     gReadbackEarlyOn = haveState && gLightOnKnown && gLightOn;
-    gReadbackEarlyPct = r.haveBri ? uiClampPct(r.pct) : -1;
-    LOG("readback early +%lums: %s %d%%\n", now - gReadbackCmdMs, gReadbackEarlyOn ? "on" : "off",
-        gReadbackEarlyPct);
-    gReadback = RB_LATE_DUE;
-    uiRefreshSoon(kRefreshAfterCmdMs > kRefreshEarlyMs ? kRefreshAfterCmdMs - kRefreshEarlyMs : 0);
+    gReadbackEarlyPct = haveState && r.haveBri ? uiClampPct(r.pct) : -1;
+    LOG("readback early +%lums: %s %d%%\n", now - gReadbackCmdMs, state, gReadbackEarlyPct);
+    gReadback = haveState ? RB_LATE_DUE : RB_NONE;
+    if (haveState) {
+      // The check runs kRefreshAfterCmdMs after the answer, however long the early read took.
+      const unsigned long since = now - gReadbackCmdMs;
+      uiRefreshSoon(since < kRefreshAfterCmdMs ? kRefreshAfterCmdMs - since : 0);
+    }
   } else if (gReadback == RB_LATE_SENT) {
     const bool on = haveState && gLightOnKnown && gLightOn;
-    const int pct = r.haveBri ? uiClampPct(r.pct) : -1;
-    LOG("readback late +%lums: %s %d%% (%s)\n", now - gReadbackCmdMs, on ? "on" : "off", pct,
-        on == gReadbackEarlyOn && pct == gReadbackEarlyPct ? "same as early" : "DIFFERS from early");
+    const int pct = haveState && r.haveBri ? uiClampPct(r.pct) : -1;
+    LOG("readback late +%lums: %s %d%% (%s)\n", now - gReadbackCmdMs, state, pct,
+        !haveState ? "no read" : (on == gReadbackEarlyOn && pct == gReadbackEarlyPct ? "same as early" : "DIFFERS from early"));
     gReadback = RB_NONE;
   }
 }
@@ -2293,9 +2322,15 @@ inline void uiApplyRefresh(const HueJobResult &r) {
       pagesSetLastSceneRid(r.sceneRid);
     }
   }
-  const bool haveState = r.haveOn || r.haveTapOn || r.haveDblOn;
-  if (haveState) {
-    uiRememberActive();
+  if (r.haveOn && !r.on && !r.haveBri) {
+    // An off room gives no level: the last sent one may no longer be the Bridge's, so the next
+    // dim to it is sent again (hueDimSkipRepeat).
+    gBriLastSent = -1;
+  }
+  // A split page is read only when both lights answered; half an answer confirms nothing.
+  const bool haveState = uiSplitTwoLights() ? (r.haveTapOn && r.haveDblOn) : (r.haveOn || r.haveTapOn || r.haveDblOn);
+  if (haveState && !gDimDragging) {
+    uiRememberActive();  // memory comes only from reads, never from a finger or a command
     // Confirmed once on/off is read and, for a lit dimmable page, its level (TIN-1874).
     if (gUnconf != UNCONF_NONE && gLightOnKnown && (!uiHasDim() || !uiLightLit() || r.haveBri)) {
       uiUnconfConfirmFrom(now, drawnBefore);
@@ -2325,6 +2360,11 @@ inline void uiHueJobPoll() {
 inline void uiUnconfLoadActive() {
   uiUnconfDrop();
   const LevelMem *mem = levelMemFind(pagesActiveId());
+  if (mem && mem->briKnown) {
+    // The level the lights come back at, also for a page remembered off.
+    gBriKnown = true;
+    gBriPct = mem->bri;
+  }
   if (levelMemShowsLit(mem)) {
     gLightOn = mem->onKnown && mem->on;
     gLightOnKnown = mem->onKnown;
@@ -2336,8 +2376,6 @@ inline void uiUnconfLoadActive() {
       gLightOn = (gTapOnKnown && gTapOn) || (gDblOnKnown && gDblOn);
       gLightOnKnown = true;
     }
-    gBriKnown = mem->briKnown;
-    gBriPct = mem->bri;
     uiUnconfBegin(UNCONF_LEVEL);
   } else {
     uiUnconfBegin(UNCONF_BLANK);
@@ -2491,9 +2529,6 @@ inline void uiTickMain(unsigned long now) {
     }
     if (gUi == UI_READY) {
       gNeedHueState = true;
-      if (!gLightOnKnown && !gTapOnKnown && !gDblOnKnown && gUnconf == UNCONF_NONE) {
-        uiUnconfLoadActive();  // first Ready since boot: wait honestly, never "Off" (TIN-1874)
-      }
     }
     uiPaint();
     return;
@@ -2536,10 +2571,13 @@ inline void uiTickMain(unsigned long now) {
 
 // Frames for an unconfirmed level and its settle (TIN-1874), at most every kUnconfFrameMs, only
 // while something moves; one more still frame when the motion ends.
-inline void uiUnconfTick(unsigned long now) {
+inline void uiUnconfTick(unsigned long) {
   if (gUnconf == UNCONF_NONE && !gSettle && !gUnconfDrawnMoving) {
     return;
   }
+  // Sampled here, not the loop's time: a result handled earlier in this pass may have started a
+  // settle after the loop read the clock, and now - gSettleMs would wrap.
+  const unsigned long now = millis();
   if (gScreenIdle || gUi != UI_READY || gUiPainted != UI_READY || gDimDragging) {
     return;
   }
