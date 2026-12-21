@@ -176,6 +176,7 @@ inline void battEmptyHalt(bool show) {
   // The loop's locks (power.h): full speed for the screen and the ADC, and no automatic light
   // sleep; this loop sleeps by hand below. Held until the restart.
   powerCpuFull();
+  powerWifiPsNone();  // no MAX_MODEM left for a request to lift (wifi_listen.h)
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   gBattTimerWakes = 0;

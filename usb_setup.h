@@ -2,6 +2,7 @@
 
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <mbedtls/platform_util.h>
 #include <string.h>
 #include "console.h"
 #include "hue_job.h"
@@ -277,7 +278,7 @@ inline void improvOnWifi(const uint8_t *p, uint8_t inner) {
   gWifiStaForgotten = false;
   // Stored (primary, new u id) only once the join works: a failed join stores nothing.
   wifiNetImprovBegin(ssid, pass);
-  wifiStaBegin(ssid, pass);  // wifi_listen.h
+  wifiStaBegin(ssid, pass, 0, nullptr, true);  // wifi_listen.h
   mbedtls_platform_zeroize(pass, sizeof(pass));
   gImprovConnecting = true;
   gImprovConnectAt = millis();
@@ -398,6 +399,7 @@ inline bool wifiForgetSta() {
   WiFi.scanDelete();
   WiFi.mode(WIFI_STA);
   powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
+  wifiListenReset();  // wifi_listen.h
   esp_wifi_disconnect();
   wifi_config_t conf;
   memset(&conf, 0, sizeof(conf));

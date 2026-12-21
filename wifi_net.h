@@ -41,6 +41,9 @@
 #include "wifi_list.h"
 #include "wifi_seal.h"
 
+// wifi_listen.h alternates the listen interval in blocks at least as long as a join round.
+static_assert(kWifiListenBlock >= kWifiMaxCreds, "a listen-interval block must cover a whole join plan");
+
 inline SemaphoreHandle_t gWifiMx = nullptr;
 inline WifiList gWifiList;                 // gWifiMx
 inline WifiList gWifiScratch;              // gWifiMx: the next list while a change is planned

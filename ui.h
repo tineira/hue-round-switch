@@ -1960,7 +1960,8 @@ inline void uiDrawReadyFace() {
     uiBattDbgText2(buf, sizeof(buf));
     if (buf[0]) {
       // Kept inside the button disc, where the row is narrow: cut with an ellipsis (whole on Fill).
-      displayTextEllipsis(buf, kBattDbgY2, kFontSceneClassic, uiSceneCol(t), uiDiscChord(kBattDbgY2, kBtnRadius) - 8, 4);
+      displayTextEllipsis(buf, kBattDbgY2, kFontSceneClassic, uiSceneCol(t),
+                          uiDiscChord(kBattDbgY2 - 4, kBtnRadius - 4) - 8, 4);
     }
   }
 #endif

@@ -58,14 +58,16 @@ inline const char *powerPsName(wifi_ps_type_t ps) {
 // Every Wi-Fi power-save change goes through here. force: ask the driver even if it is the value
 // last set (after WiFi.mode(), which applies the stored value at STA start).
 inline void powerWifiPsSet(wifi_ps_type_t ps, bool force) {
-  // A request lifted MAX_MODEM since the last pass (wifi_listen.h): set the choice again.
-  if (gWifiPsLifted.exchange(false)) {
+  std::lock_guard<std::mutex> lock(gWifiPsMux);  // ordered with the requests (wifi_listen.h)
+  // A request lifted MAX_MODEM since the last pass: set the choice again.
+  if (gWifiPsLifted) {
+    gWifiPsLifted = false;
     force = true;
   }
+  ps = wifiPsAfterIo(ps, millis());
   if (!force && gPowerPsKnown && ps == gPowerPs) {
     return;
   }
-  gWifiPsMax = false;  // before the change: a request from now on lifts only a MAX set below
   // Before STA start this only stores the value; STA start applies it (core STA.cpp:122).
   const bool ok = WiFi.setSleep(ps);
   gPowerPs = ps;

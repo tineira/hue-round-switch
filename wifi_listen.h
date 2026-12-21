@@ -16,17 +16,19 @@
 // TLS exchange does not wait up to N beacons per round trip: at the N-beacon pace a Hue snapshot
 // kept the Hue task reading past the task watchdog (TIN-1798 bench, 2026-12-19). The loop sees that
 // work only on its next pass, so each request also lifts MAX_MODEM itself (wifiPsForIo, from
-// YieldTlsClient::arm in tls_yield.h); the loop then sets its own choice again.
+// YieldTlsClient::arm in tls_yield.h), and for kWifiIoHoldMs after a request starts the loop does
+// not set MAX_MODEM; by then it sees the work as busy. One lock orders the two.
 //
 // An access point may refuse a listen interval it finds too large (hostapd's max_listen_interval).
-// While joins fail, every second attempt from the third on asks for the driver's default instead
-// (wifiListenAsk); an association made that way keeps MIN_MODEM when dark, as in 0.14.0. A join
-// that works resets the count.
+// While joins fail, the join cycle's attempts alternate in blocks of kWifiListenBlock between 10 and
+// the driver's default; Improv's attempts (one network) alternate one by one (wifiListenAsk). An
+// association made with the default keeps MIN_MODEM when dark, as in 0.14.0. A join that works
+// resets the counts.
 
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <mbedtls/platform_util.h>
-#include <atomic>
+#include <mutex>
 #include "log.h"
 
 #ifndef WIFI_LISTEN_INTERVAL
@@ -40,8 +42,12 @@
 // (wifiListenOnUp): what this switch asked for, which the access point accepted by associating.
 // 0: the driver's default. -1: not up yet. Loop task.
 inline int gWifiListenUp = -1;
-// Joins since the last Wi-Fi up edge (wifiStaBegin; loop task: the join cycle and Improv).
-inline uint8_t gWifiListenJoins = 0;
+// Joins since the last Wi-Fi up edge (wifiStaBegin; loop task): the join cycle's, and Improv's.
+inline uint32_t gWifiListenJoins = 0;
+inline uint32_t gWifiListenImprov = 0;
+// A block is at least as long as the join cycle's plan (kWifiMaxCreds, 7; static_assert in
+// wifi_net.h), so every candidate is tried both ways within two blocks, whatever the plan's size.
+static const uint32_t kWifiListenBlock = 8;
 
 // The power save while the screen is dark on battery. busy: a console call or Hue work is in
 // flight or queued.
@@ -54,32 +60,53 @@ inline wifi_ps_type_t wifiDarkPs(bool busy) {
 #endif
 }
 
-// MAX_MODEM is set now (power.h's powerWifiPsSet keeps it); a request lifted it (wifiPsForIo).
-inline std::atomic<bool> gWifiPsMax{false};
-inline std::atomic<bool> gWifiPsLifted{false};
+// The power save and the requests, ordered by gWifiPsMux (power.h's powerWifiPsSet on the loop,
+// wifiPsForIo on the Hue, console and OTA tasks). Under the lock: MAX_MODEM is set now; a request
+// lifted it (the loop sets its choice again); when the last request started.
+inline std::mutex gWifiPsMux;
+inline bool gWifiPsMax = false;
+inline bool gWifiPsLifted = false;
+inline bool gWifiIoSeen = false;
+inline uint32_t gWifiIoAtMs = 0;
+static const uint32_t kWifiIoHoldMs = 3000;
 
-// Any task, before a network request: under MAX_MODEM, lift the radio to MIN_MODEM now. The loop
-// applies its own choice again on its next pass (powerWifiPsSet sees gWifiPsLifted).
+// Any task, before a network request: under MAX_MODEM, lift the radio to MIN_MODEM now.
 inline void wifiPsForIo() {
-  if (gWifiPsMax.exchange(false)) {
+  std::lock_guard<std::mutex> lock(gWifiPsMux);
+  gWifiIoSeen = true;
+  gWifiIoAtMs = millis();
+  if (gWifiPsMax) {
     esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    gWifiPsMax = false;
     gWifiPsLifted = true;
   }
 }
 
-// The interval the next join asks for: WIFI_LISTEN_INTERVAL, or 0 (the driver's default) on every
-// second attempt from the third on while joins fail.
-inline uint8_t wifiListenAsk() {
-  const uint8_t k = gWifiListenJoins;
-  if (gWifiListenJoins < 255) {
-    gWifiListenJoins++;
+// Under gWifiPsMux: no MAX_MODEM within kWifiIoHoldMs of a request's start.
+inline wifi_ps_type_t wifiPsAfterIo(wifi_ps_type_t ps, uint32_t nowMs) {
+  if (ps == WIFI_PS_MAX_MODEM && gWifiIoSeen && (nowMs - gWifiIoAtMs) < kWifiIoHoldMs) {
+    return WIFI_PS_MIN_MODEM;
   }
-  return (k >= 2 && (k % 2) == 0) ? 0 : WIFI_LISTEN_INTERVAL;
+  return ps;
+}
+
+// The interval the next join asks for: WIFI_LISTEN_INTERVAL, or 0 (the driver's default) in every
+// second block of the join cycle's attempts, and on every second Improv attempt.
+inline uint8_t wifiListenAsk(bool improv) {
+  const uint32_t k = improv ? gWifiListenImprov++ : gWifiListenJoins++;
+  const uint32_t step = improv ? k : k / kWifiListenBlock;
+  return (step % 2) ? 0 : WIFI_LISTEN_INTERVAL;
+}
+
+// Loop task: Setup forgot the networks; the next joins start with 10 again.
+inline void wifiListenReset() {
+  gWifiListenJoins = 0;
+  gWifiListenImprov = 0;
 }
 
 // Loop task, at each Wi-Fi up edge.
 inline void wifiListenOnUp() {
-  gWifiListenJoins = 0;
+  wifiListenReset();
   wifi_config_t conf;
   gWifiListenUp = esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK ? conf.sta.listen_interval : -1;
   mbedtls_platform_zeroize(&conf, sizeof(conf));  // it held the password
@@ -88,7 +115,9 @@ inline void wifiListenOnUp() {
 
 // Every join of the firmware (the join cycle and Improv) goes through here. Auto-reconnect is off
 // (wifi_net.h), so no other join starts.
-inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0, const uint8_t *bssid = nullptr) {
+// improv: an Improv join (Setup over USB), not the join cycle's.
+inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0, const uint8_t *bssid = nullptr,
+                         bool improv = false) {
 #if WIFI_LISTEN_INTERVAL
   // The core's WiFi.begin() returns the station's last status, which can still say a past join
   // failed: use its two steps and their results. connect = false: the core sets the config without
@@ -97,7 +126,7 @@ inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0
     LOG("wifi: join not started\n");  // the core logged why; the join cycle times out and tries again
     return;
   }
-  const uint8_t ask = wifiListenAsk();
+  const uint8_t ask = wifiListenAsk(improv);
   esp_err_t err = ESP_OK;
   if (ask) {
     wifi_config_t conf;
@@ -112,12 +141,16 @@ inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0
     }
   }
   // The beacon timeout: 6 s (the driver's default), plus the interval when it is set.
-  esp_wifi_set_inactive_time(WIFI_IF_STA, (ask && err == ESP_OK) ? 6 + ask : 6);
+  err = esp_wifi_set_inactive_time(WIFI_IF_STA, (ask && err == ESP_OK) ? 6 + ask : 6);
+  if (err != ESP_OK) {
+    LOG("wifi: beacon timeout not set (%s)\n", esp_err_to_name(err));
+  }
   err = esp_wifi_connect();
   if (err != ESP_OK) {
     LOG("wifi: connect failed (%s)\n", esp_err_to_name(err));  // the join cycle times out and tries again
   }
 #else
+  (void)improv;
   WiFi.begin(ssid, pass, channel, bssid);
 #endif
 }
