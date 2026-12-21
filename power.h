@@ -58,13 +58,19 @@ inline const char *powerPsName(wifi_ps_type_t ps) {
 // Every Wi-Fi power-save change goes through here. force: ask the driver even if it is the value
 // last set (after WiFi.mode(), which applies the stored value at STA start).
 inline void powerWifiPsSet(wifi_ps_type_t ps, bool force) {
+  // A request lifted MAX_MODEM since the last pass (wifi_listen.h): set the choice again.
+  if (gWifiPsLifted.exchange(false)) {
+    force = true;
+  }
   if (!force && gPowerPsKnown && ps == gPowerPs) {
     return;
   }
+  gWifiPsMax = false;  // before the change: a request from now on lifts only a MAX set below
   // Before STA start this only stores the value; STA start applies it (core STA.cpp:122).
   const bool ok = WiFi.setSleep(ps);
   gPowerPs = ps;
   gPowerPsKnown = ok;
+  gWifiPsMax = ok && ps == WIFI_PS_MAX_MODEM;
   LOG("power: wifi power save %s%s\n", powerPsName(ps), ok ? "" : " (FAILED)");
 }
 
@@ -331,7 +337,7 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, in
       gPowerDbgSleepPct, gPowerDbgWifiDrops, onBattMin, gPowerBattMv, battMv, gPowerBattPct, battPct, estMa);
   // Its own line: the one above is close to logPrintf's 256 bytes (TIN-1798).
   LOG("power: battery run %d min, %d wifi and %d timer wakes/min; listen interval %d\n", gPowerDbgRunMin,
-      gPowerDbgWifiPerMin, gPowerDbgTimerPerMin, gWifiListenReadback);
+      gPowerDbgWifiPerMin, gPowerDbgTimerPerMin, gWifiListenUp);
   gPowerWindowMs = now;
 }
 #endif

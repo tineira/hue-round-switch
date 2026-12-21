@@ -172,9 +172,7 @@ static void wifiTick(unsigned long now) {
       gWifiEverUp = true;
       LOG("IP: %s\n", WiFi.localIP().toString().c_str());
       LOG("mac %s\n", deviceMacHex().c_str());
-#if SERIAL_DEBUG
-      wifiListenRead();  // debug readout: the listen interval the access point took (TIN-1798)
-#endif
+      wifiListenOnUp();  // the listen interval of this association decides the dark power save (TIN-1798)
       digitalWrite(LED_BUILTIN, HIGH);
       gHueWifiEpoch++;
       hueJobNotify();

@@ -112,8 +112,8 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 //   boot, % of the time since the switch went on battery spent in light sleep (power.h), and
 //   minutes since boot (a restart shows as a u lower than the time on the wall).
 //   TIN-1798: a second row above it, "b540 f71 t234 l10": the last battery run's minutes (from the
-//   unplug, power.h), its Wi-Fi and timer light-sleep wakes per minute, and the listen interval the
-//   access point took (wifi_listen.h). A part not known yet is left out. Kept once back on USB.
+//   unplug, power.h), its Wi-Fi and timer light-sleep wakes per minute, and the listen interval of
+//   the current association (wifi_listen.h; 0: the driver's default). A part not known yet is left out. Kept once back on USB.
 // - BATT_DBG_MV=1 (TIN-1771 calibration): "1995mV 4.02V 80% w0" (smoothed pin mV, the cell voltage
 //   from kBattPinPerCell, the level before hysteresis, Wi-Fi drops); "no batt" below kBattNoneMv.
 static const int16_t kBattDbgY = 50;
@@ -126,9 +126,12 @@ inline void uiBattDbgText(char *buf, size_t n) {
   snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
 }
 inline void uiBattDbgText2(char *buf, size_t n) {
+  if (!n) {
+    return;
+  }
   buf[0] = 0;
   int len = 0;
-  const int parts[4] = {gPowerDbgRunMin, gPowerDbgWifiPerMin, gPowerDbgTimerPerMin, gWifiListenReadback};
+  const int parts[4] = {gPowerDbgRunMin, gPowerDbgWifiPerMin, gPowerDbgTimerPerMin, gWifiListenUp};
   const char tags[4] = {'b', 'f', 't', 'l'};
   for (int i = 0; i < 4; i++) {
     if (parts[i] < 0 || len < 0 || (size_t)len >= n) {
@@ -1956,7 +1959,8 @@ inline void uiDrawReadyFace() {
     displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
     uiBattDbgText2(buf, sizeof(buf));
     if (buf[0]) {
-      displayTextCenter(buf, kBattDbgY2, kFontSceneClassic, uiSceneCol(t));
+      // Kept inside the button disc, where the row is narrow: cut with an ellipsis (whole on Fill).
+      displayTextEllipsis(buf, kBattDbgY2, kFontSceneClassic, uiSceneCol(t), uiDiscChord(kBattDbgY2, kBtnRadius) - 8, 4);
     }
   }
 #endif

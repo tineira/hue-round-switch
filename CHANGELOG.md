@@ -6,7 +6,7 @@ Start a bullet with `Important: ` when the person must know or do something befo
 
 ### 0.16.0 — 2026-12-21
 
-- The Round lasts longer on battery. While the screen is dark, it listens to your Wi-Fi less often and sleeps in between, and it still stays on your network. When you touch it, it wakes at full speed, so taps, dimming and swipes respond as before.
+- The Round lasts longer on battery: while the screen is dark, it listens to your Wi-Fi less often. Touch the screen to wake it. Taps, dimming and swipes respond as before.
 
 ### 0.15.0 — 2026-12-20
 
