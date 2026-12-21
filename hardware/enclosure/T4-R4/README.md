@@ -2,11 +2,11 @@
 
 **Mechanically validated on two assembled switches.** Both units worked with the white PLA body and recessed cover. The display fit, USB-C access, antenna route, inserts and cover worked together.
 
-**Known finish issue.** Some loose filament strands remained on supported undersides after support removal. They did not affect operation. [R4.1 is an unvalidated slicer proposal](https://github.com/tineira/hue-round-switch/issues/43). All files here are R4.
+**For new prints, use the [validated R4.1 profile](../T4-R4.1/).** It uses the same parts, fasteners and assembly instructions. The original R4 print left some loose strands under supported surfaces. They did not affect operation.
 
 ![White enclosure with round glass and rear USB-C opening](Assembled.png)
 
-## Choose your files
+## Original R4 print files
 
 - **For most printers**, start with the [OrcaSlicer project](T4R4USB.3mf). Select your printer and filament, check the support preview and slice both parts.
 - **For other slicers**, download the [body](T4-Body.stl) and [cover](T4-Cover.stl). Both use millimeters and sit in print orientation. The STL files omit support blockers and slicer settings.

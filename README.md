@@ -8,8 +8,9 @@ The contract this firmware implements lives in the console repo: `hue-switch-con
 
 ## Tabletop enclosure
 
-The [T4 R4 enclosure](hardware/enclosure/T4-R4/) was validated on two assembled switches.
-The package includes printable parts, an OrcaSlicer project, a 3D viewer and assembly instructions.
+Use the [T4 R4.1 enclosure](hardware/enclosure/T4-R4.1/) for new prints.
+The validated OrcaSlicer profile uses the original R4 parts with revised support settings.
+The guide links to the STL files, printer-specific G-code, 3D viewer and assembly instructions.
 
 ## Setup
 
