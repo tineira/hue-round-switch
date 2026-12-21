@@ -42,6 +42,8 @@
 // (wifiListenOnUp): what this switch asked for, which the access point accepted by associating.
 // 0: the driver's default. -1: not up yet. Loop task.
 inline int gWifiListenUp = -1;
+// The last join set the longer beacon timeout (wifiStaBegin); MAX_MODEM needs it. Loop task.
+inline bool gWifiListenTimeoutSet = false;
 // Joins since the last Wi-Fi up edge (wifiStaBegin; loop task): the join cycle's, and Improv's.
 inline uint32_t gWifiListenJoins = 0;
 inline uint32_t gWifiListenImprov = 0;
@@ -53,7 +55,8 @@ static const uint32_t kWifiListenBlock = 8;
 // flight or queued.
 inline wifi_ps_type_t wifiDarkPs(bool busy) {
 #if WIFI_LISTEN_INTERVAL
-  return (busy || gWifiListenUp != WIFI_LISTEN_INTERVAL) ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM;
+  return (busy || gWifiListenUp != WIFI_LISTEN_INTERVAL || !gWifiListenTimeoutSet) ? WIFI_PS_MIN_MODEM
+                                                                                     : WIFI_PS_MAX_MODEM;
 #else
   (void)busy;
   return WIFI_PS_MIN_MODEM;
@@ -141,7 +144,9 @@ inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0
     }
   }
   // The beacon timeout: 6 s (the driver's default), plus the interval when it is set.
-  err = esp_wifi_set_inactive_time(WIFI_IF_STA, (ask && err == ESP_OK) ? 6 + ask : 6);
+  const bool longer = ask && err == ESP_OK;
+  err = esp_wifi_set_inactive_time(WIFI_IF_STA, longer ? 6 + ask : 6);
+  gWifiListenTimeoutSet = longer && err == ESP_OK;
   if (err != ESP_OK) {
     LOG("wifi: beacon timeout not set (%s)\n", esp_err_to_name(err));
   }

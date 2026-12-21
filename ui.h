@@ -113,7 +113,8 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 //   minutes since boot (a restart shows as a u lower than the time on the wall).
 //   TIN-1798: a second row above it, "b540 f71 t234 l10": the last battery run's minutes (from the
 //   unplug, power.h), its Wi-Fi and timer light-sleep wakes per minute, and the listen interval of
-//   the current association (wifi_listen.h; 0: the driver's default). A part not known yet is left out. Kept once back on USB.
+//   the current association (wifi_listen.h; 0: the driver's default). A part not known yet is left out. Kept once
+//   back on USB. Fill only (the Classic button disc is too narrow there).
 // - BATT_DBG_MV=1 (TIN-1771 calibration): "1995mV 4.02V 80% w0" (smoothed pin mV, the cell voltage
 //   from kBattPinPerCell, the level before hysteresis, Wi-Fi drops); "no batt" below kBattNoneMv.
 static const int16_t kBattDbgY = 50;
@@ -1957,12 +1958,7 @@ inline void uiDrawReadyFace() {
     char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
-    uiBattDbgText2(buf, sizeof(buf));
-    if (buf[0]) {
-      // Kept inside the button disc, where the row is narrow: cut with an ellipsis (whole on Fill).
-      displayTextEllipsis(buf, kBattDbgY2, kFontSceneClassic, uiSceneCol(t),
-                          uiDiscChord(kBattDbgY2 - 4, kBtnRadius - 4) - 8, 4);
-    }
+    // Row 2 (TIN-1798) only on Fill: above row 1 the Classic button disc is too narrow for it.
   }
 #endif
 

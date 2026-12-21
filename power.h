@@ -58,22 +58,25 @@ inline const char *powerPsName(wifi_ps_type_t ps) {
 // Every Wi-Fi power-save change goes through here. force: ask the driver even if it is the value
 // last set (after WiFi.mode(), which applies the stored value at STA start).
 inline void powerWifiPsSet(wifi_ps_type_t ps, bool force) {
-  std::lock_guard<std::mutex> lock(gWifiPsMux);  // ordered with the requests (wifi_listen.h)
-  // A request lifted MAX_MODEM since the last pass: set the choice again.
-  if (gWifiPsLifted) {
-    gWifiPsLifted = false;
-    force = true;
+  bool ok;
+  {
+    std::lock_guard<std::mutex> lock(gWifiPsMux);  // ordered with the requests (wifi_listen.h)
+    // A request lifted MAX_MODEM since the last pass: set the choice again.
+    if (gWifiPsLifted) {
+      gWifiPsLifted = false;
+      force = true;
+    }
+    ps = wifiPsAfterIo(ps, millis());
+    if (!force && gPowerPsKnown && ps == gPowerPs) {
+      return;
+    }
+    // Before STA start this only stores the value; STA start applies it (core STA.cpp:122).
+    ok = WiFi.setSleep(ps);
+    gPowerPs = ps;
+    gPowerPsKnown = ok;
+    gWifiPsMax = ok && ps == WIFI_PS_MAX_MODEM;
   }
-  ps = wifiPsAfterIo(ps, millis());
-  if (!force && gPowerPsKnown && ps == gPowerPs) {
-    return;
-  }
-  // Before STA start this only stores the value; STA start applies it (core STA.cpp:122).
-  const bool ok = WiFi.setSleep(ps);
-  gPowerPs = ps;
-  gPowerPsKnown = ok;
-  gWifiPsMax = ok && ps == WIFI_PS_MAX_MODEM;
-  LOG("power: wifi power save %s%s\n", powerPsName(ps), ok ? "" : " (FAILED)");
+  LOG("power: wifi power save %s%s\n", powerPsName(ps), ok ? "" : " (FAILED)");  // after the lock
 }
 
 // Setup, Improv and the driver restart: full radio now; the loop lowers it when allowed.
