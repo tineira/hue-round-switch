@@ -244,8 +244,17 @@ static void testPmSleepPct() {
   CHECK_EQ(powerPmSleepPct(week / 2, week), 50);
 }
 
+static void testPerMin() {
+  CHECK(powerPerMin(10, 59999) == -1);   // under a minute: not known yet
+  CHECK(powerPerMin(71, 60000) == 71);
+  CHECK(powerPerMin(8369, 118UL * 60000UL) == 70);  // the 118 min bench run, rounded down
+  CHECK(powerPerMin(0, 600000) == 0);
+  CHECK(powerPerMin(4000000000UL, 4000000000UL) == 60000);  // no overflow on long runs
+}
+
 int main() {
   testPmPlan();
+  testPerMin();
   testPmSleepPct();
   testIdle();
   testUsbAndNoBattery();

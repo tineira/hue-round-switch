@@ -11,9 +11,11 @@
 //   kPowerPmMaxMhz, min kPowerPmMinMhz, light sleep on. The IDF light-sleeps by itself whenever
 //   every task is blocked and no lock is held. The loop's locks follow powerPmPlan(); the Hue
 //   worker, the console job and the battery reading hold their own (PM_HOLD()).
-// - Wi-Fi power save: NONE by default and while joining, scanning, Improv or an update; MIN_MODEM
-//   on battery while the screen is dark and the network is up. The setup and driver restart paths
-//   set NONE through powerWifiPsNone(); the loop moves to MIN_MODEM when the policy allows it.
+// - Wi-Fi power save: NONE by default and while joining, scanning, Improv or an update; on battery
+//   while the screen is dark and the network is up, MAX_MODEM with the listen interval, or
+//   MIN_MODEM while a console call or Hue work is in flight (wifi_listen.h, TIN-1798). The setup
+//   and driver restart paths set NONE through powerWifiPsNone(); the loop lowers it when the
+//   policy allows it.
 // - Clocks: the IDF holds full speed on a core while any task runs there (its own "rtos" lock,
 //   pm_impl.c); the CPU drops to kPowerPmMinMhz only while both cores idle, and below 80 MHz the
 //   APB clock drops with it. So a peripheral that keeps working while its task waits needs a lock:
@@ -39,6 +41,7 @@
 #include "pm_lock.h"
 #include "power_policy.h"
 #include "touch.h"
+#include "wifi_listen.h"
 
 // The touch INT's interrupt is this file's (powerPmBegin). perf.h's edge hook (perfBegin(), from
 // touchBegin()) no longer attaches one.
@@ -47,6 +50,10 @@ inline wifi_ps_type_t gPowerPs = WIFI_PS_NONE;  // what this firmware last asked
 inline bool gPowerPsKnown = false;
 inline PowerUsbSeen gPowerUsb = {false, 0};
 inline PowerOut gPowerLast = {false, false, false, POWER_WAIT_NONE};
+
+inline const char *powerPsName(wifi_ps_type_t ps) {
+  return ps == WIFI_PS_NONE ? "off" : (ps == WIFI_PS_MAX_MODEM ? "max modem" : "min modem");
+}
 
 // Every Wi-Fi power-save change goes through here. force: ask the driver even if it is the value
 // last set (after WiFi.mode(), which applies the stored value at STA start).
@@ -58,7 +65,7 @@ inline void powerWifiPsSet(wifi_ps_type_t ps, bool force) {
   const bool ok = WiFi.setSleep(ps);
   gPowerPs = ps;
   gPowerPsKnown = ok;
-  LOG("power: wifi power save %s%s\n", ps == WIFI_PS_NONE ? "off" : "min modem", ok ? "" : " (FAILED)");
+  LOG("power: wifi power save %s%s\n", powerPsName(ps), ok ? "" : " (FAILED)");
 }
 
 // Setup, Improv and the driver restart: full radio now; the loop lowers it when allowed.
@@ -264,6 +271,8 @@ inline uint64_t gPmDbgBattStartUs = 0;
 inline uint64_t gPmDbgBattSleptAtStart = 0;
 inline uint64_t gPmDbgMinSleptAtStart = 0;
 inline uint32_t gPmDbgMin[5] = {0, 0, 0, 0, 0};  // sleeps, timer, gpio, wifi, other at the minute's start
+inline uint32_t gPmDbgBattWifiAtStart = 0;  // Wi-Fi and timer wakes when the battery run started
+inline uint32_t gPmDbgBattTimerAtStart = 0;
 
 inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, int battMv) {
   const uint64_t nowUs = esp_timer_get_time();
@@ -279,9 +288,17 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, in
       gPowerBattMv = battMv;
       gPmDbgBattStartUs = nowUs;
       gPmDbgBattSleptAtStart = slept;
+      gPmDbgBattWifiAtStart = cur[3];
+      gPmDbgBattTimerAtStart = cur[1];
     }
     const int pct = powerPmSleepPct(slept - gPmDbgBattSleptAtStart, nowUs - gPmDbgBattStartUs);
     gPowerDbgSleepPct = pct < 0 ? 0 : pct;
+    // TIN-1798: the run's length and its Wi-Fi and timer wakes per minute. They stay as they are
+    // once the switch is back on USB, until the next run starts.
+    const unsigned long runMs = now - gPowerBattMs;
+    gPowerDbgRunMin = static_cast<int>(runMs / 60000UL);
+    gPowerDbgWifiPerMin = powerPerMin(cur[3] - gPmDbgBattWifiAtStart, runMs);
+    gPowerDbgTimerPerMin = powerPerMin(cur[1] - gPmDbgBattTimerAtStart, runMs);
   } else {
     gPowerBattRun = false;
   }
@@ -307,11 +324,14 @@ inline void powerPmDbgTick(unsigned long now, const PowerOut &o, int battPct, in
   LOG("power: %s, pm %s, wifi ps %s, loop cpu lock %s, asleep %d%% this minute (%lu sleeps, avg %lu ms; wakes: "
       "%lu timer, %lu touch, %lu wifi, %lu other), %d%% since on battery; wifi drops %d; on battery %lu min, "
       "%d -> %d mV, %d -> %d%%, est %d mA\n",
-      o.onBattery ? "battery" : "usb", gPmReady ? "on" : "OFF", gPowerPs == WIFI_PS_NONE ? "off" : "min modem",
+      o.onBattery ? "battery" : "usb", gPmReady ? "on" : "OFF", powerPsName(gPowerPs),
       gPmLoopCpuHeld ? "held" : "free", minPct, static_cast<unsigned long>(d[0]),
       static_cast<unsigned long>(d[0] ? minSlept / 1000ULL / d[0] : 0), static_cast<unsigned long>(d[1]),
       static_cast<unsigned long>(d[2]), static_cast<unsigned long>(d[3]), static_cast<unsigned long>(d[4]),
       gPowerDbgSleepPct, gPowerDbgWifiDrops, onBattMin, gPowerBattMv, battMv, gPowerBattPct, battPct, estMa);
+  // Its own line: the one above is close to logPrintf's 256 bytes (TIN-1798).
+  LOG("power: battery run %d min, %d wifi and %d timer wakes/min; listen interval %d\n", gPowerDbgRunMin,
+      gPowerDbgWifiPerMin, gPowerDbgTimerPerMin, gWifiListenReadback);
   gPowerWindowMs = now;
 }
 #endif
@@ -324,7 +344,7 @@ inline PowerOut powerTick(const PowerIn &in, unsigned long now, int battPct, int
     LOG("power: %s\n", o.onBattery ? "on battery: power saving on" : "on USB or no battery: power saving off");
   }
   gPowerLast = o;
-  powerWifiPsSet(o.modemSleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE, false);
+  powerWifiPsSet(o.modemSleep ? wifiDarkPs(in.consoleBusy || in.hueBusy) : WIFI_PS_NONE, false);
   const PowerPmPlan p = powerPmPlan(o);
   powerPmCpu(p.cpuMax);
   powerPmAwake(p.awake);

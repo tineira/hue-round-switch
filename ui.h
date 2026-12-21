@@ -13,6 +13,7 @@
 #include "recipes.h"
 #include "text_style.h"
 #include "touch.h"
+#include "wifi_listen.h"
 
 // English copy. Ready does not teach gestures.
 
@@ -110,22 +111,48 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 // - Default (TIN-1774, TIN-1797): "87% w0 s93 u121": level before hysteresis, Wi-Fi drops since
 //   boot, % of the time since the switch went on battery spent in light sleep (power.h), and
 //   minutes since boot (a restart shows as a u lower than the time on the wall).
+//   TIN-1798: a second row above it, "b540 f71 t234 l10": the last battery run's minutes (from the
+//   unplug, power.h), its Wi-Fi and timer light-sleep wakes per minute, and the listen interval the
+//   access point took (wifi_listen.h). A part not known yet is left out. Kept once back on USB.
 // - BATT_DBG_MV=1 (TIN-1771 calibration): "1995mV 4.02V 80% w0" (smoothed pin mV, the cell voltage
 //   from kBattPinPerCell, the level before hysteresis, Wi-Fi drops); "no batt" below kBattNoneMv.
 static const int16_t kBattDbgY = 50;
+static const int16_t kBattDbgY2 = 36;
 #ifndef BATT_DBG_MV
 #define BATT_DBG_MV 0
 #endif
 #if !BATT_DBG_MV
+inline void uiBattDbgText(char *buf, size_t n) {
+  snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
+}
+inline void uiBattDbgText2(char *buf, size_t n) {
+  buf[0] = 0;
+  int len = 0;
+  const int parts[4] = {gPowerDbgRunMin, gPowerDbgWifiPerMin, gPowerDbgTimerPerMin, gWifiListenReadback};
+  const char tags[4] = {'b', 'f', 't', 'l'};
+  for (int i = 0; i < 4; i++) {
+    if (parts[i] < 0 || len < 0 || (size_t)len >= n) {
+      continue;
+    }
+    len += snprintf(buf + len, n - len, "%s%c%d", len ? " " : "", tags[i], parts[i]);
+  }
+}
+// Both rows, hashed (FNV-1a): they repaint whenever any part changes.
 inline int uiBattDbgKey() {
   if (gBattDbgMv < 0) {
     return -1;
   }
-  const int up = (int)(millis() / 60000UL);
-  return (((gBattDbgPct + 1) * 64 + (gPowerDbgWifiDrops & 63)) * 128 + gPowerDbgSleepPct) * 1024 + (up & 1023);
-}
-inline void uiBattDbgText(char *buf, size_t n) {
-  snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
+  char rows[2][32];
+  uiBattDbgText(rows[0], sizeof(rows[0]));
+  uiBattDbgText2(rows[1], sizeof(rows[1]));
+  uint32_t h = 2166136261u;
+  for (int r = 0; r < 2; r++) {
+    for (const char *c = rows[r]; *c; c++) {
+      h = (h ^ (uint8_t)*c) * 16777619u;
+    }
+    h = (h ^ 0x0Au) * 16777619u;  // the row break
+  }
+  return (int)(h & 0x7fffffffu);
 }
 #else
 inline int uiBattDbgKey() {
@@ -138,6 +165,11 @@ inline void uiBattDbgText(char *buf, size_t n) {
     const int cell = (int)(battCellMv((float)gBattDbgMv) + 5.0f) / 10;  // centivolts
     snprintf(buf, n, "%dmV %d.%02dV %d%% w%d", gBattDbgMv, cell / 100, cell % 100, gBattDbgPct,
              gPowerDbgWifiDrops);
+  }
+}
+inline void uiBattDbgText2(char *buf, size_t n) {
+  if (n) {
+    buf[0] = 0;
   }
 }
 #endif
@@ -1399,7 +1431,9 @@ static const UiFillElem kFillElemDots = {
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
 static const UiFillElem kFillElemBatt = {kBattSignY - kBattChipH / 2 - 1, kBattSignY + kBattChipH / 2 + 1};
 #if SERIAL_DEBUG
-static const UiFillElem kFillElemBattDbg = uiFillTextElem(kFontSceneClassic, kBattDbgY);
+// Both rows: the second (kBattDbgY2) sits above the first.
+static const UiFillElem kFillElemBattDbg = {uiFillTextElem(kFontSceneClassic, kBattDbgY2).y0,
+                                            uiFillTextElem(kFontSceneClassic, kBattDbgY).y1};
 #endif
 
 // A battery outline centred on (cx, cy): body w x h with a stroke-wide outline, a nub on the right
@@ -1621,6 +1655,10 @@ inline void uiFillDraw() {
     char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     uiFillText(buf, kBattDbgY, kFontSceneClassic, t->mute, t->ink, w, 1);
+    uiBattDbgText2(buf, sizeof(buf));
+    if (buf[0]) {
+      uiFillText(buf, kBattDbgY2, kFontSceneClassic, t->mute, t->ink, w, 1);
+    }
   }
 #endif
 }
@@ -1916,6 +1954,10 @@ inline void uiDrawReadyFace() {
     char buf[32];
     uiBattDbgText(buf, sizeof(buf));
     displayTextCenter(buf, kBattDbgY, kFontSceneClassic, uiSceneCol(t));
+    uiBattDbgText2(buf, sizeof(buf));
+    if (buf[0]) {
+      displayTextCenter(buf, kBattDbgY2, kFontSceneClassic, uiSceneCol(t));
+    }
   }
 #endif
 

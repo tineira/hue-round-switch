@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.15.0"
+#define FIRMWARE_VERSION "0.16.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -172,6 +172,9 @@ static void wifiTick(unsigned long now) {
       gWifiEverUp = true;
       LOG("IP: %s\n", WiFi.localIP().toString().c_str());
       LOG("mac %s\n", deviceMacHex().c_str());
+#if SERIAL_DEBUG
+      wifiListenRead();  // debug readout: the listen interval the access point took (TIN-1798)
+#endif
       digitalWrite(LED_BUILTIN, HIGH);
       gHueWifiEpoch++;
       hueJobNotify();

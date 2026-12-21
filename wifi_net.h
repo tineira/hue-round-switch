@@ -37,6 +37,7 @@
 #include "touch.h"
 #include "ui.h"
 #include "wifi_join.h"
+#include "wifi_listen.h"
 #include "wifi_list.h"
 #include "wifi_seal.h"
 
@@ -850,7 +851,7 @@ inline void wifiNetDoJoin(const JoinAction &a) {
   gWifiJoinDisc = gStaDisc;
   gWifiJoinAt = millis();
   gWifiJoinGone = false;
-  WiFi.begin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr);
+  wifiStaBegin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr);  // wifi_listen.h
   wifiZero(&c, sizeof(c));
 }
 
