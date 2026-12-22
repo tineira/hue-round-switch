@@ -802,6 +802,66 @@ static void testPagesSchema() {
   CHECK(pagesSchemaOld());
 }
 
+// ---------------------------------------------------------------------------
+// pages.h: the back wave's colour on a Fill page (TIN-1964)
+
+// The colour before TIN-1964, written out: the accent mixed into the front colour, then the background.
+static uint16_t oldWaveBackCol(const PageTheme *t, uint16_t front) {
+  return colorMix565(colorMix565(t->accent, front, 40), t->bg, 55);
+}
+
+// A step per RGB565 channel between two colours (the largest of the three).
+static int channelStep(uint16_t a, uint16_t b) {
+  const int dr = abs(((a >> 11) & 0x1F) - ((b >> 11) & 0x1F));
+  const int dg = abs(((a >> 5) & 0x3F) - ((b >> 5) & 0x3F));
+  const int db = abs((a & 0x1F) - (b & 0x1F));
+  return dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+}
+
+static void testWaveBackCol() {
+  struct Want {
+    const char *id;
+    uint32_t moving;  // the approved colour (sRGB) when the front wave is the theme's fillOn
+    bool light;
+  };
+  static const Want kWant[] = {
+      {"ember", 0x6c3506, false},    {"night", 0x7b4e0c, false},   {"coal", 0x3d200f, false},
+      {"graphite", 0x493f2f, false}, {"ink", 0x0d3435, false},     {"ocean", 0x09344b, false},
+      {"nord", 0x41495a, false},     {"plum", 0x492334, false},    {"violet", 0x35264f, false},
+      {"dracula", 0x43325a, false},  {"matrix", 0x044d16, false}, {"forest", 0x293514, false},
+      {"copper", 0x5e2e18, false},   {"snow", 0xb2c8f1, true},     {"paper", 0xe8d2ba, true},
+      {"sand", 0xe4c6ac, true},      {"linen", 0xd7d3ba, true},    {"meadow", 0xc2d8b8, true},
+      {"sky", 0xbad6ec, true},       {"porcelain", 0xecced2, true},
+  };
+  const size_t n = sizeof(kWant) / sizeof(kWant[0]);
+  CHECK(n == kPageThemeCount);  // every theme is covered, and the table has no stranger
+  for (size_t i = 0; i < n; i++) {
+    const PageTheme *t = themeFind(kWant[i].id);
+    CHECK(t != nullptr);
+    if (!t) {
+      continue;
+    }
+    CHECK(pageThemeIsLight(t) == kWant[i].light);
+    const uint16_t got = pageWaveBackCol(t, t->fillOn);
+    const int step = channelStep(got, hx(kWant[i].moving));
+    if (step > 1) {
+      fprintf(stderr, "%s: back wave %04x, approved %04x (step %d)\n", kWant[i].id, got,
+              hx(kWant[i].moving), step);
+    }
+    CHECK(step <= 1);
+    // The muted blank state (nothing remembered) follows the same rule, from its own front colour.
+    const uint16_t muted = colorMix565(t->mute, t->fillOff, 45);
+    const bool keeps = strcmp(kWant[i].id, "snow") == 0 || strcmp(kWant[i].id, "matrix") == 0;
+    CHECK(pageWaveBackCol(t, muted) ==
+          (keeps ? oldWaveBackCol(t, muted)
+                 : colorMix565(muted, t->bg, kWant[i].light ? 50 : 62)));
+    if (keeps) {
+      // Snow and Matrix are exactly what they were.
+      CHECK(got == oldWaveBackCol(t, t->fillOn));
+    }
+  }
+}
+
 int main() {
   testGetString();
   testObjectString();
@@ -826,6 +886,7 @@ int main() {
   testPageFace();
   testFaceDrawn();
   testPagesSchema();
+  testWaveBackCol();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);
     return 1;

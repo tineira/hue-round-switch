@@ -4,6 +4,10 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.16.1 — 2026-12-22
+
+- On a Fill page, the two waves you see while the switch waits for the Hue Bridge are easier to tell apart: the second wave has a new color in most color themes.
+
 ### 0.16.0 — 2026-12-21
 
 - The Round lasts longer on battery: while the screen is dark, it listens to your Wi-Fi less often. Touch the screen to wake it. Taps, dimming and swipes respond as before.
