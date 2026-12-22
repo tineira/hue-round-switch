@@ -193,6 +193,22 @@ inline uint16_t colorMix565(uint16_t a, uint16_t b, uint8_t aPct) {
   return static_cast<uint16_t>((r << 11) | (g << 5) | bl);
 }
 
+// A theme with a light background (the green channel of its RGB565 background is in the top half).
+// The dark themes' backgrounds top out at nord's #2e3440, the light ones start at sand's #e8dcc8.
+inline bool pageThemeIsLight(const PageTheme *t) { return ((t->bg >> 5) & 0x3F) >= 32; }
+
+// The colour of the second, back wave that moves behind the light's own wave on a Fill page while a
+// level is unconfirmed (TIN-1964). The front wave's colour mixed with the theme's background: 62%
+// front on dark themes, 50% on light ones, so the back wave stays visibly apart from the front.
+// Snow and Matrix keep their earlier look (the accent mixed into the front colour, then the
+// background): it already reads well there.
+inline uint16_t pageWaveBackCol(const PageTheme *t, uint16_t frontCol) {
+  if (strcmp(t->id, "snow") == 0 || strcmp(t->id, "matrix") == 0) {
+    return colorMix565(colorMix565(t->accent, frontCol, 40), t->bg, 55);
+  }
+  return colorMix565(frontCol, t->bg, pageThemeIsLight(t) ? 50 : 62);
+}
+
 inline const PageTheme *themeFind(const char *id) {
   if (id && id[0]) {
     for (size_t i = 0; i < kPageThemeCount; i++) {

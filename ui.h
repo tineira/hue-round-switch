@@ -1350,13 +1350,14 @@ inline uint16_t uiFillRowCol(const PageTheme *t, const UiFillShown &w, int16_t y
 }
 
 // The moving surface (TIN-1874): rows ya..yb drawn column by column. Under the front wave the
-// water colour; between a higher back wave and the front, the back wave's lighter colour; above
-// both the background. Each edge's partly covered pixel is blended (no stair steps).
+// water colour; between a higher back wave and the front, the back wave's colour
+// (pageWaveBackCol); above both the background. Each edge's partly covered pixel is blended
+// (no stair steps).
 inline void uiFillWaveRows(const PageTheme *t, const UiFillShown &w, int16_t ya, int16_t yb) {
   if (ya > yb) {
     return;
   }
-  const uint16_t backCol = colorMix565(colorMix565(t->accent, w.col, 40), t->bg, 55);
+  const uint16_t backCol = pageWaveBackCol(t, w.col);
   auto span = [&](int16_t x, int a, int b, uint16_t c) {
     if (a < ya) {
       a = ya;
