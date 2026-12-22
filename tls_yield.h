@@ -2,6 +2,7 @@
 // TLS client for every HTTPS request the switch makes (Hue Bridge, console, OTA).
 #include <Arduino.h>
 #include <NetworkClientSecure.h>
+#include "wifi_listen.h"
 
 // A TLS client that gives the CPU away for a tick each time it polls and finds no data. The core's
 // Stream::timedRead (HTTPClient reads a body through it) spins on available() without yielding, so
@@ -19,6 +20,7 @@ public:
     setHandshakeTimeout(15);
   }
   void arm(uint32_t stallMs) {
+    wifiPsForIo();  // a request never waits on the dark Wi-Fi pace (wifi_listen.h)
     stallMs_ = stallMs;
     started_ = false;  // the clock starts at the first poll, before connecting: it covers the handshake too
     stalled_ = false;

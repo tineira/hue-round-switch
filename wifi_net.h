@@ -37,8 +37,12 @@
 #include "touch.h"
 #include "ui.h"
 #include "wifi_join.h"
+#include "wifi_listen.h"
 #include "wifi_list.h"
 #include "wifi_seal.h"
+
+// wifi_listen.h alternates the listen interval in blocks at least as long as a join round.
+static_assert(kWifiListenBlock >= kWifiMaxCreds, "a listen-interval block must cover a whole join plan");
 
 inline SemaphoreHandle_t gWifiMx = nullptr;
 inline WifiList gWifiList;                 // gWifiMx
@@ -850,7 +854,7 @@ inline void wifiNetDoJoin(const JoinAction &a) {
   gWifiJoinDisc = gStaDisc;
   gWifiJoinAt = millis();
   gWifiJoinGone = false;
-  WiFi.begin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr);
+  wifiStaBegin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr);  // wifi_listen.h
   wifiZero(&c, sizeof(c));
 }
 

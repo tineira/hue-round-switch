@@ -7,7 +7,9 @@
 //
 // The core (3.3.12-pm1) has power management and tickless idle: the IDF light-sleeps by itself
 // whenever every task is blocked and no task holds a lock (pm_lock.h). The levers:
-// - Wi-Fi modem sleep (MIN_MODEM): the radio wakes for each DTIM beacon. Only while the screen is
+// - Wi-Fi modem sleep (wifi_listen.h): MAX_MODEM, the radio wakes about every tenth beacon (listen
+//   interval 10), or MIN_MODEM, each DTIM beacon, while a request runs or when the access point
+//   only took the default interval. Only while the screen is
 //   dark, so a person at the switch never waits for a beacon. It is also what lets the chip
 //   light-sleep between beacons while it stays on the network.
 // - The CPU at kPowerPmMinMhz while dark and every task waits (the loop gives up its full speed
@@ -48,7 +50,7 @@ enum PowerWait : uint8_t {
 
 struct PowerOut {
   bool onBattery;
-  bool modemSleep;  // Wi-Fi MIN_MODEM (else NONE)
+  bool modemSleep;  // Wi-Fi power save: wifiDarkPs() in wifi_listen.h (else NONE)
   bool slowCpu;     // kPowerPmMinMhz allowed (else full speed held)
   PowerWait wait;
 };
@@ -133,6 +135,20 @@ inline int powerPmSleepPct(uint64_t sleptUs, uint64_t onBatteryUs) {
 // went on battery spent in light sleep. Written by the loop.
 inline int gPowerDbgWifiDrops = 0;
 inline int gPowerDbgSleepPct = 0;
+// TIN-1798: the last battery run (from the unplug: power.h's onBattery), kept once back on USB
+// until the next run starts: its minutes, and its Wi-Fi and timer light-sleep wakes per minute.
+// -1: no run yet (the wakes: under a minute).
+inline int gPowerDbgRunMin = -1;
+inline int gPowerDbgWifiPerMin = -1;
+inline int gPowerDbgTimerPerMin = -1;
+
+// Wakes per minute over ms; -1 under a minute.
+inline int powerPerMin(uint32_t wakes, uint32_t ms) {
+  if (ms < 60000UL) {
+    return -1;
+  }
+  return static_cast<int>(static_cast<uint64_t>(wakes) * 60000ULL / ms);
+}
 
 // A USB host is "seen" while frames arrive, and for kPowerUsbHoldMs after (the core's check reads
 // the start-of-frame counter and can miss one now and then).
