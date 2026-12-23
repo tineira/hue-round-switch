@@ -21,6 +21,7 @@
 #include <esp_ota_ops.h>
 #include <esp_random.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #include <nvs.h>
 #include <freertos/FreeRTOS.h>
@@ -36,6 +37,7 @@
 #include "hue_discover.h"
 #include "touch.h"
 #include "ui.h"
+#include "wifi_ap_time.h"
 #include "wifi_join.h"
 #include "wifi_listen.h"
 #include "wifi_report.h"
@@ -370,12 +372,68 @@ inline void wifiDriverEraseWhenSafe() {
   }
 }
 
+// The time on each access point (wifi_ap_time.h). Arduino's arduino_events task (wifiNetOnEvent)
+// joins and leaves, the loop samples and resets (HUECLR), the console task takes a copy: each under
+// gWifiApMux, and each reads the clock inside it, so the clock never goes back between them.
+inline portMUX_TYPE gWifiApMux = portMUX_INITIALIZER_UNLOCKED;
+inline WifiApTime gWifiApTime;  // gWifiApMux
+
+// Since the start, light sleep included; 64 bits.
+inline uint64_t wifiApNowUs() { return static_cast<uint64_t>(esp_timer_get_time()); }
+
+inline void wifiApNoteAssociated(const uint8_t *bssid) {
+  portENTER_CRITICAL(&gWifiApMux);
+  wifiApOnAssociated(gWifiApTime, wifiApNowUs(), bssid);
+  portEXIT_CRITICAL(&gWifiApMux);
+}
+
+inline void wifiApNoteGotIp() {
+  portENTER_CRITICAL(&gWifiApMux);
+  wifiApOnGotIp(gWifiApTime, wifiApNowUs());
+  portEXIT_CRITICAL(&gWifiApMux);
+}
+
+inline void wifiApNoteLeft(int rssi) {
+  portENTER_CRITICAL(&gWifiApMux);
+  wifiApOnLeft(gWifiApTime, wifiApNowUs(), rssi);
+  portEXIT_CRITICAL(&gWifiApMux);
+}
+
+inline void wifiApNoteSample(const uint8_t *bssid, int rssi) {
+  portENTER_CRITICAL(&gWifiApMux);
+  wifiApSample(gWifiApTime, wifiApNowUs(), bssid, rssi);
+  portEXIT_CRITICAL(&gWifiApMux);
+}
+
+// HUECLR: another home may come next, without a restart. Nothing of this one is reported after it.
+inline void wifiApNoteCleared() {
+  const uint32_t boot = esp_random();
+  portENTER_CRITICAL(&gWifiApMux);
+  wifiApReset(gWifiApTime, wifiApNowUs(), boot);
+  portEXIT_CRITICAL(&gWifiApMux);
+}
+
+// The totals up to now and their `boot`, as one copy.
+inline WifiApTime wifiApSnapshot() {
+  portENTER_CRITICAL(&gWifiApMux);
+  wifiApCredit(gWifiApTime, wifiApNowUs());
+  const WifiApTime t = gWifiApTime;
+  portEXIT_CRITICAL(&gWifiApMux);
+  return t;
+}
+
 inline void wifiNetOnEvent(arduino_event_id_t e, arduino_event_info_t info) {
-  if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+  if (e == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+    wifiApNoteAssociated(info.wifi_sta_connected.bssid);
+  } else if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
     gStaGotIp++;
     wifiReportOnGotIp();
+    wifiApNoteGotIp();
+  } else if (e == ARDUINO_EVENT_WIFI_STA_LOST_IP || e == ARDUINO_EVENT_WIFI_STA_STOP) {
+    wifiApNoteLeft(0);  // as WiFi.status(): not connected without an IP
   } else if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     gStaDisc++;
+    wifiApNoteLeft(info.wifi_sta_disconnected.rssi);
 #if SERIAL_DEBUG
     // Why a join or a link ended (ESP-IDF wifi_err_reason_t), with the access point's RSSI.
     LOG("wifi: disconnected reason %u rssi %d\n", info.wifi_sta_disconnected.reason, info.wifi_sta_disconnected.rssi);
@@ -517,6 +575,15 @@ inline void wifiNetBegin() {
   powerWifiPsNone();  // power.h: full radio; the loop lowers it on battery
   WiFi.setAutoReconnect(false);  // this firmware's own cycle decides (wifi_join.h)
   WiFi.onEvent(wifiNetOnEvent);
+  // With the radio on (esp_random's noise source), before any poll can run. Not a reset: the time
+  // since the start counts.
+  const uint32_t boot = esp_random();
+  portENTER_CRITICAL(&gWifiApMux);
+  gWifiApTime.boot = boot;
+  portEXIT_CRITICAL(&gWifiApMux);
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiApNoteGotIp();  // Improv joined during setup, before the events were followed
+  }
 #if SERIAL_DEBUG
   wifiNetSelfTest();
 #endif
@@ -631,6 +698,7 @@ inline bool wifiNetImprovJoined() {
 // HUECLR: every credential, nrev, the id counter and the key. A new key on demand.
 // false: NVS did not erase (tried twice); the caller answers HUEERR nvs.
 inline bool wifiNetClear() {
+  wifiApNoteCleared();  // the caller already asked the driver to disconnect
   bool erased = false;
   {
     WifiLock l;
@@ -1034,6 +1102,9 @@ inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy, bool updatin
     in.rssi = static_cast<int8_t>(WiFi.RSSI());
     WiFi.BSSID(in.bssid);
     in.channel = static_cast<uint8_t>(WiFi.channel());
+    // The same reading for the time on each access point: every pass, about one a second while the
+    // switch sleeps in the dark. The time since the last pass counts at the signal known then.
+    wifiApNoteSample(in.bssid, in.rssi);
   }
   in.lastInputMs = static_cast<uint32_t>(gWifiLastInputMs);
   in.inputEdge = edge;

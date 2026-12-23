@@ -396,6 +396,16 @@ inline void consoleFetchConfigHttp() {
       path += report;
     }
   }
+  {
+    // The time on each access point and without Wi-Fi since the start (wifi_ap_time.h; contract #124).
+    char aps[kWifiApQueryMax];
+    if (wifiApQuery(aps, sizeof(aps), wifiApSnapshot())) {
+      path += aps;
+    }
+  }
+  if (epoch != gConsoleEpoch) {
+    return;  // HUECLR while this was built: it may hold the old home's totals, and a new token may follow
+  }
   String body;
   uint32_t pollSec = 0;
   bool truncated = false;

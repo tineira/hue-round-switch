@@ -4,6 +4,10 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.19.0 — 2026-12-23
+
+- The switch now reports which Wi-Fi access point it is on, how long it was on each one and with what signal, and how long it was without Wi-Fi. In the console you can see whether it stays on a poor access point. It sends only the last part of an access point's address, never the full address.
+
 ### 0.18.2 — 2026-12-23
 
 - If a tap fails while the Round's Wi-Fi signal is weak, for example after you carried it to another room, it looks for a closer access point right away and moves there, instead of waiting until you stop touching it.
