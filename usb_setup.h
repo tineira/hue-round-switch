@@ -278,7 +278,12 @@ inline void improvOnWifi(const uint8_t *p, uint8_t inner) {
   gWifiStaForgotten = false;
   // Stored (primary, new u id) only once the join works: a failed join stores nothing.
   wifiNetImprovBegin(ssid, pass);
-  wifiStaBegin(ssid, pass, 0, nullptr, true);  // wifi_listen.h
+  // The signal is unknown: full power, 8.5, 8.5, full, ... (a Round beside its router can be refused
+  // at full power; wifi_tx.h). Against the listen interval's own alternation, all four pairs come
+  // within four attempts.
+  static uint8_t improvTx = 0;
+  const uint8_t txLevel = (((improvTx++ + 1) / 2) % 2) ? 0 : kWifiTxFull;
+  wifiStaBegin(ssid, pass, 0, nullptr, true, kWifiTxQdbm[txLevel]);  // wifi_listen.h
   mbedtls_platform_zeroize(pass, sizeof(pass));
   gImprovConnecting = true;
   gImprovConnectAt = millis();

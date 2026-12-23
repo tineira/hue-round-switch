@@ -30,8 +30,10 @@
 //   at full at every restart. On USB from a computer it does not apply.
 // - While the Bridge and the console both get no answer, a failed request notes a failure again at
 //   most once per kWifiTxRenoteMs, and the floor does not come down.
-// - The joins this firmware starts run at full power (wifiStaBegin); the level applies once the
-//   switch has an IP and no join is running.
+// - A join runs at the level the access point's scanned signal asks for, one level more for each
+//   failed join to it (wifiTxJoinLevel), full when the signal is unknown (a hidden network, Improv).
+//   Round 1 was refused by a -47 dBm access point at full power (reason 4) and joined it at once at
+//   8.5 dBm. The level applies once the switch has an IP and no join is running.
 //
 // The rules are plain C++ (the host tests include this file). The loop owns WifiTx; other tasks
 // (Hue job, console, Wi-Fi events) only note a failure or a drop through the atomics below.
@@ -63,8 +65,8 @@ struct WifiTx {
   uint8_t sig = kWifiTxFull;      // the level the signal asks for
   uint8_t floor = 0;              // the level failures ask for
   uint8_t ceiling = kWifiTxFull;  // the most the battery gives (learned from drops; battery only)
-  uint8_t level = kWifiTxFull;    // the level on a network. A join runs at full power whatever this
-                                  // says (wifi_listen.h), and the next step applies it again.
+  uint8_t level = kWifiTxFull;    // the level on a network. A join runs at its own level
+                                  // (wifiTxJoinLevel), and the next step applies this again.
   uint32_t floorAt = 0;           // when the floor last moved
   uint32_t ceilingAt = 0;         // when the ceiling last moved
   uint8_t powerDrops = 0;         // supply drops toward a lower ceiling, within the window
@@ -197,9 +199,18 @@ inline bool wifiTxCeilingGiveWay(WifiTx &t, uint32_t now, bool onBattery, bool d
   return true;
 }
 
+// The level a join starts with: what the scanned signal `scanRssi` asks for (full when unknown, 0),
+// one level more per failed join or move to that access point (`apFails`), and round again from the
+// base after full: 8.5, 14, 20, 8.5, ... at -47 dBm. A switch that is refused at full power (Round 1)
+// is not stuck there after a router restart failed its first tries.
+inline uint8_t wifiTxJoinLevel(int scanRssi, uint8_t apFails) {
+  const uint8_t base = scanRssi < 0 && scanRssi >= -127 ? wifiTxSignalLevel(scanRssi, kWifiTxFull) : kWifiTxFull;
+  return static_cast<uint8_t>(base + apFails % (kWifiTxFull - base + 1));
+}
+
 // A failure (`drop`: a Wi-Fi drop): the ceiling may give way, and the floor goes one level above
-// the level used on the network, up to full. A drop's rejoin runs at full power, but the floor
-// counts from the level that dropped.
+// the level used on the network, up to full. The floor counts from the level that dropped, not
+// the join's.
 inline void wifiTxOnFailure(WifiTx &t, uint32_t now, bool onBattery, bool drop = false) {
   wifiTxCeilingGiveWay(t, now, onBattery, drop);
   const uint8_t up = t.level < kWifiTxFull ? t.level + 1 : kWifiTxFull;

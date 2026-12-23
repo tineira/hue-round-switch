@@ -446,7 +446,7 @@ static void testIdleScans() {
 
 static void testRoaming() {
   {
-    // Below -75 dBm: a scan every 15 min; a home network 10 dB stronger: move.
+    // Below -70 dBm: a scan after 3 min, then 6 (nothing better doubles it); 10 dB stronger: move.
     Sim s;
     s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"), jc("s1", WIFI_SECONDARY, false, "Ofi")};
     s.avail = {"u1", "s1"};
@@ -459,7 +459,7 @@ static void testRoaming() {
     CHECK_EQ(s.connScans, 1);
     CHECK_EQ(s.joinsTo("s1"), 0);
     s.visible = {js("Casa", -80), js("Ofi", -70, 2)};  // 10 dB
-    s.runFor(kWifiRoamScanMs + 5 * kSec);
+    s.runFor(2 * kWifiRoamScanMs + 5 * kSec);
     CHECK_EQ(s.connScans, 2);
     CHECK(s.connected && s.on == "s1");
   }
@@ -557,10 +557,15 @@ static void testRestarts() {
 
 // The contract's starting values (hue-switch-console#101), pinned as literals.
 static void testContractValues() {
-  CHECK_EQ(kWifiPoorRssi, -75);
+  // The Round tunes #101's roam values for a portable switch (TIN-1972): -70 dBm, 3 min doubling to
+  // 15, and a scan when the signal falls 10 dB.
+  CHECK_EQ(kWifiPoorRssi, -70);
   CHECK_EQ(kWifiRoamMarginDb, 10);
   CHECK_EQ(kWifiTieDb, 5);
-  CHECK_EQ(kWifiRoamScanMs, 15UL * 60 * 1000);
+  CHECK_EQ(kWifiRoamScanMs, 3UL * 60 * 1000);
+  CHECK_EQ(kWifiRoamScanMaxMs, 15UL * 60 * 1000);
+  CHECK_EQ(kWifiRoamFallDb, 10);
+  CHECK_EQ(kWifiRoamFallScanMs, 60UL * 1000);
   CHECK_EQ(kWifiBackupAfterMs, 3UL * 60 * 1000);
   CHECK_EQ(kWifiBackupScanMs, 60UL * 1000);
   CHECK_EQ(kWifiScanIdleMs, 30UL * 1000);
@@ -649,6 +654,119 @@ static void testRotation() {
   }
 }
 
+// TIN-1972: the Round is carried between rooms. A signal that stays 10 dB below the best it held
+// looks around within about a minute, even above -70 dBm; a short dip or swing does not; with
+// nothing better the fall scans back off (1, 2, 4, 8, 15 min) and the level becomes the new normal;
+// a stopped scan or a refused move keeps the fall; a poor signal scans less and less often.
+static Sim portableSim(int8_t rssi) {
+  Sim s;
+  s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+  s.avail = {"u1"};
+  s.rssi = rssi;
+  s.visible = {js("Casa", rssi, 1)};
+  s.begin();
+  CHECK(s.runUntilOn("u1", 30 * kSec));
+  return s;
+}
+
+static void testPortableRoam() {
+  {
+    Sim s = portableSim(-45);
+    s.runFor(5 * kMin);
+    CHECK_EQ(s.connScans, 0);  // strong and steady: no scan
+    // A few seconds at -70 (a hand over the antenna): no scan.
+    s.rssi = -70;
+    s.runFor(5 * kSec);
+    s.rssi = -45;
+    s.runFor(2 * kMin);
+    CHECK_EQ(s.connScans, 0);
+    // Carried to another room: -60, above -70, but 15 dB below its best. A node there is at -48.
+    s.rssi = -60;
+    s.visible = {js("Casa", -60, 1), js("Casa", -48, 2)};
+    s.runFor(2 * kMin);
+    CHECK_EQ(s.connScans, 1);
+    CHECK(s.connected && s.ap == 2);
+  }
+  {
+    // Fallen with nothing better: scans 1, 2, 4, 8, 15 min apart, then the level is the new
+    // normal (no more fall scans); a further 10 dB fall scans again.
+    Sim s = portableSim(-45);
+    s.runFor(1 * kMin);
+    s.rssi = -58;
+    s.visible = {js("Casa", -58, 1)};
+    s.runFor(40 * kMin);
+    CHECK_EQ(s.connScans, 5);
+    s.runFor(30 * kMin);
+    CHECK_EQ(s.connScans, 5);
+    s.rssi = -69;
+    s.visible = {js("Casa", -69, 1)};
+    s.runFor(2 * kMin);
+    CHECK_EQ(s.connScans, 6);
+  }
+  {
+    // Carried twice: -60 with nothing better for 15 min (the gap has grown), then to a room at -80
+    // with a node at -45. The second fall starts the gaps over: the move within 2 min.
+    Sim s = portableSim(-45);
+    s.runFor(1 * kMin);
+    s.rssi = -60;
+    s.visible = {js("Casa", -60, 1)};
+    s.runFor(15 * kMin);
+    s.rssi = -80;
+    s.visible = {js("Casa", -80, 1), js("Casa", -45, 2)};
+    s.runFor(2 * kMin);
+    CHECK(s.connected && s.ap == 2);
+  }
+  {
+    // A signal that swings 12 dB (a door, people) without moving: the fall scans back off as with a
+    // steady fall, so it never scans every minute.
+    Sim s = portableSim(-45);
+    s.runFor(1 * kMin);
+    for (int i = 0; i < 40; i++) {
+      s.rssi = -57;
+      s.runFor(60 * kSec);
+      s.rssi = -45;
+      s.runFor(30 * kSec);
+    }
+    CHECK(s.connScans <= 8);
+  }
+  {
+    // Busy (a console or Hue call) during the fall scan: stopped, tried again, then the move.
+    Sim s = portableSim(-45);
+    s.runFor(1 * kMin);
+    s.rssi = -60;
+    s.visible = {js("Casa", -60, 1), js("Casa", -48, 2)};
+    while (s.connScans == 0 && s.now < 10 * kMin) {
+      s.step();
+    }
+    CHECK_EQ(s.connScans, 1);
+    s.busy = true;  // a call starts while the scan runs
+    s.runFor(10 * kSec);
+    CHECK(s.scanStops >= 1);
+    CHECK(s.connected && s.ap == 1);
+    s.busy = false;
+    s.runFor(3 * kMin);
+    CHECK(s.connected && s.ap == 2);
+  }
+  {
+    // A refused move: back to the same access point, the fall still pending, the next fall scan
+    // takes the other node once the window for the refusing one is over or another qualifies.
+    Sim s = portableSim(-45);
+    s.refuseAp = {2};
+    s.runFor(1 * kMin);
+    s.rssi = -60;
+    s.visible = {js("Casa", -60, 1), js("Casa", -48, 2), js("Casa", -49, 3)};
+    s.runFor(5 * kMin);
+    CHECK_EQ(s.j.apRoamFails("u1", apb(2)), 1);
+    CHECK(s.connected && s.ap == 3);
+  }
+  {
+    // Poor with nothing better: scans after 3, then 6, 12, 15, 15 min.
+    Sim s = portableSim(-78);
+    s.runFor(51 * kMin + 30 * kSec);
+    CHECK_EQ(s.connScans, 5);
+  }
+}
+
 // TIN-1537 item 3: a refused move waits 15, 30, 60, 120, 120 min before that access point is a
 // roam target again; the switch goes back to the exact access point it left, without a scan.
 static void testRoamBackoff() {
@@ -682,12 +800,14 @@ static void testRoamBackoff() {
       const uint32_t want[5] = {15 * kMin, 30 * kMin, 60 * kMin, 120 * kMin, 120 * kMin};
       for (int i = 0; i < 5; i++) {
         const uint32_t gap = tries[i + 1] - tries[i];
-        if (gap < want[i] || gap > want[i] + 2 * kMin) {
+        // The retry is the first roam scan after the window: poor-signal scans run every 3 min
+        // after the rejoin, doubling up to 15 while the target waits in its window.
+        if (gap < want[i] || gap > want[i] + kWifiRoamScanMaxMs + 2 * kMin) {
           fprintf(stderr, "  roam retry %d after %lu s, want about %lu s\n", i + 1, (unsigned long)(gap / kSec),
                   (unsigned long)(want[i] / kSec));
         }
         CHECK(gap >= want[i]);
-        CHECK(gap <= want[i] + 2 * kMin);
+        CHECK(gap <= want[i] + kWifiRoamScanMaxMs + 2 * kMin);
       }
     }
     CHECK(s.j.apRoamFails("u1", apb(2)) >= 6);
@@ -709,13 +829,13 @@ static void testRoamBackoff() {
     CHECK(s.runUntilOn("u1", 30 * kSec));
     s.rssi = -80;
     s.visible = {js("Casa", -80, 1), js("Casa", -55, 2), js("Casa", -66, 3)};
-    // Two failed moves to 2 (the second window is 30 min), then the next roam scan.
-    while (s.j.apRoamFails("u1", apb(2)) < 2 && s.now < 3 * 60 * kMin) {
+    // A failed move to 2, then the next roam scan (3 min after the rejoin) takes 3.
+    while (s.j.apRoamFails("u1", apb(2)) < 1 && s.now < 3 * 60 * kMin) {
       s.step();
     }
-    CHECK_EQ(s.j.apRoamFails("u1", apb(2)), 2);
+    CHECK_EQ(s.j.apRoamFails("u1", apb(2)), 1);
     const size_t n = s.joinActs.size();
-    s.runFor(16 * kMin);
+    s.runFor(kWifiRoamScanMs + 1 * kMin);
     CHECK(s.joinActs.size() > n);
     if (s.joinActs.size() > n) {
       // After the rejoin to 1, the move goes to 3.
@@ -783,6 +903,7 @@ int main() {
   testLeaveBackup();
   testIdleScans();
   testRoaming();
+  testPortableRoam();
   testRestarts();
   testRotation();
   testRoamBackoff();

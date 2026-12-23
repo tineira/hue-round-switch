@@ -9,6 +9,7 @@
 #include <string.h>
 #include <esp_timer.h>
 #include "config.h"
+#include "poll_retry.h"
 #include "pm_lock.h"
 #include "channels.h"
 #include "recipes.h"
@@ -44,6 +45,13 @@ inline bool gConsoleBooted = false;
 // Written by the console task after each config poll: seconds until the next poll, 0 = the
 // console did not say (older console), use kPollEmptyMs / kPollArmedMs.
 inline std::atomic<uint32_t> gConsolePollSec{0};
+// Written by the console task: seconds until a failed config poll is tried again (poll_retry.h),
+// 0 after an answer; and when that poll ended (ms).
+inline std::atomic<uint32_t> gConsoleRetrySec{0};
+inline std::atomic<uint32_t> gConsoleRetryAtMs{0};
+// Loop-owned: a register was left out because a retry was pending; it goes with the first poll after
+// the console answers.
+inline bool gConsoleRegisterOwed = false;
 // Loop-owned: set when consoleApplyConfig replaced NVS, so the next tick polls once more at
 // once and reports the new rev (§2.4).
 inline bool gConsoleConfirmPoll = false;
@@ -400,7 +408,13 @@ inline void consoleFetchConfigHttp() {
   } else if (code == HTTP_CODE_UNAUTHORIZED) {
     gConsolePollSec = kPollSecMax;
   }
-  // Other errors keep the last interval, as before.
+  // No answer, 5xx, 408 or 429: try again soon (60 s, doubling), not at the normal interval. Not
+  // after HUECLR forgot this console (the epoch moved).
+  if (epoch == gConsoleEpoch) {
+    gConsoleRetrySec = pollRetryAfter(code, gConsoleRetrySec, kPollSecMax);
+    gConsoleRetryAtMs = millis();
+  }
+  // Other errors keep the last interval (gConsolePollSec), with no quick retry.
   if (code == HTTP_CODE_NO_CONTENT) {
     // Same rev as NVS: keep it, nothing to parse or hand to the loop.
     return;
@@ -447,6 +461,8 @@ inline void consoleForget() {
   gNeedConsoleSync = false;
   gConsoleConfirmPoll = false;
   gConsolePollSec = 0;
+  gConsoleRetrySec = 0;
+  gConsoleRegisterOwed = false;
   gConsoleEpoch++;
   if (gConsoleEpoch == 0) {
     gConsoleEpoch = 1;
@@ -568,6 +584,7 @@ inline void consoleBootSync() {
   gConsoleLastPollMs = millis();
   gConsoleLastRegisterMs = gConsoleLastPollMs;
   gConsolePolledBoot = true;
+  gConsoleRegisterOwed = false;  // this is the register
   consoleJobPost(true);
 }
 
@@ -586,29 +603,47 @@ inline void consolePollTick(unsigned long now) {
   bool doRegister = false;
   bool due = false;
   if (gNeedConsoleSync) {
+    // Setup, a new Bridge or new networks: register now, retry pending or not.
     gNeedConsoleSync = false;
     gConsoleRegistered = false;
+    gConsoleRetrySec = 0;
     doRegister = true;
     due = true;
+  } else if (gConsoleRegisterOwed && gConsoleRetrySec == 0) {
+    // The console answered a config retry: the register it was owed, now. Used up whether or not
+    // a register goes out (before the Bridge is bound, consoleBootSync sends it), so it never
+    // polls in a loop.
+    gConsoleRegisterOwed = false;
+    due = true;
+    doRegister = !gConsoleRegistered || gRecipeCount > 0;
   } else if (gConsoleConfirmPoll || gNetConfirmPoll.exchange(false)) {
     // Config only. The job reads gRecipeRev (and nrev), already the revs just applied.
     due = true;
   } else {
     // The console paces polls (X-Poll-Sec); an older console leaves the old constants.
     const uint32_t pollSec = gConsolePollSec;
-    const unsigned long interval =
-        pollSec ? pollSec * 1000UL : ((gRecipeCount == 0) ? kPollEmptyMs : kPollArmedMs);
-    if (!gConsolePolledBoot || (now - gConsoleLastPollMs) >= interval) {
+    const unsigned long interval = pollSec ? pollSec * 1000UL : ((gRecipeCount == 0) ? kPollEmptyMs : kPollArmedMs);
+    if (!gConsolePolledBoot ||
+        pollDue(now, gConsoleLastPollMs, interval, gConsoleRetrySec, gConsoleRetryAtMs)) {
       due = true;
       // Topology stays hourly when armed, however often config is polled.
       doRegister = !gConsoleRegistered ||
                    (gRecipeCount > 0 && (now - gConsoleLastRegisterMs) >= kRegisterEveryMs);
+      // A retry after a failed poll asks for the config only: the register (a Bridge snapshot)
+      // waits until the console answers, so a poor link is not loaded with it every minute.
+      if (doRegister && gConsoleRetrySec != 0) {
+        doRegister = false;
+        gConsoleRegisterOwed = true;
+      }
     }
   }
   if (!due) {
     return;
   }
   doRegister = doRegister && gConsoleBooted;
+  if (doRegister) {
+    gConsoleRegisterOwed = false;
+  }
   gConsoleConfirmPoll = false;
   gConsoleLastPollMs = now;
   gConsolePolledBoot = true;

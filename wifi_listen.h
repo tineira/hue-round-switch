@@ -137,8 +137,9 @@ inline void wifiListenOnUp() {
 // Every join of the firmware (the join cycle and Improv) goes through here. Auto-reconnect is off
 // (wifi_net.h), so no other join starts.
 // improv: an Improv join (Setup over USB), not the join cycle's.
+// txQdbm: the transmit power cap for the join (wifi_tx.h, wifiTxJoinLevel); full when unknown.
 inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0, const uint8_t *bssid = nullptr,
-                         bool improv = false) {
+                         bool improv = false, int8_t txQdbm = kWifiTxQdbm[kWifiTxFull]) {
 #if WIFI_LISTEN_INTERVAL
   // The core's WiFi.begin() returns the station's last status, which can still say a past join
   // failed: use its two steps and their results. connect = false: the core sets the config without
@@ -168,7 +169,7 @@ inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0
   if (err != ESP_OK) {
     LOG("wifi: beacon timeout not set (%s)\n", esp_err_to_name(err));
   }
-  wifiTxSetDriver(kWifiTxQdbm[kWifiTxFull]);  // joins at full power; the cap follows once up (wifi_tx.h)
+  wifiTxSetDriver(txQdbm);  // the join's power (wifi_tx.h); the cap follows once up
   gWifiTxTicked = false;
   err = esp_wifi_connect();
   if (err != ESP_OK) {
@@ -177,7 +178,7 @@ inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0
 #else
   (void)improv;
   WiFi.begin(ssid, pass, channel, bssid);
-  wifiTxSetDriver(kWifiTxQdbm[kWifiTxFull]);  // joins at full power; the cap follows once up (wifi_tx.h)
+  wifiTxSetDriver(txQdbm);  // the join's power (wifi_tx.h); the cap follows once up
   gWifiTxTicked = false;
 #endif
 }

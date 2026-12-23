@@ -7,6 +7,7 @@
 
 #include <initializer_list>
 
+#include "poll_retry.h"
 #include "wifi_report.h"
 #include "wifi_tx.h"
 
@@ -390,6 +391,27 @@ static void testHoldWhileBothFail() {
   CHECK(wifiTxStep(t, 2 * kWifiTxQuietMs + 2000, -45, true) == 0);
 }
 
+static void testJoinLevel() {
+  // Round 1: refused at full power by a -47 dBm access point, joined at 8.5 dBm.
+  CHECK(wifiTxJoinLevel(-47, 0) == 0);
+  CHECK(wifiTxJoinLevel(-57, 0) == 0);
+  CHECK(wifiTxJoinLevel(-58, 0) == 1);  // the hysteresis from full: 3 dB margin
+  CHECK(wifiTxJoinLevel(-67, 0) == 1);
+  CHECK(wifiTxJoinLevel(-76, 0) == 2);
+  // One level more per failed join to that access point, then round again from the base.
+  CHECK(wifiTxJoinLevel(-47, 1) == 1);
+  CHECK(wifiTxJoinLevel(-47, 2) == 2);
+  CHECK(wifiTxJoinLevel(-47, 3) == 0);
+  CHECK(wifiTxJoinLevel(-65, 1) == 2);
+  CHECK(wifiTxJoinLevel(-65, 2) == 1);
+  CHECK(wifiTxJoinLevel(-80, 5) == 2);
+  for (int n = 0; n <= 255; n++) {
+    CHECK(wifiTxJoinLevel(-47, static_cast<uint8_t>(n)) <= kWifiTxFull);
+  }
+  // Unknown signal (hidden network, Improv): full.
+  CHECK(wifiTxJoinLevel(0, 0) == 2);
+}
+
 static void testReasons() {
   CHECK(wifiTxUplinkReason(6));
   CHECK(wifiTxUplinkReason(7));
@@ -454,6 +476,36 @@ static void testNotes() {
   CHECK(gWifiTxDropOnBattery.load());
 }
 
+// A failed config poll is tried again soon (poll_retry.h).
+static void testPollRetry() {
+  // No answer, 5xx, 408, 429: 60 s, doubling, capped.
+  CHECK(pollRetryAfter(-1, 0, 3600) == 60);
+  CHECK(pollRetryAfter(503, 60, 3600) == 120);
+  CHECK(pollRetryAfter(429, 0, 3600) == 60);
+  CHECK(pollRetryAfter(408, 120, 3600) == 240);
+  CHECK(pollRetryAfter(-11, 1920, 3600) == 3600);
+  CHECK(pollRetryAfter(-1, 3600, 3600) == 3600);
+  // Any other answer ends it: 200, 204, 401, and other 4xx (a 503 then a 403 is not stuck at 60 s).
+  CHECK(pollRetryAfter(200, 240, 3600) == 0);
+  CHECK(pollRetryAfter(204, 240, 3600) == 0);
+  CHECK(pollRetryAfter(401, 240, 3600) == 0);
+  CHECK(pollRetryAfter(403, 60, 3600) == 0);
+  CHECK(pollRetryAfter(404, 60, 3600) == 0);
+  // A failed first poll after a restart: due 60 s after it ended, not the hour.
+  CHECK(!pollDue(30000, 0, 3600000, 60, 15000));
+  CHECK(pollDue(75000, 0, 3600000, 60, 15000));
+  // A poll that took long: the retry counts from its end.
+  CHECK(!pollDue(100000, 0, 3600000, 60, 50000));
+  CHECK(pollDue(110000, 0, 3600000, 60, 50000));
+  // No retry: the normal interval.
+  CHECK(!pollDue(100000, 0, 3600000, 0, 0));
+  CHECK(pollDue(3600000, 0, 3600000, 0, 0));
+  // The failed poll ended after this pass read the clock: not due at once.
+  CHECK(!pollDue(1000, 0, 3600000, 60, 1001));
+  // The console's own shorter interval still comes first.
+  CHECK(pollDue(30000, 0, 30000, 60, 0));
+}
+
 int main() {
   testReportDrops();
   testReportQuery();
@@ -465,8 +517,10 @@ int main() {
   testNoisyAccessPointRequestFirst();
   testHoldWhileBothFail();
   testReasons();
+  testJoinLevel();
   testTxQuery();
   testNotes();
+  testPollRetry();
   printf("test_wifi_tx: %d checks, %d failures\n", gChecks, gFailures);
   return gFailures ? 1 : 0;
 }

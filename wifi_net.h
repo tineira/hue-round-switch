@@ -376,6 +376,10 @@ inline void wifiNetOnEvent(arduino_event_id_t e, arduino_event_info_t info) {
     wifiReportOnGotIp();
   } else if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     gStaDisc++;
+#if SERIAL_DEBUG
+    // Why a join or a link ended (ESP-IDF wifi_err_reason_t), with the access point's RSSI.
+    LOG("wifi: disconnected reason %u rssi %d\n", info.wifi_sta_disconnected.reason, info.wifi_sta_disconnected.rssi);
+#endif
     if (wifiReportOnDisconnected(info.wifi_sta_disconnected.reason)) {
       wifiTxNoteDrop(info.wifi_sta_disconnected.reason);  // the transmit power reacts after the rejoin (wifi_tx.h)
     }
@@ -386,7 +390,7 @@ inline void wifiNetOnEvent(arduino_event_id_t e, arduino_event_info_t info) {
 inline WifiTx gWifiTx;
 inline uint32_t gWifiTxTickAt = 0;
 
-// The Wi-Fi up edge: the next tick applies the level at once (the join ran at full power), and a
+// The Wi-Fi up edge: the next tick applies the level at once (the join ran at its own), and a
 // new association starts with no host failing.
 inline void wifiTxOnUp() {
   gWifiTxTicked = false;
@@ -908,7 +912,12 @@ inline void wifiNetDoJoin(const JoinAction &a) {
   gWifiJoinDisc = gStaDisc;
   gWifiJoinAt = millis();
   gWifiJoinGone = false;
-  wifiStaBegin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr);  // wifi_listen.h
+  // The power the access point's scanned signal asks for, one level more per failed join to it
+  // (wifi_tx.h): a Round can be refused at full power (TIN-1972).
+  const uint8_t txLevel = wifiTxJoinLevel(a.hasBssid ? a.rssi : 0, a.apFails);
+  LOG("wifi: join tx cap %d.%02d dBm\n", kWifiTxQdbm[txLevel] / 4, (kWifiTxQdbm[txLevel] % 4) * 25);
+  wifiStaBegin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr, false,
+               kWifiTxQdbm[txLevel]);  // wifi_listen.h
   wifiZero(&c, sizeof(c));
 }
 
