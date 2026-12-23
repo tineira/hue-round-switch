@@ -13,6 +13,10 @@
 inline volatile bool gWifiReportLinked = false;
 inline volatile uint32_t gWifiReportDrops = 0;
 inline volatile int32_t gWifiReportReason = -1;  // -1: no drop since start
+// Debug readouts (0.18.1): working links the switch left on purpose (moves, list changes), and
+// the reason of the last disconnect of any kind (failed joins included), -1 before the first.
+inline volatile uint32_t gWifiReportLeaves = 0;
+inline volatile int32_t gWifiReportLastReason = -1;
 
 // The console stores counts up to 2 000 000 000.
 constexpr uint32_t kWifiReportMax = 2000000000u;
@@ -31,6 +35,10 @@ inline void wifiReportOnGotIp() { gWifiReportLinked = true; }
 inline bool wifiReportOnDisconnected(uint8_t reason) {
   const bool wasLinked = gWifiReportLinked;
   gWifiReportLinked = false;
+  gWifiReportLastReason = reason;
+  if (wasLinked && reason == kWifiReasonAssocLeave) {
+    gWifiReportLeaves = gWifiReportLeaves + 1;
+  }
   if (!wasLinked || reason == kWifiReasonAssocLeave) {
     return false;
   }

@@ -50,6 +50,9 @@ inline bool gWifiListenTimeoutSet = false;
 inline int8_t gWifiTxApplied = -1;
 // The tick since the last join applied the level (wifi_net.h); a join clears it. Loop task.
 inline bool gWifiTxTicked = false;
+// Debug readout (ui.h): the transmit power floor and battery ceiling levels. Loop task.
+inline uint8_t gWifiTxDbgFloor = 0;
+inline uint8_t gWifiTxDbgCeiling = kWifiTxFull;
 
 // Sets the driver's transmit power cap. Loop task.
 inline void wifiTxSetDriver(int8_t qdbm) {
