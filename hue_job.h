@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <atomic>
+#include "cmd_queue.h"
 #include "hue.h"
 #include "pm_lock.h"
 #include "log.h"
@@ -10,14 +11,21 @@
 #include "recipes.h"
 #include "hue_discover.h"
 #include "snapshot.h"
+#include "two_lights.h"
 
 // The hueJob task owns the Bridge: the kept-alive connection, the link state machine
 // (HueLink) and every Clip v2 request. Nothing else talks to the Bridge.
 //
-// Two slots: user (recipe / dimmer, last-wins) and background (refresh). User work runs
-// first and preempts background work between requests. The register snapshot is
-// background work too. Results go back to the loop through a queue; the loop owns the
+// User commands (recipe / dimmer) wait in a small queue, in order; cmd_queue.h says which newer one
+// replaces which waiting one, and what happens when it is full. Background work (refresh) has one
+// slot, last-wins. User work runs first and preempts background work between requests. The register
+// snapshot is background work too. Results go back to the loop through a queue; the loop owns the
 // UI and decides what to paint.
+//
+// How long a command can wait: for the ones before it. With a Bridge that does not answer, each
+// request ends at its timeout (hue.h: 4 s to read a light, 8 s to set it, plus the connection), and
+// every waiting command still gets its own try, until it is kCmdMaxAgeMs old: then it fails without
+// one. Wi-Fi down or pairing: all fail at once (hueFailUser).
 
 enum HueJobKind : uint8_t {
   HUE_JOB_NONE = 0,
@@ -31,6 +39,7 @@ enum HueArmResult : uint8_t { HUE_ARM_NONE = 0, HUE_ARM_OK, HUE_ARM_ERR };
 struct HueJob {
   HueJobKind kind;
   uint32_t gen;
+  uint32_t postedMs;  // millis() at the gesture (user commands): too old, it is not run (cmdExpired)
   char pageId[16];
   char event[16];
   char action[16];
@@ -53,7 +62,14 @@ struct HueJob {
   char dimLights[kMaxDimLights][40];
   bool dimFaceKnown;  // what the face showed when the drag began: the fallback when the
   bool dimFaceOn;     // group's state cannot be read (TIN-1521)
+  // A page with sides (issue #120): one answer per light goes back. The command is for these
+  // lights: one for a side tap or a side's level, two for a double tap, the dimmer set for the
+  // ring. A refresh has both.
+  bool sided;
+  uint8_t lightCount;
+  char lights[2][40];
 };
+static_assert(kMaxDimLights == 2 && kCmdLights == 2, "a page has at most two lights");
 
 struct HueJobResult {
   uint32_t gen;
@@ -76,6 +92,10 @@ struct HueJobResult {
   bool isScene;
   char chosenRid[40];
   char prevRid[40];
+  bool sided;  // lightOut[i] tells what lights[i] did, or what the read found; also when ok is false
+  uint8_t lightCount;
+  char lights[2][40];
+  LightOut lightOut[2];
 };
 
 // What the loop may paint at the gesture, before the PUT.
@@ -88,12 +108,16 @@ struct HueArmInfo {
 };
 
 inline portMUX_TYPE gHueJobMux = portMUX_INITIALIZER_UNLOCKED;
-inline HueJob gHueUser;
-inline bool gHueUserSet = false;
+// The waiting user commands, under gHueJobMux: the loop puts, the hueJob task takes. Entry `slot`
+// of the queue keeps its job in gHueUserJobs[slot].
+inline constexpr uint8_t kHueUserMax = 6;
+inline CmdQueue<kHueUserMax> gHueUserQ;
+inline HueJob gHueUserJobs[kHueUserMax];
 inline HueJob gHueBg;
 inline bool gHueBgSet = false;
 // Bumped by the loop on every user command and page change. A result whose gen is not the
-// current one is not painted.
+// current one is not painted, except on a page with sides: there each light waits for its own
+// newest command (CmdTrack, ui.h).
 inline std::atomic<uint32_t> gHueUserGen{1};
 inline QueueHandle_t gHueResultQ = nullptr;
 // A user command is running in the hueJob task. With one queued, it keeps an update from
@@ -127,23 +151,39 @@ inline uint32_t hueJobGen() { return gHueUserGen; }
 
 // ---------------------------------------------------------------- loop side
 
-// Page change: drop whatever the old page queued; older results stop painting.
+// Page change: drop what the old page queued; older results stop painting. A command for the
+// lights of a page with sides is only replaced by a newer one for them, so it still runs.
 inline void hueJobClearPending() {
   portENTER_CRITICAL(&gHueJobMux);
-  gHueUserSet = false;
+  gHueUserQ.dropPage();
   gHueBgSet = false;
   portEXIT_CRITICAL(&gHueJobMux);
   gHueUserGen++;
 }
 
-inline void hueJobPostUser(HueJob &job) {
-  const uint32_t g = ++gHueUserGen;
-  job.gen = g;
+// The job being filled at a gesture or a refresh: ~1 KB kept off the loop stack. Loop only; each
+// hueJobArm... starts it from empty and posts a copy.
+inline HueJob gHueArmJob;
+
+// Results in flight stop painting (the page's lights changed under them); commands still run.
+inline void hueJobForgetReads() { gHueUserGen++; }
+
+// false: the queue is full. Nothing changed and nothing will be sent; the caller must not paint it.
+inline bool hueJobPostUser(HueJob &job, const CmdKey &key) {
   portENTER_CRITICAL(&gHueJobMux);
-  gHueUser = job;
-  gHueUserSet = true;
+  const int slot = gHueUserQ.put(key);
+  if (slot >= 0) {
+    job.gen = ++gHueUserGen;
+    job.postedMs = millis();
+    gHueUserJobs[slot] = job;
+  }
   portEXIT_CRITICAL(&gHueJobMux);
+  if (slot < 0) {
+    LOGLN("job queue full: command refused");
+    return false;
+  }
   hueJobNotify();
+  return true;
 }
 
 inline void hueJobPostBg(HueJob &job) {
@@ -158,7 +198,7 @@ inline void hueJobPostBg(HueJob &job) {
 // Any task: no user command queued or running.
 inline bool hueJobUserIdle() {
   portENTER_CRITICAL(&gHueJobMux);
-  const bool queued = gHueUserSet;
+  const bool queued = gHueUserQ.count() > 0;
   portEXIT_CRITICAL(&gHueJobMux);
   return !queued && !gHueUserRunning;
 }
@@ -209,6 +249,24 @@ inline void hueJobFillPage(HueJob *job, const char *pageId) {
   }
 }
 
+// The scene this tap recalls. The page's cursor moves here, at the gesture.
+inline bool hueJobAimScene(HueJob *job, const HueRecipe *r, HueArmInfo *info) {
+  uint8_t idx = 0;
+  if (!hueJobPickNextScene(r, &idx)) {
+    return false;
+  }
+  job->sceneCount = r->sceneCount;
+  memcpy(job->scenes, r->scenes, sizeof(job->scenes));
+  recipeCopyField(job->prevRid, sizeof(job->prevRid), pagesLastSceneRid());
+  recipeCopyField(job->rid, sizeof(job->rid), r->scenes[idx].rid);
+  pagesSetLastSceneRid(r->scenes[idx].rid);
+  info->haveOn = true;
+  info->on = true;
+  info->isScene = true;
+  recipeCopyField(info->sceneRid, sizeof(info->sceneRid), r->scenes[idx].rid);
+  return true;
+}
+
 // fresh/curOn: what the loop knows about the target's on state, and whether it is recent
 // enough to guess a toggle from. The scene cursor moves here, at the gesture.
 inline HueArmResult hueJobArmRecipe(const char *pageId, const char *event, bool fresh, bool curOn,
@@ -228,7 +286,7 @@ inline HueArmResult hueJobArmRecipe(const char *pageId, const char *event, bool 
     return HUE_ARM_ERR;
   }
 
-  static HueJob job;  // Loop only. ~1 KB kept off the loop stack.
+  HueJob &job = gHueArmJob;
   job = HueJob{};
   job.kind = HUE_JOB_RECIPE;
   hueJobFillPage(&job, pageId);
@@ -236,22 +294,14 @@ inline HueArmResult hueJobArmRecipe(const char *pageId, const char *event, bool 
   recipeCopyField(job.action, sizeof(job.action), r->action);
   recipeCopyField(job.rtype, sizeof(job.rtype), r->rtype);
   recipeCopyField(job.rid, sizeof(job.rid), r->rid);
-  job.sceneCount = r->sceneCount;
-  memcpy(job.scenes, r->scenes, sizeof(job.scenes));
+  char cursor[40];  // back here if the queue is full
+  recipeCopyField(cursor, sizeof(cursor), pagesLastSceneRid());
   const bool split = recipesTwoChildLights(pageId, nullptr, nullptr);
 
   if (strcmp(r->action, "recall_scene") == 0) {
-    uint8_t idx = 0;
-    if (!hueJobPickNextScene(r, &idx)) {
+    if (!hueJobAimScene(&job, r, info)) {
       return HUE_ARM_ERR;
     }
-    recipeCopyField(job.prevRid, sizeof(job.prevRid), pagesLastSceneRid());
-    recipeCopyField(job.rid, sizeof(job.rid), r->scenes[idx].rid);
-    pagesSetLastSceneRid(r->scenes[idx].rid);
-    info->haveOn = true;
-    info->on = true;
-    info->isScene = true;
-    recipeCopyField(info->sceneRid, sizeof(info->sceneRid), r->scenes[idx].rid);
   } else if (strcmp(r->action, "off") == 0) {
     job.haveTargetOn = true;
     job.targetOn = false;
@@ -282,18 +332,78 @@ inline HueArmResult hueJobArmRecipe(const char *pageId, const char *event, bool 
     return HUE_ARM_ERR;
   }
 
-  hueJobPostUser(job);
+  if (!hueJobPostUser(job, cmdKeyPage())) {
+    if (strcmp(pagesLastSceneRid(), cursor) != 0) {
+      pagesSetLastSceneRid(cursor);
+    }
+    return HUE_ARM_ERR;
+  }
+  return HUE_ARM_OK;
+}
+
+// A tap on a page with sides (issue #120). r: the side's recipe, or the double tap's
+// (recipesDouble). lights / now: the lights it acts on and what the loop knows of each; for a scene,
+// the page's two. info->haveOn false: a state is missing, the task reads the lights first and the
+// face waits for the answer. A side tap never moves the scene cursor.
+inline HueArmResult hueJobArmLights(const char *pageId, const HueRecipe *r, const char *const *lights,
+                                    const LightNow *now, uint8_t n, HueArmInfo *info) {
+  *info = HueArmInfo{};
+  if (!r) {
+    return HUE_ARM_NONE;
+  }
+  if (WiFi.status() != WL_CONNECTED || !hueLinkUsable()) {
+    LOG("%s %s skipped: no Bridge link\n", pageId, r->event);
+    return HUE_ARM_ERR;
+  }
+  HueJob &job = gHueArmJob;
+  job = HueJob{};
+  job.kind = HUE_JOB_RECIPE;
+  job.sided = true;
+  hueJobFillPage(&job, pageId);
+  recipeCopyField(job.event, sizeof(job.event), r->event);
+  recipeCopyField(job.action, sizeof(job.action), r->action);
+  recipeCopyField(job.rtype, sizeof(job.rtype), r->rtype);
+  const bool scene = strcmp(r->action, "recall_scene") == 0;
+  if (scene) {
+    if (!hueJobAimScene(&job, r, info)) {
+      return HUE_ARM_ERR;
+    }
+  } else {
+    const LightsAct act = strcmp(r->action, "toggle") == 0 ? LIGHTS_TOGGLE
+                          : strcmp(r->action, "on") == 0   ? LIGHTS_ON
+                                                           : LIGHTS_OFF;
+    const LightsPlan plan = lightsPlan(act, now, n);
+    job.resolveToggle = plan.resolve;
+    job.haveTargetOn = !plan.resolve;
+    job.targetOn = plan.on;
+    info->resolving = plan.resolve;
+    info->haveOn = !plan.resolve;
+    info->on = plan.on;
+  }
+  CmdKey key = cmdKeyLights(scene ? CMD_SCENE : CMD_ONOFF, job.resolveToggle);
+  for (uint8_t i = 0; i < n && i < kCmdLights; i++) {
+    cmdKeyAdd(&key, lights[i]);
+    recipeCopyField(job.lights[i], sizeof(job.lights[0]), lights[i]);
+    job.lightCount++;
+  }
+  if (!hueJobPostUser(job, key)) {
+    if (scene) {
+      pagesSetLastSceneRid(job.prevRid);
+    }
+    return HUE_ARM_ERR;
+  }
   return HUE_ARM_OK;
 }
 
 // off: a Fill dim released in the off zone (TIN-1518). Only on: false goes to the dimmer set; no
 // level, so the light comes back at the level it had.
+// Not for a page with sides (hueJobArmLevel).
 inline bool hueJobArmDim(const char *pageId, int pct, bool off = false, bool faceKnown = false,
                          bool faceOn = false) {
   if (WiFi.status() != WL_CONNECTED || !hueLinkUsable()) {
     return false;
   }
-  static HueJob job;  // Loop only.
+  HueJob &job = gHueArmJob;
   job = HueJob{};
   job.kind = HUE_JOB_DIM;
   job.dimPct = pct;
@@ -304,15 +414,38 @@ inline bool hueJobArmDim(const char *pageId, int pct, bool off = false, bool fac
     recipeCopyField(job.event, sizeof(job.event), "off");  // for the job log line
   }
   hueJobFillPage(&job, pageId);
-  hueJobPostUser(job);
-  return true;
+  return hueJobPostUser(job, cmdKeyPage());
+}
+
+// A level for lights of a page with sides: one (a side's drag) or both (the ring). Nothing is sent to
+// a light that is not in the list. off: a drag let go in the off zone, only on: false.
+inline bool hueJobArmLevel(const char *pageId, const char *const *lights, uint8_t n, int pct, bool off) {
+  if (WiFi.status() != WL_CONNECTED || !hueLinkUsable()) {
+    return false;
+  }
+  HueJob &job = gHueArmJob;
+  job = HueJob{};
+  job.kind = HUE_JOB_DIM;
+  job.sided = true;
+  job.dimPct = pct;
+  job.dimOff = off;
+  recipeCopyField(job.event, sizeof(job.event), off ? "off" : "level");  // for the job log line
+  recipeCopyField(job.pageId, sizeof(job.pageId), pageId);
+  // For two lights the task reads them first: only the ones that are on take the level.
+  CmdKey key = cmdKeyLights(off ? CMD_ONOFF : CMD_LEVEL, !off && n > 1);
+  for (uint8_t i = 0; i < n && i < kCmdLights; i++) {
+    cmdKeyAdd(&key, lights[i]);
+    recipeCopyField(job.lights[i], sizeof(job.lights[0]), lights[i]);
+    job.lightCount++;
+  }
+  return hueJobPostUser(job, key);
 }
 
 inline bool hueJobArmRefresh(const char *pageId, bool scanScenes) {
   if (!pageId || !pageId[0] || !hueLinkUsable()) {
     return false;
   }
-  static HueJob job;  // Loop only.
+  HueJob &job = gHueArmJob;
   job = HueJob{};
   job.kind = HUE_JOB_REFRESH;
   job.scanScenes = scanScenes;
@@ -326,9 +459,15 @@ inline bool hueJobArmRefresh(const char *pageId, bool scanScenes) {
   const HueRecipe *tap = nullptr;
   const HueRecipe *dbl = nullptr;
   if (recipesTwoChildLights(pageId, &tap, &dbl)) {
+    job.sided = recipesSides(pageId, nullptr, nullptr);
     recipeCopyField(job.rtype, sizeof(job.rtype), "light");
     recipeCopyField(job.rid, sizeof(job.rid), tap->rid);
     recipeCopyField(job.rid2, sizeof(job.rid2), dbl->rid);
+    if (job.sided) {
+      memcpy(job.lights[0], job.rid, sizeof(job.lights[0]));
+      memcpy(job.lights[1], job.rid2, sizeof(job.lights[1]));
+      job.lightCount = 2;
+    }
   } else {
     const HueRecipe *sh = recipesFind(pageId, "short");
     if (sh && sh->rid[0] && (strcmp(sh->rtype, "light") == 0 || strcmp(sh->rtype, "grouped_light") == 0)) {
@@ -384,14 +523,13 @@ inline void huePostResult(const HueJobResult &r) {
 // hueServeUser clears the mark once it ran.
 inline bool hueTakeUser(HueJob *out) {
   portENTER_CRITICAL(&gHueJobMux);
-  const bool have = gHueUserSet;
-  if (have) {
-    *out = gHueUser;
-    gHueUserSet = false;
+  const int slot = gHueUserQ.take();
+  if (slot >= 0) {
+    *out = gHueUserJobs[slot];
     gHueUserRunning = true;
   }
   portEXIT_CRITICAL(&gHueJobMux);
-  return have;
+  return slot >= 0;
 }
 
 inline bool hueTakeBg(HueJob *out) {
@@ -415,7 +553,27 @@ inline int hueJobClampPct(int pct) {
   return pct;
 }
 
-inline bool hueJobRunDim(const HueJob &job) {
+inline LightIo hueLightIo(int code) {
+  return code == HTTP_CODE_OK ? LIGHT_OK : (code == HTTP_CODE_NOT_FOUND ? LIGHT_GONE : LIGHT_FAIL);
+}
+
+// out: what each light of the job did (a page with sides only).
+inline bool hueJobRunDim(const HueJob &job, LightOut *out) {
+  if (job.sided) {
+    const auto get = [&job](uint8_t i, bool *on) { return hueLightIo(hueGetOnHttp("light", job.lights[i], on)); };
+    if (job.dimOff) {
+      return lightsRun(
+          job.lightCount, false, false, get,
+          [&job](uint8_t i, bool on) { return hueLightIo(hueSetOnHttp("light", job.lights[i], on)); }, out);
+    }
+    const int level = hueJobClampPct(job.dimPct);
+    return lightsLevelRun(
+        job.lightCount, level, get,
+        [&job, level](uint8_t i, bool turnOn) {
+          return hueLightIo(huePutDimming("light", job.lights[i], level, turnOn));
+        },
+        out);
+  }
   if (job.dimOff) {
     // Only on: false, to the group or to every light of the set: no GET, no brightness.
     if (job.dimMode == PAGE_DIM_GROUP && job.dimGroupRid[0]) {
@@ -439,7 +597,7 @@ inline bool hueJobRunDim(const HueJob &job) {
     bool groupOn = false;
     const bool got = hueGetLightState("grouped_light", job.dimGroupRid, &groupOn, nullptr);
     return huePutDimming("grouped_light", job.dimGroupRid, pct,
-                         hueDimGroupTurnsOn(got, groupOn, job.dimFaceKnown, job.dimFaceOn));
+                         hueDimGroupTurnsOn(got, groupOn, job.dimFaceKnown, job.dimFaceOn)) == HTTP_CODE_OK;
   }
   if (job.dimMode != PAGE_DIM_LIGHTS || job.dimLightCount == 0) {
     return false;
@@ -465,10 +623,10 @@ inline bool hueJobRunDim(const HueJob &job) {
       continue;
     }
     if (anyOn) {
-      if (got[i] && on[i] && huePutDimming("light", job.dimLights[i], pct, false)) {
+      if (got[i] && on[i] && huePutDimming("light", job.dimLights[i], pct, false) == HTTP_CODE_OK) {
         ok = true;
       }
-    } else if (huePutDimming("light", job.dimLights[i], pct, true)) {
+    } else if (huePutDimming("light", job.dimLights[i], pct, true) == HTTP_CODE_OK) {
       ok = true;
     }
   }
@@ -478,9 +636,6 @@ inline bool hueJobRunDim(const HueJob &job) {
 // No settle delay and no readback here: the loop queues a background refresh afterwards.
 inline bool hueJobRunRecipe(const HueJob &job, HueJobResult *out) {
   if (strcmp(job.action, "recall_scene") == 0) {
-    out->isScene = true;
-    recipeCopyField(out->chosenRid, sizeof(out->chosenRid), job.rid);
-    recipeCopyField(out->prevRid, sizeof(out->prevRid), job.prevRid);
     if (job.sceneCount == 0) {
       return false;
     }
@@ -514,6 +669,13 @@ inline bool hueJobRunRecipe(const HueJob &job, HueJobResult *out) {
     }
     return false;
   }
+  if (job.sided) {
+    return lightsRun(
+        job.lightCount, job.resolveToggle, job.targetOn,
+        [&job](uint8_t i, bool *on) { return hueLightIo(hueGetOnHttp("light", job.lights[i], on)); },
+        [&job](uint8_t i, bool on) { return hueLightIo(hueSetOnHttp("light", job.lights[i], on)); },
+        out->lightOut);
+  }
   if (job.resolveToggle) {
     bool cur = false;
     if (!hueGetOn(job.rtype, job.rid, &cur)) {
@@ -537,18 +699,34 @@ inline bool hueJobRunRecipe(const HueJob &job, HueJobResult *out) {
   return false;
 }
 
+// A result with everything the loop needs to match it to its command; ok is still false.
+inline void hueResultInit(const HueJob &job, HueJobResult *r) {
+  *r = HueJobResult{};
+  r->kind = job.kind;
+  r->gen = job.gen;
+  recipeCopyField(r->pageId, sizeof(r->pageId), job.pageId);
+  recipeCopyField(r->event, sizeof(r->event), job.event);
+  if (strcmp(job.action, "recall_scene") == 0) {
+    r->isScene = true;
+    recipeCopyField(r->chosenRid, sizeof(r->chosenRid), job.rid);
+    recipeCopyField(r->prevRid, sizeof(r->prevRid), job.prevRid);
+  }
+  r->sided = job.sided;
+  r->lightCount = job.lightCount;
+  memcpy(r->lights, job.lights, sizeof(r->lights));
+  r->pct = job.dimPct;
+}
+
 inline void hueRunUserJob(const HueJob &job) {
   static HueJobResult r;  // hueJob task only.
-  r = HueJobResult{};
-  r.kind = job.kind;
-  r.gen = job.gen;
-  recipeCopyField(r.pageId, sizeof(r.pageId), job.pageId);
-  recipeCopyField(r.event, sizeof(r.event), job.event);
+  hueResultInit(job, &r);
   const unsigned long t0 = millis();
-  if (job.kind == HUE_JOB_RECIPE) {
+  if (cmdExpired(t0, job.postedMs)) {
+    LOG("job %s waited %lums: not run\n", job.event, t0 - job.postedMs);
+  } else if (job.kind == HUE_JOB_RECIPE) {
     r.ok = hueJobRunRecipe(job, &r);
   } else if (job.kind == HUE_JOB_DIM) {
-    r.ok = hueJobRunDim(job);
+    r.ok = hueJobRunDim(job, r.lightOut);
   }
   LOG("job %s %s %s %lums\n", job.kind == HUE_JOB_DIM ? "dim" : "recipe", job.event, r.ok ? "ok" : "FAIL",
       millis() - t0);
@@ -572,17 +750,8 @@ inline bool hueServeUser() {
 inline void hueFailUser() {
   HueJob job;
   while (hueTakeUser(&job)) {
-    HueJobResult r{};
-    r.kind = job.kind;
-    r.gen = job.gen;
-    recipeCopyField(r.pageId, sizeof(r.pageId), job.pageId);
-    recipeCopyField(r.event, sizeof(r.event), job.event);
-    if (strcmp(job.action, "recall_scene") == 0) {
-      r.isScene = true;
-      recipeCopyField(r.chosenRid, sizeof(r.chosenRid), job.rid);
-      recipeCopyField(r.prevRid, sizeof(r.prevRid), job.prevRid);
-    }
-    r.ok = false;
+    HueJobResult r;
+    hueResultInit(job, &r);
     huePostResult(r);
     gHueUserRunning = false;
   }
@@ -599,7 +768,38 @@ inline bool hueJobRunRefresh(const HueJob &job) {
   recipeCopyField(out.pageId, sizeof(out.pageId), job.pageId);
 
   const bool lightsDim = job.dimMode == PAGE_DIM_LIGHTS && job.dimLightCount > 0;
-  if (job.rid[0] && job.rid2[0] && strcmp(job.rtype, "light") == 0) {
+  bool half = false;  // a page with sides: a light did not answer
+  if (job.sided) {
+    // One GET per light, each with its own answer. pct is only for the readback's log line.
+    out.sided = true;
+    out.lightCount = job.lightCount;
+    memcpy(out.lights, job.lights, sizeof(out.lights));
+    for (uint8_t i = 0; i < job.lightCount; i++) {
+      if (hueServeUser()) {
+        return false;
+      }
+      LightOut &o = out.lightOut[i];
+      const LightIo io = hueLightIo(hueGetLightHttp(job.lights[i], &o.on, &o.haveLevel, &o.level));
+      o.known = io == LIGHT_OK;
+      o.gone = io == LIGHT_GONE;
+      half = half || io == LIGHT_FAIL;
+      if (!o.known) {
+        continue;
+      }
+      if (o.haveLevel && (!out.haveBri || (o.on && !out.on))) {
+        out.haveBri = true;
+        out.pct = o.level;
+      }
+      out.haveOn = true;
+      out.on = out.on || o.on;
+    }
+    if (lightsNoneAnswered(out.lightOut, job.lightCount)) {
+      // The Bridge does not answer: asking for each scene would only wait for more timeouts, and
+      // "no scene" would be a guess. The name on the face stays.
+      huePostResult(out);
+      return true;
+    }
+  } else if (job.rid[0] && job.rid2[0] && strcmp(job.rtype, "light") == 0) {
     bool tapOn = false;
     bool dblOn = false;
     int tapBri = 50;
@@ -628,11 +828,9 @@ inline bool hueJobRunRefresh(const HueJob &job) {
         out.pct = hueJobClampPct(gotTap ? tapBri : dblBri);
       }
     }
-    huePostResult(out);
+    huePostResult(out);  // the old pair has no scenes
     return true;
-  }
-
-  if (job.dimMode == PAGE_DIM_GROUP && job.dimGroupRid[0]) {
+  } else if (job.dimMode == PAGE_DIM_GROUP && job.dimGroupRid[0]) {
     if (hueServeUser()) {
       return false;
     }
@@ -694,7 +892,7 @@ inline bool hueJobRunRefresh(const HueJob &job) {
   }
 
   if (out.haveOn && !out.on) {
-    out.haveScene = true;
+    out.haveScene = !half;  // the light that did not answer may be on, in a scene
     out.sceneHave = false;
     huePostResult(out);
     return true;
@@ -1078,7 +1276,7 @@ inline uint32_t hueWorkerWaitMs() {
 // every second or faster).
 inline bool hueJobWorkerIdle() {
   portENTER_CRITICAL(&gHueJobMux);
-  const bool queued = gHueUserSet || gHueBgSet;
+  const bool queued = gHueUserQ.count() > 0 || gHueBgSet;
   portEXIT_CRITICAL(&gHueJobMux);
   return !queued && !gHueUserRunning && !gHueWorkerBusy && gHueSnapReqSeq == gHueSnapDoneSeq &&
          hueLinkUsable();  // LINK_READY or LINK_UNREACHABLE (hue.h)
@@ -1098,7 +1296,9 @@ inline void hueJobBegin() {
     return;
   }
   hueStrEnsure();
-  gHueResultQ = xQueueCreate(8, sizeof(HueJobResult));
+  // Room for every waiting command, the running one and a refresh, with some to spare: a lost
+  // result would leave the face waiting for it until the next read.
+  gHueResultQ = xQueueCreate(kHueUserMax + 4, sizeof(HueJobResult));
   gHueSnapDone = xSemaphoreCreateBinary();
   gLinkClrSeen = gHueClrEpoch;
   // TLS + mDNS + snapshot streams: more stack than a recipe PUT.

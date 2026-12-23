@@ -422,6 +422,17 @@ inline void dispFillArc(int16_t cx, int16_t cy, int16_t rOuter, int16_t rInner, 
   }
 }
 
+// Pixels for a face that knows its own (sea.h): in bounds by contract, damage marked once per span.
+inline void dispVSpan(int16_t x, int16_t y0, int16_t y1, uint16_t color) {
+  dispMark(x, y0, 1, (int16_t)(y1 - y0 + 1));
+  uint16_t *p = gCanvas->getFramebuffer() + y0 * kScreenW + x;
+  for (int16_t y = y0; y <= y1; y++, p += kScreenW) {
+    *p = color;
+  }
+}
+inline uint16_t dispPixel(int16_t x, int16_t y) { return gCanvas->getFramebuffer()[y * kScreenW + x]; }
+inline void dispSetPixel(int16_t x, int16_t y, uint16_t color) { gCanvas->writePixelPreclipped(x, y, color); }
+
 // ---------------------------------------------------------------- lifecycle
 
 // lit = false: the backlight stays off (the chip restart after an hour without a network).

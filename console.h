@@ -460,7 +460,7 @@ inline void consoleApplyConfig(const char *body) {
   }
   gRecipesBidReset = false;
 
-  // Do not copy recipes/pages onto the stack: HueRecipe×16 is ~10 KB and loopTask has 8 KB.
+  // Do not copy recipes/pages onto the stack: gRecipes is ~15 KB and loopTask has 8 KB.
   uint32_t rev = 0;
   if (!recipesParseConfig(body, &rev)) {
     recipesLoad();
@@ -472,15 +472,15 @@ inline void consoleApplyConfig(const char *body) {
   // A page id can now point at other lights: what the switch remembered per page no longer holds
   // (TIN-1874).
   levelMemClear();
-  // Recipes and pages first, the rev only after both (recipesSaveRev).
-  const bool saved = recipesSaveData() && pagesSave() && recipesSaveRev();
+  const bool saved = recipesSaveConfig();
   if (saved) {
     pagesSaveSchema();
   }
   gNeedHueState = true;
   gNeedFullPaint = true;
   // Poll once more right away so the console sees the new rev (answered with 204). After a
-  // failed write NVS keeps the old rev, so the next poll brings this config again.
+  // failed write the config runs from RAM, and the first poll after the next boot brings it again
+  // (recipesSaveConfig).
   gConsoleConfirmPoll = saved;
   if (!saved) {
     LOGLN("console config NVS write failed — rev not stored");
@@ -560,7 +560,7 @@ inline void consolePollTick(unsigned long now) {
   if (consoleJobBusy()) {
     return;
   }
-  if (gTouchDown || gIdleWakeHold || gDimDragging || gTapWaitDouble) {
+  if (gTouchDown || gIdleWakeHold || gDimDragging || gTap.wait) {
     return;
   }
 

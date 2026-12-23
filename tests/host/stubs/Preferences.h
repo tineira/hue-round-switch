@@ -11,6 +11,8 @@
 // For the Wi-Fi list tests: writeLog() records every write in order ("put:<key>", "del:<key>",
 // "clear"), and powerCutAfter(n) lets n more writes through, then fails every write (returns 0
 // or false and changes nothing) until powerCutAfter(-1), like a power cut mid-sequence.
+// roomFor(n) makes a string write fail when it does not fit in n bytes beside everything stored,
+// the old value of the same key included, as in the real NVS; roomFor(0) is no limit.
 class Preferences {
  public:
   static std::map<std::string, std::map<std::string, std::string>> &store() {
@@ -26,6 +28,12 @@ class Preferences {
     return n;
   }
   static void powerCutAfter(long n) { writesLeft() = n; }
+
+  static size_t &room() {
+    static size_t n = 0;
+    return n;
+  }
+  static void roomFor(size_t n) { room() = n; }
 
   bool begin(const char *name, bool readOnly = false) {
     ns_ = name ? name : "";
@@ -51,7 +59,7 @@ class Preferences {
   }
 
   size_t putString(const char *key, const char *value) {
-    if (!value || !write(std::string("put:") + key)) {
+    if (!value || !fits(strlen(value)) || !write(std::string("put:") + key)) {
       return 0;
     }
     store()[ns_][key] = value;
@@ -94,6 +102,18 @@ class Preferences {
   std::string ns_;
   bool ro_ = false;
   bool open_ = false;
+
+  static bool fits(size_t len) {
+    if (room() == 0) {
+      return true;
+    }
+    for (const auto &ns : store()) {
+      for (const auto &kv : ns.second) {
+        len += kv.second.size();
+      }
+    }
+    return len <= room();
+  }
 
   bool write(const std::string &what) {
     if (!open_ || ro_) {

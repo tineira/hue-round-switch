@@ -146,7 +146,8 @@ inline int unconfBreathPct(float motion, unsigned long t) {
 // ---------------------------------------------------------------- per-page memory (RAM)
 
 // The last confirmed state of each page, so a swipe can show it at once. Kept until restart
-// (RAM survives screen sleep and light sleep). Keyed by page id; the oldest entry goes first.
+// (RAM survives screen sleep and light sleep). Keyed by page id; the oldest entry goes first. A page
+// with sides keeps tap / dbl as its left / right light, and a level for each (side_state.h).
 inline constexpr int kLevelMemSlots = 8;
 
 struct LevelMem {
@@ -157,6 +158,7 @@ struct LevelMem {
   bool dblKnown, dblOn;
   bool briKnown;
   int bri;
+  uint8_t sidePct[2];  // a page with sides: each light's last level, 0 = none (side_state.h)
   uint32_t seq;  // last write, for replacing the oldest
 };
 

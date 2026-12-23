@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.16.1"
+#define FIRMWARE_VERSION "0.17.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -149,8 +149,7 @@ static void gestureDrop() {
   gTouchNoPtPasses = 0;
   gTouchIrqHigh = false;
   gUiPressed = false;
-  gTapWaitDouble = false;
-  gSecondTap = false;
+  gTap.drop();
   gDimDragging = false;
   gSwipeDone = false;
   gTouchMode = TOUCH_IDLE;
@@ -327,7 +326,7 @@ static void powerLoopTick(unsigned long now) {
   in.usbWifiBusy = usbWifiBusy();
   in.updating = gUi == UI_UPDATING || gOtaUiPhase.load() != OTA_UI_NONE;
   in.otaWaiting = gWifiOtaWaiting.load();
-  in.touch = gTouchDown || gTouchPend || gDimDragging || gUiPressed || gTapWaitDouble || touchIrqPressed();
+  in.touch = gTouchDown || gTouchPend || gDimDragging || gUiPressed || gTap.wait || touchIrqPressed();
   in.consoleBusy = consoleJobBusy();
   // The worker holds its own locks inside a pass, and its timeouts keep time across light sleep,
   // so only queued work, a pass in flight and link setup keep the loop from sleeping.

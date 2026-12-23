@@ -4,6 +4,14 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.17.0 — 2026-12-22
+
+- One page can now control two lights, one on each side of the screen. Tap the left side for one light and the right side for the other. Set it up in the console: choose **Left and right** under Controls on the page.
+- On those pages, a double tap anywhere acts on both lights, or changes the scene of the whole room or zone. You choose which in the console. Two quick taps close together count as a double tap, also across the middle; quick taps far apart, one on each side, change each light.
+- On a Fill page with left and right, each light has its own wave at its own level. Drag up or down on a side to dim only that light. On a Classic page the ring dims both.
+- Pages that already had two different lights on tap and double tap change to left and right by themselves after the update: the tap light goes to the left, the double-tap light to the right.
+- If the Hue Bridge does not answer, a tap that waited more than 20 seconds is cancelled and the rim turns red, so a light does not change long after you tapped.
+
 ### 0.16.1 — 2026-12-22
 
 - On a Fill page, the two waves you see while the switch waits for the Hue Bridge are easier to tell apart: the second wave has a new color in most color themes.

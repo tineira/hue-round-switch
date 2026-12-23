@@ -559,7 +559,7 @@ inline void otaLoopTick(unsigned long now) {
   const uint8_t ph = gOtaUiPhase;
   if (ph == OTA_UI_ASK) {
     const bool screenOk = gUi == UI_READY || gUi == UI_EMPTY;
-    const bool touchQuiet = !gTouchDown && !gIdleWakeHold && !gDimDragging && !gTapWaitDouble && !gUiPressed &&
+    const bool touchQuiet = !gTouchDown && !gIdleWakeHold && !gDimDragging && !gTap.wait && !gUiPressed &&
                             (now - gIdleLastMs) >= kOtaQuietMs;
     const bool hueQuiet = hueJobUserIdle();
     uint8_t ask = OTA_UI_ASK;

@@ -47,6 +47,7 @@ struct PageTheme {
   uint16_t accent;
   uint16_t ringTrack;
   uint16_t error;
+  uint16_t bright;  // a Fill page with sides: the right light's wave (sea.h); the left one's is fillOn
 };
 
 // Hex from the console's lib/round-themes.ts → RGB565.
@@ -57,45 +58,45 @@ static constexpr uint16_t hx(uint32_t h) {
 
 static const PageTheme kPageThemes[] = {
     {"ember", hx(0x101410), hx(0xeee8e0), hx(0x7c7a74), hx(0xa54a00), hx(0x212021), hx(0xff9e00),
-     hx(0x313131), hx(0xf80000)},
+     hx(0x313131), hx(0xf80000), hx(0xbd6100)},
     {"night", hx(0x050506), hx(0xf4f1ea), hx(0xd8cfc4), hx(0xc47a10), hx(0x121214), hx(0xffb020),
-     hx(0x2a2a22), hx(0xff5555)},
+     hx(0x2a2a22), hx(0xff5555), hx(0xa84a10)},
     {"coal", hx(0x0a0a0a), hx(0xd8d0c8), hx(0x6a6660), hx(0x5c2e12), hx(0x161616), hx(0xc45c18),
-     hx(0x242424), hx(0xc04040)},
+     hx(0x242424), hx(0xc04040), hx(0x884115)},
     {"graphite", hx(0x121314), hx(0xecece8), hx(0x9a9ca0), hx(0x6a5a40), hx(0x1c1d1f), hx(0xd4b483),
-     hx(0x2e3035), hx(0xd9897c)},
+     hx(0x2e3035), hx(0xd9897c), hx(0x8f7957)},
     {"ink", hx(0x0b1016), hx(0xe8eef6), hx(0x8fa0b5), hx(0x0e4a48), hx(0x121a24), hx(0x3dd6c6),
-     hx(0x243040), hx(0xf07a72)},
+     hx(0x243040), hx(0xf07a72), hx(0x22857d)},
     {"ocean", hx(0x071018), hx(0xdceef8), hx(0x7fa3bb), hx(0x0a4a6a), hx(0x0d1b28), hx(0x38bdf8),
-     hx(0x1c3348), hx(0xfb7185)},
+     hx(0x1c3348), hx(0xfb7185), hx(0x1d7aa6)},
     {"nord", hx(0x2e3440), hx(0xeceff4), hx(0xa0a8b8), hx(0x4c566a), hx(0x3b4252), hx(0x88c0d0),
-     hx(0x434c5e), hx(0xbf616a)},
+     hx(0x434c5e), hx(0xbf616a), hx(0x658194)},
     {"plum", hx(0x140f14), hx(0xf3e8ee), hx(0xb39aa8), hx(0x6a3048), hx(0x1d161d), hx(0xe8a0b4),
-     hx(0x3a2c36), hx(0xe07a7a)},
+     hx(0x3a2c36), hx(0xe07a7a), hx(0x9f5f75)},
     {"violet", hx(0x120e18), hx(0xf0e8ff), hx(0xa090b8), hx(0x4a3470), hx(0x1a1524), hx(0xc4a0ff),
-     hx(0x322848), hx(0xff6a8a)},
+     hx(0x322848), hx(0xff6a8a), hx(0x7d61ac)},
     {"dracula", hx(0x1e1f29), hx(0xf8f8f2), hx(0xb0b3c8), hx(0x5a3d78), hx(0x282a36), hx(0xbd93f9),
-     hx(0x44475a), hx(0xff5555)},
+     hx(0x44475a), hx(0xff5555), hx(0x8461ae)},
     {"matrix", hx(0x020402), hx(0xd0ffd4), hx(0x5f9e68), hx(0x0a3a14), hx(0x071208), hx(0x00ff41),
-     hx(0x1a3d1e), hx(0xff4d4d)},
+     hx(0x1a3d1e), hx(0xff4d4d), hx(0x068d27)},
     {"forest", hx(0x0c120e), hx(0xe8f0e6), hx(0x8fa88c), hx(0x3a4a18), hx(0x151e17), hx(0xc9a227),
-     hx(0x2a3a2c), hx(0xe07a6a)},
+     hx(0x2a3a2c), hx(0xe07a6a), hx(0x766f1e)},
     {"copper", hx(0x16100c), hx(0xf4ece4), hx(0xb09078), hx(0x8a4020), hx(0x241810), hx(0xe07a3d),
-     hx(0x3a2a20), hx(0xe06050)},
+     hx(0x3a2a20), hx(0xe06050), hx(0xae582c)},
     {"snow", hx(0xe8eef4), hx(0x1a2330), hx(0x5c6b7a), hx(0xc5d8f0), hx(0xf4f6f8), hx(0x2563eb),
-     hx(0xc8d4e0), hx(0xb42318)},
+     hx(0xc8d4e0), hx(0xb42318), hx(0x6d98ed)},
     {"paper", hx(0xe8e0d4), hx(0x1c1814), hx(0x6e675c), hx(0xe8c4a0), hx(0xf3eee4), hx(0xc45c26),
-     hx(0xd4c8b8), hx(0xa33b2a)},
+     hx(0xd4c8b8), hx(0xa33b2a), hx(0xd48b5d)},
     {"sand", hx(0xe8dcc8), hx(0x2a2118), hx(0x7a6a58), hx(0xe0b090), hx(0xf4ecdf), hx(0xb85c38),
-     hx(0xd4c4a8), hx(0xa33b2a)},
+     hx(0xd4c4a8), hx(0xa33b2a), hx(0xca8260)},
     {"linen", hx(0xe6e2d4), hx(0x2a2a1c), hx(0x6e6e58), hx(0xc8c4a0), hx(0xf2efe4), hx(0x6a7a38),
-     hx(0xd0ccb8), hx(0xa04030)},
+     hx(0xd0ccb8), hx(0xa04030), hx(0x949b67)},
     {"meadow", hx(0xdce8d8), hx(0x1c2a1c), hx(0x5a7058), hx(0xa8c898), hx(0xe8f0e4), hx(0x3d8a4a),
-     hx(0xc0d4bc), hx(0xb04030)},
+     hx(0xc0d4bc), hx(0xb04030), hx(0x6da66d)},
     {"sky", hx(0xd4e4f0), hx(0x183040), hx(0x5a7088), hx(0xa0c8e8), hx(0xe8f2f8), hx(0x2a8ad4),
-     hx(0xb8d0e0), hx(0xc04040)},
+     hx(0xb8d0e0), hx(0xc04040), hx(0x5fa6dd)},
     {"porcelain", hx(0xf0e4e4), hx(0x3a2028), hx(0x8a6870), hx(0xe8b8c0), hx(0xf8eeee), hx(0xc45a70),
-     hx(0xe0c8cc), hx(0xb03030)},
+     hx(0xe0c8cc), hx(0xb03030), hx(0xd48494)},
 };
 
 static const size_t kPageThemeCount = sizeof(kPageThemes) / sizeof(kPageThemes[0]);
@@ -309,7 +310,7 @@ inline bool pagesAnyFill() {
 // The axis the swipe uses. On a Fill page a vertical drag dims, so a switch with any Fill
 // page swipes horizontally whatever pageSwipeAxis says (console issue #99). gPageSwipeAxis
 // keeps the value the console sent. This reads the stored face, never the drawn one: a Fill page
-// that draws the split face (two lights, rule 24) still makes the switch swipe horizontally, so
+// that draws the split face (the old pair, rule 24) still makes the switch swipe horizontally, so
 // the swipe direction does not change when a page's recipes change.
 inline PageSwipeAxis pagesSwipeAxis() { return pagesAnyFill() ? PAGE_SWIPE_HORIZONTAL : gPageSwipeAxis; }
 
@@ -585,6 +586,15 @@ inline bool pagesSave() {
   prefs.end();
   pagesMarkSaved();
   return ok;
+}
+
+// Before a rewrite that did not fit beside the old pages (recipesSaveConfig).
+inline void pagesDropSaved() {
+  Preferences prefs;
+  if (prefs.begin("pages", false)) {
+    prefs.remove("json");
+    prefs.end();
+  }
 }
 
 inline void pagesClear() {

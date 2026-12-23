@@ -11,6 +11,9 @@
 #include "hue_job.h"
 #include "pages.h"
 #include "recipes.h"
+#include "sea.h"
+#include "side_state.h"
+#include "tap_sides.h"
 #include "text_style.h"
 #include "touch.h"
 #include "wifi_listen.h"
@@ -51,9 +54,7 @@ static_assert(kBtnRadius == kStatusDiscR && kRingInner == kStatusRingIn && kRing
 static const float kLevelStartDeg = 135.0f;
 static const float kLevelSpanDeg = 270.0f;
 static const int16_t kDotsY = 197;
-// Counted from the detected lift. The lift is now seen ~30 ms after the finger leaves
-// (was 80-400 ms), so the window grew to keep slow double taps reaching it.
-static const unsigned long kDoubleTapMs = 400;
+static_assert(kTapSplitX == kScreenCx, "the sides of a tap are the halves the split face draws");
 // INT (D7) stays low while a finger is on the glass; Seeed's driver reads INT high as
 // released. 30 ms of INT high ends the touch, even if the chip still repeats the last
 // point. A fast double tap is then two touches, not one long press.
@@ -365,6 +366,35 @@ inline bool gReadbackEarlyOn = false;
 inline int gReadbackEarlyPct = -1;
 inline unsigned long gReadbackCmdMs = 0;
 
+// A page with sides (issue #120): what the switch knows of each light (side_state.h). 0 is left, 1 is
+// right. Everything reads it through uiSide; the rest of it is further down ("a page with sides").
+inline SideLight gSide[2];
+inline char gSideRid[2][40] = {};  // the lights gSide is about (also loaded for the old pair)
+inline bool gSidesLive = false;
+
+// The one place to ask for a side's state: on, level, last level, confirmed.
+inline SideView uiSide(uint8_t s) { return sideView(gSide[s]); }
+
+// Its Fill face, the sea (sea.h): each light's own motion, and which side a drag dims (only while
+// gDimDragging). What the canvas shows (2.6 KB) is in PSRAM, made at the first draw.
+inline SeaMotion gSeaMotion[2];
+inline SeaClock gSeaClock;
+inline int8_t gSeaDragSide = 0;
+inline SeaCanvas *gSea = nullptr;
+
+inline void uiSeaMotionReset() {
+  seaDrop(&gSeaMotion[0]);
+  seaDrop(&gSeaMotion[1]);
+}
+
+// The canvas no longer holds a Fill face: the next draw is a full one.
+inline void uiFillForget() {
+  gFillShown.valid = false;
+  if (gSea) {
+    gSea->shown.valid = false;
+  }
+}
+
 inline void uiTouchRearm(unsigned long now, unsigned long ms) {
   gTouchRearmAt = now;
   gTouchRearmFor = ms;
@@ -388,9 +418,7 @@ inline int16_t gTouchStartX = -1;
 inline int16_t gTouchStartY = -1;
 inline TouchMode gTouchMode = TOUCH_IDLE;
 inline bool gSwipeDone = false;
-inline bool gTapWaitDouble = false;
-inline bool gSecondTap = false;
-inline unsigned long gTapWaitMs = 0;
+inline TapSeq gTap;  // a first tap waiting for a second one (tap_sides.h)
 inline bool gSceneHave = false;
 inline char gSceneName[49] = {0};
 inline bool gScreenIdle = false;  // Backlight off; the first touch only wakes
@@ -399,7 +427,10 @@ inline unsigned long gIdleLastMs = 0;
 
 inline UiScreen uiFromRecipes() { return gPageCount > 0 ? UI_READY : UI_EMPTY; }
 
-inline bool uiPageHasDouble() { return recipesFind(pagesActiveId(), "double_click") != nullptr; }
+inline bool uiPageHasDouble() { return recipesDouble(pagesActiveId()) != nullptr; }
+
+// The active page has sides (issue #120): a tap acts on the light of the half it starts on.
+inline bool uiPageHasSides() { return recipesSides(pagesActiveId(), nullptr, nullptr); }
 
 inline bool uiHasDim() { return pagesHasDim(); }
 
@@ -420,9 +451,15 @@ inline const PageTheme *uiTheme() {
 }
 
 // The active page DRAWS the Fill face (Ready only; status screens keep the classic layout).
-// A Fill page with two lights (rule 24) draws the split face instead: drawing, partial updates
+// A Fill page with the old pair (rule 24) draws the split face instead: drawing, partial updates
 // and gestures all follow this. The swipe axis follows the stored face (pagesSwipeAxis).
 inline bool uiFillFace() { return gUi == UI_READY && recipesActiveDrawsFill(); }
+
+// ... and it is a page with sides: a wave per light (sea.h), and a drag dims one side.
+inline bool uiSeaFace() { return gUi == UI_READY && gSidesLive && pagesActiveIsFill(); }
+
+// The Classic ring is being dragged: on a page with sides it sets both lights.
+inline bool uiRingDragging() { return gDimDragging && !uiSeaFace(); }
 
 inline uint16_t uiFillCol(const PageTheme *t) { return uiLightLit() ? t->fillOn : t->fillOff; }
 
@@ -689,6 +726,9 @@ inline void uiClassicLevelCols(const PageTheme *t, unsigned long now, uint16_t *
 }
 
 inline void uiDrawLevel() {
+  if (uiSeaFace()) {
+    return;  // the water is the level, and the face has just been drawn
+  }
   if (gDisplayOk && !gScreenIdle && uiFillFace()) {
     uiFillDraw();  // on Fill the level is the fill height
     return;
@@ -744,8 +784,7 @@ inline void uiIdleEnter() {
   }
   gScreenIdle = true;
   gIdleWakeHold = false;
-  gTapWaitDouble = false;
-  gSecondTap = false;
+  gTap.drop();
   gUiPressed = false;
   displayIdlePanel();
   gRimDrawn = false;  // the canvas is black now
@@ -761,8 +800,7 @@ inline void uiIdleWake(unsigned long now) {
   gNeedFullPaint = false;
   gNeedHueState = true;
   gIdleLastMs = now;
-  gTapWaitDouble = false;
-  gSecondTap = false;
+  gTap.drop();
   uiPaint();
   LOG("display wake\n");
 }
@@ -1215,10 +1253,8 @@ inline void uiRimTick(unsigned long now) {
   gRimDirty = false;
 }
 
-inline void uiDrawPageDotsCols(uint16_t on, uint16_t idle) {
-  if (!gDisplayOk || gPageCount < 2) {
-    return;
-  }
+// The page dots: one row that fits the inner disc. False: they do not fit.
+inline bool uiDotsPlace(SeaDots *p) {
   const uint8_t n = gPageCount;
   const int16_t y = kDotsY;
   const int16_t budget = uiDiscChord(y, kBtnRadius) - 16;
@@ -1233,16 +1269,25 @@ inline void uiDrawPageDotsCols(uint16_t on, uint16_t idle) {
     gap = 4;
   }
   if (width() > budget || budget < 8) {
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%u/%u", gPageIndex + 1, n);
-    displayTextCenter(buf, y, kFontStatus, idle);
+    return false;
+  }
+  *p = SeaDots{n, gPageIndex, (int16_t)(kScreenCx - (int16_t)width() / 2 + d / 2), y, (int16_t)(d + gap), (int16_t)(d / 2)};
+  return true;
+}
+
+inline void uiDrawPageDotsCols(uint16_t on, uint16_t idle) {
+  if (!gDisplayOk || gPageCount < 2) {
     return;
   }
-  const int total = width();
-  const int16_t x0 = kScreenCx - (int16_t)total / 2 + d / 2;
-  for (uint8_t i = 0; i < n; i++) {
-    const int16_t x = x0 + (int16_t)i * (int16_t)(d + gap);
-    dispFillCircle(x, y, d / 2, i == gPageIndex ? on : idle);
+  SeaDots p;
+  if (!uiDotsPlace(&p)) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%u/%u", gPageIndex + 1, gPageCount);
+    displayTextCenter(buf, kDotsY, kFontStatus, idle);
+    return;
+  }
+  for (uint8_t i = 0; i < p.n; i++) {
+    dispFillCircle((int16_t)(p.x0 + (int16_t)i * p.step), p.y, p.r, i == p.active ? on : idle);
   }
 }
 
@@ -1482,6 +1527,95 @@ inline void uiDrawBattSign(const PageTheme *t, int key, uint16_t bgA, uint16_t b
   uiBattIcon(kScreenCx, kBattSignY, kBattSignW, kBattSignH, 1, (int16_t)battSignFillPx(key), l.iconCol, l.iconCol);
 }
 
+// ---------------------------------------------------------------- the sea (a Fill page with sides)
+
+// sea.h draws the face; this gives it the canvas, the state of each light and the icons on top.
+static const SeaBox kSeaIcons[SEA_ICONS] = {
+    {kScreenCx - 5, kScreenCx + 5, kTokenMarkY - 5, kTokenMarkY + 5},
+    {kScreenCx - kBattChipW / 2 - 2, kScreenCx + kBattChipW / 2 + 2, kFillElemBatt.y0, kFillElemBatt.y1},
+#if SERIAL_DEBUG
+    {20, 219, kFillElemBattDbg.y0, kFillElemBattDbg.y1},
+#else
+    {0, 0, 0, 0},
+#endif
+};
+
+struct UiSeaSurf {
+  const SeaFrame &f;
+  void vspan(int x, int y0, int y1, uint16_t c) { dispVSpan((int16_t)x, (int16_t)y0, (int16_t)y1, c); }
+  uint16_t get(int x, int y) { return dispPixel((int16_t)x, (int16_t)y); }
+  void put(int x, int y, uint16_t c) { dispSetPixel((int16_t)x, (int16_t)y, c); }
+  void icon(uint8_t i) {
+    if (i == SEA_TOKEN) {
+      dispFillCircle(kScreenCx, kTokenMarkY, 4, f.t->error);
+    } else if (i == SEA_BATT) {
+      uiDrawBattSign(f.t, f.icon[SEA_BATT], f.t->fillOn, f.t->bright);
+    }
+#if SERIAL_DEBUG
+    if (i == SEA_DBG) {
+      char buf[32];
+      uiBattDbgText(buf, sizeof(buf));
+      displayTextCenter(buf, kBattDbgY, kFontSceneClassic, f.t->ink);
+      uiBattDbgText2(buf, sizeof(buf));
+      displayTextCenter(buf, kBattDbgY2, kFontSceneClassic, f.t->ink);
+    }
+#endif
+  }
+};
+
+inline void uiSeaDraw() {
+  if (!gDisplayOk || gScreenIdle) {
+    return;
+  }
+  PERF_SCOPE("sea face");
+  CRUMB_STEP(STEP_FILL_DRAW);
+  if (!gSea) {
+    gSea = (SeaCanvas *)heap_caps_calloc(1, sizeof(SeaCanvas), MALLOC_CAP_SPIRAM);
+    gSea = gSea ? gSea : (SeaCanvas *)calloc(1, sizeof(SeaCanvas));
+    if (!gSea) {
+      return;
+    }
+  }
+  if (gFillShown.valid) {
+    uiFillForget();  // the canvas holds the one-light face
+  }
+  const PageTheme *t = uiTheme();
+  const uint32_t now = millis();
+  const int8_t drag = gDimDragging ? gSeaDragSide : kSeaNoDrag;
+  SideView v[2];
+  for (uint8_t s = 0; s < 2; s++) {
+    v[s] = uiSide(s);
+    if (s != drag) {
+      seaSync(&gSeaMotion[s], v[s], now);
+    }
+  }
+  SeaFrame w;
+  seaFrameOf(&w, t, v, gSeaMotion, drag, gFillDimDrawn, gFillDimTarget == kFillDimOff, now);
+  // A scene shows its name at once, while the waves still wait for its levels.
+  if (drag < 0 && gSceneHave && (v[0].on || v[1].on)) {
+    pageCopyField(w.scene, sizeof(w.scene), gSceneName);
+  }
+  w.icon[SEA_TOKEN] = gConsoleAuthRejected ? 1 : -1;
+  const int batt = battSignKey(gBattShownPct, kBattSignInner);
+  if (batt >= 0) {
+    w.icon[SEA_BATT] = battSignKeyLook(batt, battSignLook(battSignWarn(batt), t->ink, t->error, t->fillOn, t->bright));
+  }
+#if SERIAL_DEBUG
+  w.icon[SEA_DBG] = uiBattDbgKey();
+#endif
+  SeaDots dots{};
+  if (gPageCount < 2 || !uiDotsPlace(&dots)) {
+    dots.n = 0;  // kMaxPages dots always fit
+  }
+  const Page *p = pagesActive();
+  UiSeaSurf surf{w};
+  CRUMB_STEP(STEP_FILL_ROWS);
+  if (seaDraw(surf, gSea, w, p && p->name[0] ? p->name : "Page", dots, kSeaIcons)) {
+    gRimDirty = true;
+  }
+  gSeaClock.drew(now);
+}
+
 // Draws the Fill face, repainting only the rows that changed since the last draw: the band
 // between the old and new fill edge, plus every text, the dots or the token mark that overlaps
 // a repainted row (whole element height, so nothing is left half drawn). A full paint after
@@ -1489,6 +1623,13 @@ inline void uiDrawBattSign(const PageTheme *t, int key, uint16_t bgA, uint16_t b
 inline void uiFillDraw() {
   if (!gDisplayOk || gScreenIdle) {
     return;
+  }
+  if (uiSeaFace()) {
+    uiSeaDraw();
+    return;
+  }
+  if (gSea) {
+    gSea->shown.valid = false;  // the canvas gets another face
   }
   PERF_SCOPE("fill face");
   CRUMB_STEP(STEP_FILL_DRAW);
@@ -1669,12 +1810,16 @@ inline void uiFillDraw() {
 }
 
 // Rim restore on Fill: every pixel of the rim band inside [s, e) gets its row's colour (fill,
-// background or the level line); the token mark goes back on top. Only the bounding box of the
+// background or the level line; on a page with sides, what the sea shows there); the token mark goes back on top. Only the bounding box of the
 // window is scanned, and a pixel is tested against the two window edges with cross products
 // (no trigonometry per pixel). Windows of 180 degrees or more are split in halves.
 inline void uiFillRimRestoreSector(float s, float len, bool full) {
   const PageTheme *t = uiTheme();
   const UiFillShown &w = gFillShown;
+  const bool sea = uiSeaFace();
+  if (sea && !(gSea && gSea->shown.valid)) {
+    return;  // a full paint comes
+  }
   const int32_t rIn = kRimRestoreInner - 1;
   const int32_t rOut = kRimRestoreOuter;
   const int32_t ir2 = rIn * rIn + rIn;
@@ -1723,6 +1868,12 @@ inline void uiFillRimRestoreSector(float s, float len, bool full) {
         in = d2 >= ir2 && d2 < or2 &&
              (full || ((float)dy * c0 - (float)dx * s0 >= -0.5f && (float)dx * s1 - (float)dy * c1 >= -0.5f));
       }
+      if (sea) {
+        if (in) {
+          dispSetPixel(x, y, seaColorAt(*gSea, x, y));
+        }
+        continue;
+      }
       if (in && runX < 0) {
         runX = x;
       } else if (!in && runX >= 0) {
@@ -1744,7 +1895,7 @@ inline void uiFillRimRestore(float s, float e) {
   } else if (len > 0) {
     uiFillRimRestoreSector(s, len, false);
   }
-  if (gFillShown.token) {
+  if (uiSeaFace() ? gSea && gSea->shown.valid && gSea->shown.icon[SEA_TOKEN] >= 0 : gFillShown.token) {
     dispFillCircle(kScreenCx, kTokenMarkY, 4, uiTheme()->error);
   }
 }
@@ -1776,6 +1927,10 @@ inline void uiFillDimFromPoint(int16_t x, int16_t y) {
   uiIdleNoteTouch(millis());
   gFillDimTarget = fillDimLevelAt(x, y, kScreenW, kScreenH);
   uiFillDimAdvance();
+  if (uiSeaFace()) {
+    uiFillDraw();  // one side's water; what the switch knows of the light changes at the lift
+    return;
+  }
   if (gFillDimTarget == kFillDimOff) {
     // The off zone: the lift turns the light off (uiFillDimOffRelease). Nothing else changes now,
     // so the drag can still come back up.
@@ -1800,9 +1955,19 @@ inline void uiFillDimFromPoint(int16_t x, int16_t y) {
 
 inline bool uiTrySwipe(int16_t x, int16_t y);
 inline bool uiFireEvent(const char *event);
+inline bool uiFireTap(bool dbl, TapSide side);
+
+// The touch now down is a drag or a swipe, not a tap. If it was the second tap of a double tap across the
+// middle, the first one was a single tap on the other light: it runs now, before anything else.
+inline void uiTapMoved() {
+  if (gTap.moved()) {
+    uiFireTap(false, gTap.side);
+  }
+}
 
 // A finger moving on a Fill page: vertical = dim (the finger's height is the level, once armed),
-// horizontal = page swipe. Without a dimmer a vertical drag does nothing (and is not a tap).
+// horizontal = page swipe. Without a dimmer a vertical drag does nothing (and is not a tap). On a page
+// with sides the drag dims the light of the side where the finger went down, wherever it goes then.
 inline void uiFillMove(int16_t x, int16_t y) {
   CRUMB_STEP(STEP_FILL_MOVE);
   if (gSwipeDone) {
@@ -1816,17 +1981,19 @@ inline void uiFillMove(int16_t x, int16_t y) {
   // turn into a dim and a slanted drag does not turn into a swipe.
   const bool vertical = 2 * ay > 3 * ax;
   const bool horizontal = 2 * ax > 3 * ay;
-  const bool dim = uiHasDim();
-  const bool wantDim = dim && vertical && ay >= (gSecondTap ? kFillDimStartSecondPx : kFillDimStartPx);
+  const bool sea = uiSeaFace();
+  const uint8_t side = tapSideAt(gTouchStartX);
+  const bool dim = sea ? gSide[side].dims : uiHasDim();
+  const bool wantDim = dim && vertical && ay >= (gTap.second ? kFillDimStartSecondPx : kFillDimStartPx);
   if (!wantDim) {
     gFillDimArm = 0;  // "two in a row" means in a row
   }
   if (!dim) {
     if (vertical && ay >= kFillNoDimCancelPx) {
-      // Ends the gesture: no tap on lift, no page change, and a waiting first tap is dropped.
+      // Ends the gesture: no tap on lift, no page change, and a waiting first tap is dropped (one
+      // on the other side runs, uiTapMoved).
       gSwipeDone = true;
-      gSecondTap = false;
-      gTapWaitDouble = false;
+      uiTapMoved();
       gTouchGesture = "none (vertical, no dimmer)";
       return;
     }
@@ -1840,11 +2007,11 @@ inline void uiFillMove(int16_t x, int16_t y) {
     }
     gFillDimArm = 0;
     // A pending first tap is dropped, never fired: the person wanted to dim, not toggle. Kept
-    // aside in case the drag turns out to be a tap (uiTouchEnd).
-    gFillDragHadSecond = gSecondTap;
-    gFillDragHadWait = gTapWaitDouble;
-    gSecondTap = false;
-    gTapWaitDouble = false;
+    // aside in case the drag turns out to be a tap (uiTouchEnd). One on the other side was for the
+    // other light: it runs now (uiTapMoved), so there is nothing to keep.
+    gFillDragHadSecond = gTap.second && !gTap.crossed;
+    gFillDragHadWait = gTap.wait && !gTap.crossed;
+    uiTapMoved();
     PERF_INPUT("fill drag");
     gTouchGesture = "dim";
     gFillDragSavedBriKnown = gBriKnown;
@@ -1859,6 +2026,13 @@ inline void uiFillMove(int16_t x, int16_t y) {
     }
     // The fill starts where it is drawn now (empty when off) and travels to the finger.
     gFillDimDrawn = (float)gFillDragStartPct;
+    if (sea) {
+      gSeaDragSide = (int8_t)side;
+      gFillDragStartLit = uiSide(side).on;
+      gFillDimDrawn = seaPct(gSeaMotion[side], millis());
+      gFillDragStartPct = (int)lroundf(gFillDimDrawn);
+      seaDrop(&gSeaMotion[side]);  // the finger sets its level now; the other wave goes on
+    }
     gFillDimStuck = false;
     gFillDimStepUs = micros();
     PERF_FILL_TRAVEL_BEGIN();
@@ -1875,22 +2049,26 @@ inline void uiFillMove(int16_t x, int16_t y) {
     return;
   }
   // A slanted drag that locks neither axis and goes far is not a tap either: end the gesture
-  // without a tap, and drop a waiting first tap. With a dimmer the vertical axis can still win
+  // without a tap, and drop a waiting first tap (uiTapMoved). With a dimmer the vertical axis can still win
   // as the finger straightens, so only a much longer slanted drag ends it there.
   const int16_t far = dim ? (int16_t)(2 * kSwipeMinPx) : kSwipeMinPx;
   if (!vertical && (ax >= far || ay >= far)) {
     gSwipeDone = true;
-    gSecondTap = false;
-    gTapWaitDouble = false;
+    uiTapMoved();
     gTouchGesture = "none (slanted)";
   }
 }
 
 inline void uiUnconfLoadActive();
+inline void uiSidesEnsure();
 
 // An unknown state on Ready (the first Ready after boot, a wake, a failed command that put back an
 // unknown state) waits for the read instead of drawing "Off" (TIN-1874).
 inline void uiUnconfEnsure() {
+  if (uiPageHasSides()) {
+    uiSidesEnsure();
+    return;
+  }
   if (gUi == UI_READY && gUnconf == UNCONF_NONE && !gSettle && !gDimDragging && !gLightOnKnown &&
       !gTapOnKnown && !gDblOnKnown) {
     uiUnconfLoadActive();
@@ -1963,7 +2141,7 @@ inline void uiDrawReadyFace() {
   }
 #endif
 
-  if (!split && gSceneHave && gSceneName[0] && lit) {
+  if ((!split || uiPageHasSides()) && gSceneHave && gSceneName[0] && lit) {
     const int16_t sceneBudget = uiDiscChord(kSceneY, kBtnRadius) - 16;
     displayTextEllipsis(gSceneName, kSceneY, kFontSceneClassic, uiSceneCol(t), sceneBudget, 8);
   }
@@ -2003,7 +2181,7 @@ inline void uiPaint() {
   }
   gRimDrawn = false;  // the canvas no longer holds the rim overlay
   gRimDirty = true;
-  gFillShown.valid = false;
+  uiFillForget();
   gFacePaintedFill = uiFillFace();
 
   if (gUi == UI_UPDATING) {
@@ -2080,7 +2258,7 @@ inline void uiPaintBatteryEmpty() {
   const PageTheme *t = uiTheme();
   dispFill(t->bg);
   gRimDrawn = false;
-  gFillShown.valid = false;
+  uiFillForget();
   gUiPainted = (UiScreen)255;  // whatever runs next repaints its own screen
   dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius, t->error);
   dispDrawCircle(kScreenCx, kScreenCy, kBtnRadius - 1, t->error);
@@ -2176,6 +2354,395 @@ inline void uiUnconfAfterOn(bool on, bool isScene, float drawnBefore) {
   uiUnconfBegin(isScene || !gBriKnown ? UNCONF_BLANK : UNCONF_LEVEL);
 }
 
+inline void uiReadbackSoon(unsigned long now, bool waits = gUnconf != UNCONF_NONE) {
+  // The Bridge is the truth: read it back once the transition settled. A level the face shows as
+  // unconfirmed is read early, and checked again at the usual time (TIN-1874 decision 5).
+  if (waits) {
+    gReadback = RB_EARLY_DUE;
+    gReadbackCmdMs = now;
+    uiRefreshSoon(kRefreshEarlyMs);
+  } else {
+    gReadback = RB_NONE;
+    uiRefreshSoon(kRefreshAfterCmdMs);
+  }
+}
+
+// ---------------------------------------------------------------- a page with sides (issue #120)
+//
+// gSide is what the switch knows of each light (side_state.h): 0 is left, 1 is right. The faces and
+// the drag read it through uiSide. It is only live while gSidesLive; the old pair and pages with one
+// target keep using the globals above. The sea draws from gSide. uiSidesShow copies it to those globals,
+// which the Classic split face and its ring still draw from. A drag, on the ring or on the sea, does not
+// change gSide: it keeps the truth, so letting go without sending puts the face back by itself.
+// All of this belongs to the loop; the hueJob task only sees HueJob and answers with HueJobResult.
+
+inline int uiSideOfRid(const char *rid) {
+  for (uint8_t s = 0; s < 2; s++) {
+    if (rid[0] && strcmp(gSideRid[s], rid) == 0) {
+      return s;
+    }
+  }
+  return -1;
+}
+
+inline void uiSceneNameClear() {
+  gSceneHave = false;
+  gSceneName[0] = 0;
+}
+
+// gSide to the globals. The page is lit while one of its lights is; with both off no scene is on. The
+// scene cursor stays: a side does not restart the cycle. During a ring drag the face shows what the
+// release will do: the level on the lights that are on, or on all of the dimmer set when none is.
+inline void uiSidesShow() {
+  bool on[2];
+  for (uint8_t s = 0; s < 2; s++) {
+    on[s] = gSide[s].known && gSide[s].on;
+  }
+  if (uiRingDragging()) {
+    const bool takes[2] = {sideRingTakes(gSide, 0), sideRingTakes(gSide, 1)};
+    on[0] = on[0] || takes[0];
+    on[1] = on[1] || takes[1];
+  }
+  gTapOnKnown = gSide[0].known || on[0];
+  gTapOn = on[0];
+  gDblOnKnown = gSide[1].known || on[1];
+  gDblOn = on[1];
+  gLightOnKnown = gTapOnKnown || gDblOnKnown;
+  gLightOn = on[0] || on[1];
+  if (!gLightOn) {
+    uiSceneNameClear();
+  }
+  if (!uiRingDragging()) {
+    const RingShow ring = sidesRing(gSide);
+    gBriKnown = ring.known;
+    gBriPct = ring.known ? ring.pct : gBriPct;
+  }
+}
+
+// The ring's motion follows the light whose level it shows. drawnBefore: uiLevelDrawnPct from before
+// the change (where a settle starts). On Fill each wave has its own motion instead, which follows gSide
+// by itself at every draw (seaSync).
+inline void uiSidesUnconf(unsigned long now, float drawnBefore) {
+  if (pagesActiveIsFill()) {
+    uiUnconfDrop();
+    return;
+  }
+  if (gDimDragging) {
+    return;
+  }
+  const SideConf c = sidesRing(gSide).conf;
+  if (c == SIDE_CONFIRMED) {
+    uiUnconfConfirmFrom(now, drawnBefore);
+  } else {
+    uiUnconfBegin(c == SIDE_BLANK ? UNCONF_BLANK : UNCONF_LEVEL);
+  }
+}
+
+// A drag ended, sent or not: the face shows gSide again.
+inline void uiSidesAfterDrag() {
+  const unsigned long now = millis();
+  const float drawnBefore = uiLevelDrawnPct(now);
+  uiSidesShow();
+  uiSidesUnconf(now, drawnBefore);
+  gBriShown = -1;  // the arc on the canvas is the finger's
+}
+
+// Takes the active page's two lights (none on a page with one target), and which of them its dimmer
+// set has, found by rid. True: the lights changed.
+inline bool uiSidesLoadRids() {
+  const HueRecipe *lights[2] = {nullptr, nullptr};
+  recipesTwoChildLights(pagesActiveId(), &lights[0], &lights[1]);
+  gSidesLive = uiPageHasSides();
+  const Page *p = pagesActive();
+  bool changed = false;
+  for (uint8_t s = 0; s < 2; s++) {
+    const char *rid = lights[s] ? lights[s]->rid : "";
+    if (strcmp(gSideRid[s], rid) != 0) {
+      changed = true;
+      recipeCopyField(gSideRid[s], sizeof(gSideRid[0]), rid);
+    }
+    bool dims = false;
+    for (uint8_t i = 0; p && p->dimMode == PAGE_DIM_LIGHTS && i < p->dimLightCount && i < kMaxDimLights; i++) {
+      dims = dims || (rid[0] && strcmp(p->dimLights[i], rid) == 0);
+    }
+    gSide[s].dims = dims;
+  }
+  return changed;
+}
+
+// A poll gave the active page other lights: what the face knew was about the old ones, and so are the
+// answers on their way. True then. The same two lights in the new shape (the first poll after an
+// update) keep their on/off, and the shared level goes to the light it came from; the read follows.
+inline bool uiSidesConfigTick() {
+  const bool was = gSidesLive;
+  const bool changed = uiSidesLoadRids();
+  if (!changed && (was == gSidesLive || !gSidesLive)) {
+    return false;
+  }
+  const unsigned long now = millis();
+  if (gDimDragging && (was || gSidesLive)) {
+    // The finger was setting a level for the old lights: nothing is sent, and the rest of the touch
+    // does nothing (as when the face changes, uiFaceFlipTick).
+    gDimDragging = false;
+    gDimHavePct = false;
+    gTouchMode = TOUCH_IDLE;
+    gSwipeDone = true;
+    gTouchGesture = "dim (dropped: lights changed)";
+  }
+  if (changed && !gSidesLive) {
+    gTapOn = gTapOnKnown = gDblOn = gDblOnKnown = false;
+    gTapStateMs = gDblStateMs = 0;
+  } else if (gSidesLive) {
+    LevelMem m;
+    memset(&m, 0, sizeof(m));
+    if (!changed) {
+      m.tapKnown = gTapOnKnown;
+      m.tapOn = gTapOnKnown && gTapOn;
+      m.dblKnown = gDblOnKnown;
+      m.dblOn = gDblOnKnown && gDblOn;
+      m.sidePct[!m.tapOn && m.dblOn ? 1 : 0] = static_cast<uint8_t>(gBriKnown ? uiClampPct(gBriPct) : 0);
+    }
+    sidesRecall(&m, gSide, now);
+    uiSeaMotionReset();
+    const float drawnBefore = uiLevelDrawnPct(now);
+    uiSidesShow();
+    uiSidesUnconf(now, drawnBefore);
+  }
+  hueJobForgetReads();
+  uiFbCancel();  // the answer it waited for will not be shown
+  gNeedHueState = true;
+  gNeedFullPaint = true;
+  return true;
+}
+
+// A command's answer. Each light it was for shows it only if no newer command for that light is on
+// its way; a light that did not take it goes back to the last state the Bridge confirmed, and the other
+// one is not touched.
+// snapOurs: gFbSnap is from before this command; slow: its comet was running.
+inline void uiApplySided(const HueJobResult &r, bool snapOurs, bool slow) {
+  const unsigned long now = millis();
+  const float drawnBefore = uiLevelDrawnPct(now);
+  const SideCmd cmd = r.isScene ? SIDE_CMD_SCENE
+                      : r.kind == HUE_JOB_DIM && strcmp(r.event, "off") != 0 ? SIDE_CMD_LEVEL
+                                                                            : SIDE_CMD_ONOFF;
+  bool newest = false;
+  bool back = false;
+  bool changed = false;
+  bool waits = false;
+  bool newer = false;  // a light of it has a newer command on its way
+  for (uint8_t i = 0; i < r.lightCount; i++) {
+    const int s = uiSideOfRid(r.lights[i]);
+    if (s < 0) {
+      continue;
+    }
+    const SideAnswer a = sideAnswer(&gSide[s], r.gen, cmd, r.ok, r.lightOut[i], now);
+    newest = newest || a.newest;
+    back = back || a.back;
+    changed = changed || a.changed;
+    waits = waits || gSide[s].conf != SIDE_CONFIRMED;
+    newer = newer || sideBusy(gSide[s]);
+    if (a.back) {
+      seaDrop(&gSeaMotion[s]);  // only this wave goes back, at once
+    }
+  }
+  if (!newest) {
+    return;  // newer commands for the same lights are on their way: their answers tell
+  }
+  if (r.isScene && r.ok) {
+    if (!newer) {  // else that command already ended this scene on the face
+      gSceneHave = r.sceneHave;
+      recipeCopyField(gSceneName, sizeof(gSceneName), r.sceneName);
+    }
+  } else if (changed) {
+    uiSceneNameClear();  // a light was switched or dimmed here: the scene is over
+  } else if (back && (r.isScene || snapOurs)) {
+    // Nothing changed: the name from before this gesture; the read corrects it.
+    gSceneHave = snapOurs && gFbSnap.sceneHave;
+    recipeCopyField(gSceneName, sizeof(gSceneName), gSceneHave ? gFbSnap.scene : "");
+  }
+  uiSidesShow();
+  if (gUi != UI_READY && gUi != UI_EMPTY) {
+    return;
+  }
+  // Red also when only one of two lights failed. Not when the one that failed already has a newer
+  // command on its way: that one's answer tells. A light that is gone is no failure if the other
+  // one took the command.
+  const bool failed = !r.ok && back;
+  if (failed) {
+    uiUnconfDrop();
+    uiFlashError();
+  } else if (slow) {
+    gRimMode = RIM_CONFIRM;
+    gRimUntilMs = millis() + kConfirmRingMs;
+  }
+  uiSidesUnconf(now, drawnBefore);
+  if (!gScreenIdle) {
+    uiSyncFace();
+  }
+  if (back) {
+    gReadback = RB_NONE;
+    uiRefreshSoon(300);
+  } else {
+    uiReadbackSoon(now, waits && uiHasDim());
+  }
+}
+
+// What a read found for each light. A light that did not answer stays as it was, confirmed or not;
+// the other one is confirmed all the same. True: at least one answered.
+inline bool uiSidesRead(const HueJobResult &r, unsigned long now) {
+  bool any = false;
+  LevelMem *mem = nullptr;
+  for (uint8_t i = 0; i < r.lightCount; i++) {
+    const int s = uiSideOfRid(r.lights[i]);
+    if (s < 0 || !sideRead(&gSide[s], r.lightOut[i], now)) {
+      continue;
+    }
+    any = true;
+    mem = mem ? mem : levelMemSlot(pagesActiveId());
+    if (mem) {
+      sideRemember(mem, static_cast<uint8_t>(s), gSide[s]);  // only from reads, as uiRememberActive
+    }
+  }
+  return any;
+}
+
+// A tap or a double tap: painted at once, unless the queue refused it or the task must read first.
+inline bool uiFireSided(bool dbl, TapSide side) {
+  const char *id = pagesActiveId();
+  const unsigned long now = millis();
+  const float drawnBefore = uiLevelDrawnPct(now);
+  uiSidesConfigTick();  // a config applied in this same pass: forget what was known of other lights
+  const HueRecipe *lr[2] = {nullptr, nullptr};
+  recipesSides(id, &lr[0], &lr[1]);
+  const uint8_t first = dbl ? 0 : static_cast<uint8_t>(side);
+  const uint8_t n = dbl ? 2 : 1;
+  const char *rids[2] = {nullptr, nullptr};
+  LightNow state[2] = {};
+  for (uint8_t i = 0; i < n; i++) {
+    rids[i] = lr[first + i]->rid;
+    state[i] = sideNow(gSide[first + i], now, kStateFreshMs);
+  }
+  UiFbSnap before;
+  uiFbTake(&before);
+  HueArmInfo info;
+  const HueArmResult fr = hueJobArmLights(id, dbl ? recipesDouble(id) : lr[first], rids, state, n, &info);
+  if (fr != HUE_ARM_OK) {
+    uiSyncFace();
+    if (fr == HUE_ARM_ERR) {
+      uiFlashError();
+    }
+    return fr == HUE_ARM_NONE;
+  }
+  uiFbArm(before);
+  gRefreshAt = false;
+  const uint32_t gen = hueJobGen();
+  bool changes = false;
+  for (uint8_t i = 0; i < n; i++) {
+    SideLight &l = gSide[first + i];
+    changes = changes || !l.known || l.on != info.on;
+    if (info.isScene) {
+      sideSentScene(&l, gen, now);
+    } else {
+      sideSentOn(&l, gen, info.haveOn, info.on, now);
+    }
+  }
+  if (info.haveOn) {
+    if (info.isScene) {
+      uiApplyLastSceneName();  // the cursor already points at the scene being recalled
+    } else if (changes) {
+      uiSceneNameClear();
+    }
+    uiSidesShow();
+    uiSidesUnconf(now, drawnBefore);
+  }
+  uiSyncFace();
+  return true;
+}
+
+// The ring let go: one level for the lights that are on, or for all of the dimmer set when none is.
+// Always sent: either light may have changed since the last level.
+inline bool uiSidesDimPut(int pct) {
+  if (uiSidesConfigTick()) {
+    return false;  // the page got other lights under the finger
+  }
+  const unsigned long now = millis();
+  const char *rids[2] = {nullptr, nullptr};
+  uint8_t n = 0;
+  for (uint8_t s = 0; s < 2; s++) {
+    if (gSide[s].dims) {
+      rids[n++] = gSideRid[s];
+    }
+  }
+  if (n == 0 || !hueJobArmLevel(pagesActiveId(), rids, n, pct, false)) {
+    uiFlashError();  // nothing was sent: the touch end shows gSide again (uiSidesAfterDrag)
+    return false;
+  }
+  uiFbArm(gDragSnap);
+  gRefreshAt = false;
+  sidesSentRing(gSide, hueJobGen(), pct, now, kStateFreshMs);
+  uiSceneNameClear();
+  return true;
+}
+
+enum UiSidePut : uint8_t {
+  SIDE_PUT_SENT = 0,
+  SIDE_PUT_SAME,     // the light already has it, confirmed and recent: nothing to send
+  SIDE_PUT_NO_DIM,   // the light is not in the dimmer set
+  SIDE_PUT_STALE,    // the page or its lights changed under the finger, or the screen sleeps
+  SIDE_PUT_REFUSED,  // no Bridge, or the queue is full (red rim)
+};
+
+// One side's drag let go (Fill, TIN-1970): its light alone, by rid. pct is fillDimLevelAt's answer:
+// 1-100, or kFillDimOff for the off zone. The rules are the ones of a Fill page with one light: sent
+// once, on release; from off it turns the light on; the off zone turns it off and it keeps its last
+// level; what the light already has is not sent again. An off is only skipped if the light is known to
+// be off now (sideOffSame): one that shows off from memory or an old read gets it. gSide must still
+// be from before the drag, and gDimDragging already false.
+inline UiSidePut uiSideLevelPut(uint8_t side, int pct) {
+  if (gScreenIdle || gIdleWakeHold || !gSidesLive || uiSidesConfigTick()) {
+    return SIDE_PUT_STALE;
+  }
+  SideLight &l = gSide[side];
+  if (!l.dims) {
+    return SIDE_PUT_NO_DIM;
+  }
+  const unsigned long now = millis();
+  const bool off = pct == kFillDimOff;
+  if (off ? sideOffSame(l, now, kDimSameFreshMs) : sideLevelSame(l, uiClampPct(pct), now, kDimSameFreshMs)) {
+    return SIDE_PUT_SAME;
+  }
+  pct = off ? 0 : uiClampPct(pct);
+  UiFbSnap before;
+  uiFbTake(&before);
+  const float drawnBefore = uiLevelDrawnPct(now);
+  const char *rid = gSideRid[side];
+  if (!hueJobArmLevel(pagesActiveId(), &rid, 1, pct, off)) {
+    uiFlashError();
+    return SIDE_PUT_REFUSED;
+  }
+  uiFbArm(before);
+  gRefreshAt = false;
+  if (off) {
+    sideSentOn(&l, hueJobGen(), true, false, now);
+  } else {
+    sideSentLevel(&l, hueJobGen(), pct, now);
+  }
+  uiSceneNameClear();
+  uiSidesShow();
+  uiSidesUnconf(now, drawnBefore);
+  return SIDE_PUT_SENT;  // the touch end repaints
+}
+
+// The lift of a drag on a side of the sea.
+inline void uiSeaRelease() {
+  const uint8_t side = (uint8_t)gSeaDragSide;
+  gDimDragging = false;  // gSide is the face again
+  const UiSidePut put = uiSideLevelPut(side, gFillDimTarget);
+  seaDrop(&gSeaMotion[side]);  // no glide: the water is where the finger left it, or back
+  LOG("dim %s %d%% (%s)\n", side == 0 ? "left" : "right", gFillDimTarget,
+      put == SIDE_PUT_SENT ? "sent" : (put == SIDE_PUT_SAME ? "nothing to send" : "not sent"));
+}
+
 inline void uiApplyUserResult(const HueJobResult &r) {
   PERF_HUE_RESULT(r.ok);
   PERF_INPUT("hue result");
@@ -2190,6 +2757,9 @@ inline void uiApplyUserResult(const HueJobResult &r) {
       uiRimClear();
     }
   }
+  // gFbSnap is from before this command, also once its comet gave up (kCometMaxMs) or an older
+  // command's failure ended it.
+  const bool snapOurs = r.gen == gFbGen;
   // Scene cursor bookkeeping runs even when this result is not painted (newer tap, other page).
   if (r.isScene && pageIdx >= 0) {
     const bool cursorOurs = strcmp(pagesSceneRidAt(pageIdx), r.chosenRid) == 0;
@@ -2199,6 +2769,12 @@ inline void uiApplyUserResult(const HueJobResult &r) {
       pagesSetSceneRidAt(pageIdx, r.sceneRid);  // 404 skipped to the next scene
     }
   }
+  if (r.sided) {
+    if (pageIdx >= 0 && pageIdx == gPageIndex && gSidesLive) {
+      uiApplySided(r, snapOurs, slow);
+    }
+    return;
+  }
   if (pageIdx < 0 || pageIdx != gPageIndex || r.gen != hueJobGen()) {
     return;
   }
@@ -2207,7 +2783,7 @@ inline void uiApplyUserResult(const HueJobResult &r) {
   }
   if (!r.ok) {
     uiUnconfDrop();  // the red rim tells it; the next read shows the truth
-    if (mine) {
+    if (snapOurs) {
       // Back to what the face showed before this command (the scene cursor is back too).
       uiFbRestore(gFbSnap);
       if (!gScreenIdle) {
@@ -2273,16 +2849,7 @@ inline void uiApplyUserResult(const HueJobResult &r) {
   if (paint && !gScreenIdle) {
     uiSyncFace();
   }
-  // The Bridge is the truth: read it back once the transition settled. A level the face shows as
-  // unconfirmed is read early, and checked again at the usual time (TIN-1874 decision 5).
-  if (gUnconf != UNCONF_NONE) {
-    gReadback = RB_EARLY_DUE;
-    gReadbackCmdMs = now;
-    uiRefreshSoon(kRefreshEarlyMs);
-  } else {
-    gReadback = RB_NONE;
-    uiRefreshSoon(kRefreshAfterCmdMs);
-  }
+  uiReadbackSoon(now);
 }
 
 // The readback experiment (TIN-1874 decision 5): the early read's answer, and whether the usual
@@ -2315,9 +2882,26 @@ inline void uiApplyRefresh(const HueJobResult &r) {
   if (gUi != UI_READY && gUi != UI_EMPTY) {
     return;
   }
+  if (r.sided != gSidesLive) {
+    return;  // the page got the other shape since; another read follows
+  }
+  // Every command before this read has answered; one whose answer got lost ends here.
+  sideForgetCmds(&gSide[0]);
+  sideForgetCmds(&gSide[1]);
   const unsigned long now = millis();
   const float drawnBefore = uiLevelDrawnPct(now);  // where a settle starts (TIN-1874)
   bool paint = false;
+  bool sideState = false;
+  if (r.sided) {
+    const auto shown = []() {
+      return (gTapOnKnown ? 1 : 0) | (gTapOn ? 2 : 0) | (gDblOnKnown ? 4 : 0) | (gDblOn ? 8 : 0) |
+             (gBriKnown ? 16 + 32 * gBriPct : 0);
+    };
+    const int old = shown();
+    sideState = uiSidesRead(r, now);
+    uiSidesShow();
+    paint = shown() != old || uiSeaFace();  // the sea finds by itself what changed, if anything
+  }
   if (r.haveTapOn) {
     paint = paint || !gTapOnKnown || r.tapOn != gTapOn;
     gTapOn = r.tapOn;
@@ -2336,7 +2920,7 @@ inline void uiApplyRefresh(const HueJobResult &r) {
     gLightOn = any;
     gLightOnKnown = true;
     gLightStateMs = now;
-  } else if (r.haveOn) {
+  } else if (r.haveOn && !r.sided) {
     paint = paint || !gLightOnKnown || r.on != gLightOn;
     gLightOn = r.on;
     gLightOnKnown = true;
@@ -2347,7 +2931,7 @@ inline void uiApplyRefresh(const HueJobResult &r) {
       gSceneName[0] = 0;
     }
   }
-  if (r.haveBri && uiHasDim() && !gDimDragging) {
+  if (r.haveBri && uiHasDim() && !gDimDragging && !r.sided) {
     const int pct = uiClampPct(r.pct);
     paint = paint || !gBriKnown || pct != gBriPct;
     gBriPct = pct;
@@ -2370,9 +2954,14 @@ inline void uiApplyRefresh(const HueJobResult &r) {
     // dim to it is sent again (hueDimSkipRepeat).
     gBriLastSent = -1;
   }
-  // A split page is read only when both lights answered; half an answer confirms nothing.
-  const bool haveState = uiSplitTwoLights() ? (r.haveTapOn && r.haveDblOn) : (r.haveOn || r.haveTapOn || r.haveDblOn);
-  if (haveState && !gDimDragging) {
+  // The old pair is read only when both lights answered; half an answer confirms nothing. On a page
+  // with sides each light is confirmed on its own (uiSidesRead).
+  const bool haveState = r.sided              ? sideState
+                         : uiSplitTwoLights() ? (r.haveTapOn && r.haveDblOn)
+                                              : (r.haveOn || r.haveTapOn || r.haveDblOn);
+  if (r.sided) {
+    uiSidesUnconf(now, drawnBefore);
+  } else if (haveState && !gDimDragging) {
     uiRememberActive();  // memory comes only from reads, never from a finger or a command
     // Confirmed once on/off is read and, for a lit dimmable page, its level (TIN-1874).
     if (gUnconf != UNCONF_NONE && gLightOnKnown && (!uiHasDim() || !uiLightLit() || r.haveBri)) {
@@ -2403,6 +2992,14 @@ inline void uiHueJobPoll() {
 inline void uiUnconfLoadActive() {
   uiUnconfDrop();
   const LevelMem *mem = levelMemFind(pagesActiveId());
+  if (gSidesLive) {
+    const unsigned long now = millis();
+    sidesRecall(mem, gSide, now);
+    uiSeaMotionReset();
+    uiSidesShow();
+    uiSidesUnconf(now, 0);
+    return;
+  }
   if (mem && mem->briKnown) {
     // The level the lights come back at, also for a page remembered off.
     gBriKnown = true;
@@ -2425,6 +3022,21 @@ inline void uiUnconfLoadActive() {
   }
 }
 
+// The same for a page with sides: the face is about to be drawn, so the globals must say what gSide
+// says (the first Ready after boot, a gesture dropped by a status screen).
+inline void uiSidesEnsure() {
+  if (gUi != UI_READY || gDimDragging) {
+    return;
+  }
+  uiSidesConfigTick();
+  const unsigned long now = millis();
+  const float drawnBefore = uiLevelDrawnPct(now);
+  uiSidesShow();
+  if (gUnconf == UNCONF_NONE && !gSettle) {
+    uiSidesUnconf(now, drawnBefore);
+  }
+}
+
 inline void uiOnPageChanged() {
   gUiPressed = false;
   gLightOn = false;
@@ -2444,13 +3056,15 @@ inline void uiOnPageChanged() {
   gSceneName[0] = 0;
   gRefreshAt = false;
   gReadback = RB_NONE;
+  uiSidesLoadRids();
   hueJobClearPending();
   uiFbCancel();  // the old page's comet or red rim does not follow; uiPaint repaints
   gNeedHueState = true;
   uiUnconfLoadActive();
   const Page *p = pagesActive();
   LOG("page %u/%u %s (%s)\n", gPageIndex + 1, gPageCount, p ? p->name : "",
-      gUnconf == UNCONF_LEVEL ? "remembered" : "nothing remembered");
+      gUnconf == UNCONF_LEVEL || (uiSeaFace() && levelMemShowsLit(levelMemFind(pagesActiveId()))) ? "remembered"
+                                                                                                  : "nothing remembered");
   if (!gScreenIdle && (gUi == UI_READY || gUi == UI_EMPTY)) {
     uiPaint();
   }
@@ -2528,6 +3142,19 @@ inline bool uiFireEvent(const char *event) {
   return true;
 }
 
+// A tap ran out its wait or did not need one (dbl: the second one landed). On a page with sides,
+// side picks the light. The recipes decide now, so a poll that lands while a tap waits loses nothing.
+inline bool uiFireTap(bool dbl, TapSide side) {
+  if (!uiPageHasSides()) {
+    return uiFireEvent(dbl ? "double_click" : "short");
+  }
+  if (gScreenIdle || gIdleWakeHold || (gUi != UI_READY && gUi != UI_EMPTY)) {
+    return false;
+  }
+  PERF_FIRE(dbl ? "double_click" : (side == TAP_LEFT ? "left" : "right"));
+  return uiFireSided(dbl, side);
+}
+
 // While a Fill dim drag's fill is still travelling to the finger, it moves every loop pass, not
 // only when a touch report arrives (a still finger sends none).
 inline void uiFillDimTick() {
@@ -2544,9 +3171,8 @@ inline void uiTickMain(unsigned long now) {
     uiFillDimTick();
     return;
   }
-  if (gTapWaitDouble && !gTouchDown && !gTouchPend && !gSecondTap && (now - gTapWaitMs) >= kDoubleTapMs) {
-    gTapWaitDouble = false;
-    uiFireEvent("short");
+  if (gTap.due(gTouchDown || gTouchPend, now)) {
+    uiFireTap(false, gTap.side);
   }
   if (gUi == UI_ERROR && now >= gUiErrorUntilMs) {
     uiSet(uiFromRecipes());
@@ -2646,9 +3272,26 @@ inline void uiUnconfTick(unsigned long) {
   }
 }
 
+// The same for the sea: at most every kUnconfFrameMs, only while a wave moves or settles, and one more
+// still frame at the end. A drag does not stop the other side's wave.
+inline void uiSeaTick() {
+  if (!uiSeaFace() || gScreenIdle || gUiPainted != UI_READY) {
+    return;
+  }
+  const uint32_t now = millis();  // sampled here, as uiUnconfTick does
+  bool moving = false;
+  for (uint8_t s = 0; s < 2; s++) {
+    moving = moving || (!(gDimDragging && s == gSeaDragSide) && seaMoving(gSeaMotion[s], now));
+  }
+  if (gSeaClock.due(moving, now)) {
+    uiSeaDraw();
+  }
+}
+
 inline void uiTick(unsigned long now) {
   uiTickMain(now);
   uiUnconfTick(now);
+  uiSeaTick();
   uiRimTick(now);  // last: the overlay goes on top of whatever this pass drew
 }
 
@@ -2661,6 +3304,9 @@ inline bool uiDimPut(int pct) {
     return false;
   }
   pct = uiClampPct(pct);
+  if (uiPageHasSides()) {
+    return uiSidesDimPut(pct);
+  }
   // The same level again is skipped only when the light was already on, and that is recent: from
   // off the PUT is what turns it on, even at the level the Bridge last had, and a light turned off
   // elsewhere since the last read gets the PUT too (TIN-1521).
@@ -2753,7 +3399,9 @@ inline void uiDimFromPoint(int16_t x, int16_t y) {
   if (!uiLightLit()) {
     gLightOn = true;
     gLightOnKnown = true;
-    if (uiSplitTwoLights()) {
+    if (gSidesLive) {
+      uiSidesShow();
+    } else if (uiSplitTwoLights()) {
       gTapOn = true;
       gTapOnKnown = true;
       gDblOn = true;
@@ -2778,8 +3426,7 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
     const int16_t along = pagesSwipeAxis() == PAGE_SWIPE_VERTICAL ? dy : dx;
     if (abs(along) >= kSwipeMinPx) {
       gSwipeDone = true;
-      gTapWaitDouble = false;
-      gSecondTap = false;
+      uiTapMoved();
       gTouchGesture = "swipe (one page)";
     }
     return false;
@@ -2789,8 +3436,7 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
       return false;
     }
     gSwipeDone = true;
-    gTapWaitDouble = false;
-    gSecondTap = false;
+    uiTapMoved();  // before the page changes: the tap is this page's
     if (dy < 0) {
       pagesNext();
     } else {
@@ -2801,8 +3447,7 @@ inline bool uiTrySwipe(int16_t x, int16_t y) {
       return false;
     }
     gSwipeDone = true;
-    gTapWaitDouble = false;
-    gSecondTap = false;
+    uiTapMoved();
     if (dx < 0) {
       pagesNext();
     } else {
@@ -2840,8 +3485,7 @@ inline void uiTouchEnd(unsigned long now) {
     gSwipeDone = false;
     gDimDragging = false;
     gDimHavePct = false;
-    gSecondTap = false;
-    gTapWaitDouble = false;
+    gTap.drop();
     uiTouchRearm(now, kTouchRearmMs);
     gTouchGesture = "wake";
     uiTouchLog(now);
@@ -2858,11 +3502,13 @@ inline void uiTouchEnd(unsigned long now) {
       abs(gTouchX - gTouchStartX) < kFillDimStartPx) {
     gDimDragging = false;
     gDimHavePct = false;
-    gBriKnown = gFillDragSavedBriKnown;  // exactly the level state before the drag
-    gBriPct = gFillDragSavedBri;
+    if (!uiSeaFace()) {  // a side's drag changed nothing
+      gBriKnown = gFillDragSavedBriKnown;  // exactly the level state before the drag
+      gBriPct = gFillDragSavedBri;
+    }
     gTouchMode = TOUCH_CENTER;
-    gSecondTap = gFillDragHadSecond;
-    gTapWaitDouble = gFillDragHadWait;
+    gTap.second = gFillDragHadSecond;
+    gTap.wait = gFillDragHadWait;
     LOG("fill dim taken back as a tap\n");
   }
   if (gDimDragging) {
@@ -2872,7 +3518,9 @@ inline void uiTouchEnd(unsigned long now) {
       PERF_FILL_TRAVEL_CUT();
       gFillDimStuck = true;
     }
-    if (uiFillFace() && gFillDimTarget == kFillDimOff) {
+    if (uiSeaFace()) {
+      uiSeaRelease();
+    } else if (uiFillFace() && gFillDimTarget == kFillDimOff) {
       uiFillDimOffRelease();
     } else {
       if (gBriKnown) {
@@ -2885,6 +3533,9 @@ inline void uiTouchEnd(unsigned long now) {
     }
     gDimDragging = false;
     gDimHavePct = false;
+    if (gSidesLive) {
+      uiSidesAfterDrag();
+    }
   }
 
   const bool wasCenter = gTouchMode == TOUCH_CENTER;
@@ -2897,25 +3548,26 @@ inline void uiTouchEnd(unsigned long now) {
 
   bool fired = false;
   if (wasCenter && !swiped && (gUi == UI_READY || gUi == UI_EMPTY)) {
-    if (gSecondTap) {
-      gSecondTap = false;
-      gTapWaitDouble = false;
-      uiFireEvent("double_click");
-      fired = true;
-      gTouchGesture = "double";
-      // Stamped after this pass's commit (uiAfterCommit), so drawing and sending cannot eat it.
-      gTouchAfterDoubleStamp = true;
-    } else if (uiPageHasDouble()) {
-      gTapWaitDouble = true;
-      gTapWaitMs = now;
-      gTouchGesture = "tap (waits for a double)";
-    } else {
-      uiFireEvent("short");
-      fired = true;
-      gTouchGesture = "tap";
+    const TapSide side = tapSideAt(gTouchStartX);
+    switch (gTap.lift(uiPageHasDouble(), now)) {
+      case TAP_LIFT_DOUBLE:
+        uiFireTap(true, side);
+        fired = true;
+        gTouchGesture = "double";
+        // Stamped after this pass's commit (uiAfterCommit), so drawing and sending cannot eat it.
+        gTouchAfterDoubleStamp = true;
+        break;
+      case TAP_LIFT_WAIT:
+        gTouchGesture = "tap (waits for a double)";
+        break;
+      case TAP_LIFT_FIRE:
+        uiFireTap(false, side);
+        fired = true;
+        gTouchGesture = "tap";
+        break;
     }
   } else {
-    gSecondTap = false;
+    gTap.second = false;
   }
 
   if (!fired && (gUi == UI_READY || gUi == UI_EMPTY)) {
@@ -2929,14 +3581,14 @@ inline void uiTouchEnd(unsigned long now) {
 
 // End a touch that has been still for kTouchStuckMs. Nothing fires for the circle (a
 // minute-long press is not a tap, and the pending first tap of a double tap is
-// dropped); the ring keeps the level under the finger, as on a lift.
+// dropped, also one on the other side: a light must not change a minute after its tap); the ring keeps
+// the level under the finger, as on a lift.
 inline void uiTouchEndStuck(unsigned long now) {
   LOG("touch stuck %lums, released\n", now - gTouchStillSinceMs);
   if (gTouchMode == TOUCH_CENTER) {
     gTouchMode = TOUCH_IDLE;
   }
-  gSecondTap = false;
-  gTapWaitDouble = false;
+  gTap.drop();
   uiTouchEnd(now);
   gTouchStuck = true;
 }
@@ -2947,6 +3599,7 @@ inline void uiTouchEndStuck(unsigned long now) {
 // the rest of that touch does nothing (no tap, no level on lift). Any other touch carries on
 // and fires on the new face, as a waiting first tap does.
 inline void uiFaceFlipTick() {
+  uiSidesConfigTick();
   if (gUi != UI_READY || gUiPainted != UI_READY) {
     return;
   }
@@ -2961,6 +3614,9 @@ inline void uiFaceFlipTick() {
     uiFbRestore(gDragSnap);
     gDimDragging = false;
     gDimHavePct = false;
+    if (gSidesLive) {
+      uiSidesAfterDrag();
+    }
     gTouchMode = TOUCH_IDLE;
     gSwipeDone = true;
     gTouchGesture = "dim (dropped: face changed)";
@@ -3127,9 +3783,13 @@ inline void uiPollTouch(unsigned long now) {
     if (gUi != UI_READY && gUi != UI_EMPTY) {
       return;
     }
-    if (gTapWaitDouble && inRing) {
-      gTapWaitDouble = false;
-      uiFireEvent("short");
+    // The ring, or the other side of a page with sides and not near: the waiting tap was a single one,
+    // and runs before this touch does anything.
+    if (inRing && gTap.wait) {
+      gTap.wait = false;
+      uiFireTap(false, gTap.side);
+    } else if (inBtn && gTap.down(uiPageHasSides(), x, y)) {
+      uiFireTap(false, gTap.side);
     }
     PERF_INPUT_EDGE(inRing ? "ring down" : "button down");
     gTouchDown = true;
@@ -3151,7 +3811,7 @@ inline void uiPollTouch(unsigned long now) {
       gDimDragging = true;
       uiUnconfDrop();  // the finger sets the level now (TIN-1874)
       gDimHavePct = false;
-      gSecondTap = false;
+      gTap.second = false;
       LOG("ring raw %u,%u xy %d,%d full=%d\n", gTouchRawX, gTouchRawY, x, y,
                     (int)gTouchFullRange);
       uiDimFromPoint(x, y);
@@ -3159,9 +3819,6 @@ inline void uiPollTouch(unsigned long now) {
     }
     if (inBtn) {
       gTouchMode = TOUCH_CENTER;
-      if (gTapWaitDouble) {
-        gSecondTap = true;
-      }
       gUiPressed = true;
       uiDrawRings(now);
       return;
