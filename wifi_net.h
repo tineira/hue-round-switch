@@ -38,6 +38,7 @@
 #include "ui.h"
 #include "wifi_join.h"
 #include "wifi_listen.h"
+#include "wifi_report.h"
 #include "wifi_list.h"
 #include "wifi_seal.h"
 
@@ -369,11 +370,68 @@ inline void wifiDriverEraseWhenSafe() {
   }
 }
 
-inline void wifiNetOnEvent(arduino_event_id_t e) {
+inline void wifiNetOnEvent(arduino_event_id_t e, arduino_event_info_t info) {
   if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
     gStaGotIp++;
+    wifiReportOnGotIp();
   } else if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     gStaDisc++;
+#if SERIAL_DEBUG
+    // Why a join or a link ended (ESP-IDF wifi_err_reason_t), with the access point's RSSI.
+    LOG("wifi: disconnected reason %u rssi %d\n", info.wifi_sta_disconnected.reason, info.wifi_sta_disconnected.rssi);
+#endif
+    if (wifiReportOnDisconnected(info.wifi_sta_disconnected.reason)) {
+      wifiTxNoteDrop(info.wifi_sta_disconnected.reason);  // the transmit power reacts after the rejoin (wifi_tx.h)
+    }
+  }
+}
+
+// The transmit power cap follows the signal (TIN-1972, wifi_tx.h). Loop task.
+inline WifiTx gWifiTx;
+inline uint32_t gWifiTxTickAt = 0;
+
+// The Wi-Fi up edge: the next tick applies the level at once (the join ran at its own), and a
+// new association starts with no host failing.
+inline void wifiTxOnUp() {
+  gWifiTxTicked = false;
+  gWifiTxHueFailing.store(false);
+  gWifiTxConsoleFailing.store(false);
+}
+inline bool gWifiTxTickOnBattery = false;
+
+// On a network, every kWifiTxTickMs, and at once after a failure or a drop. Not while a join runs
+// (the core can still say connected during a rejoin) or USB setup has the radio (`busy`).
+inline void wifiTxTick(uint32_t now, bool busy) {
+  if (busy || gWifiJoin.joining()) {
+    return;
+  }
+  const bool onBattery = gWifiTxOnBattery.load();
+  const bool dropped = gWifiTxDropNoted.exchange(false);
+  const bool failed = gWifiTxFailNoted.exchange(false);
+  if (dropped) {
+    // A failed request noted with it is the same outage: the drop alone counts.
+    const uint8_t reason = gWifiTxDropReason.load();
+    if (wifiTxOnDrop(gWifiTx, now, gWifiTxDropOnBattery.load(), reason)) {
+      LOG("wifi: drops on battery above the signal's level (reason %u): at most %d.%02d dBm\n", reason,
+          kWifiTxQdbm[gWifiTx.ceiling] / 4, (kWifiTxQdbm[gWifiTx.ceiling] % 4) * 25);
+    }
+  } else if (failed) {
+    wifiTxOnFailure(gWifiTx, now, onBattery);
+  }
+  const bool powerChanged = onBattery != gWifiTxTickOnBattery;  // an unplug applies the ceiling at once
+  gWifiTxTickOnBattery = onBattery;
+  if (!dropped && !failed && !powerChanged && gWifiTxTicked && now - gWifiTxTickAt < kWifiTxTickMs) {
+    return;
+  }
+  gWifiTxTicked = true;
+  gWifiTxTickAt = now;
+  const int rssi = WiFi.RSSI();
+  const int8_t q = kWifiTxQdbm[wifiTxStep(gWifiTx, now, rssi, onBattery, wifiTxBothFailing())];
+  gWifiTxLimitPub = gWifiTx.ceiling < kWifiTxFull ? kWifiTxQdbm[gWifiTx.ceiling] : -1;
+  if (q != gWifiTxApplied) {
+    wifiTxSetDriver(q);
+    LOG("wifi: tx cap %d.%02d dBm (signal %d dBm, floor %u, ceiling %u)\n", q / 4, (q % 4) * 25, rssi,
+        gWifiTx.floor, gWifiTx.ceiling);
   }
 }
 
@@ -854,7 +912,12 @@ inline void wifiNetDoJoin(const JoinAction &a) {
   gWifiJoinDisc = gStaDisc;
   gWifiJoinAt = millis();
   gWifiJoinGone = false;
-  wifiStaBegin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr);  // wifi_listen.h
+  // The power the access point's scanned signal asks for, one level more per failed join to it
+  // (wifi_tx.h): a Round can be refused at full power (TIN-1972).
+  const uint8_t txLevel = wifiTxJoinLevel(a.hasBssid ? a.rssi : 0, a.apFails);
+  LOG("wifi: join tx cap %d.%02d dBm\n", kWifiTxQdbm[txLevel] / 4, (kWifiTxQdbm[txLevel] % 4) * 25);
+  wifiStaBegin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr, false,
+               kWifiTxQdbm[txLevel]);  // wifi_listen.h
   wifiZero(&c, sizeof(c));
 }
 

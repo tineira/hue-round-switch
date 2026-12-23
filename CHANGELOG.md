@@ -4,6 +4,13 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.18.0 — 2026-12-23
+
+- The Round stays on your Wi-Fi more reliably on battery: it now transmits only as strongly as it needs, more strongly when it is far from your router or a request gets no answer. If its battery cannot keep up when it transmits more strongly than the signal needs, the switch notices and uses less. Taps can also answer faster.
+- Carry the Round to another room and it finds the closer Wi-Fi access point by itself: when its signal falls, it looks around within about a minute of you setting it down, and with a weak signal it keeps looking every few minutes.
+- After a restart, if its first check-in with the console fails, the switch tries again a minute later instead of an hour later.
+- The switch now reports its Wi-Fi signal, how many times it lost the Wi-Fi since it started and why the last time, and how strongly it transmits, including when it had to limit that on battery. You see them in the console, in the switch's details and on the Networks page.
+
 ### 0.17.0 — 2026-12-22
 
 - One page can now control two lights, one on each side of the screen. Tap the left side for one light and the right side for the other. Set it up in the console: choose **Left and right** under Controls on the page.

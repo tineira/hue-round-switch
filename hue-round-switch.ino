@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.17.0"
+#define FIRMWARE_VERSION "0.18.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -157,6 +157,7 @@ static void gestureDrop() {
 
 // Never blocks. Which network to join, and when, is wifi_join.h's (no driver auto-reconnect).
 static void wifiTick(unsigned long now) {
+  gWifiTxOnBattery.store(gPowerLast.onBattery);  // the Wi-Fi event task reads it at a drop (wifi_tx.h)
   if (gWifiStaForgotten) {
     wifiKeepForgotten();
   }
@@ -172,10 +173,12 @@ static void wifiTick(unsigned long now) {
       LOG("IP: %s\n", WiFi.localIP().toString().c_str());
       LOG("mac %s\n", deviceMacHex().c_str());
       wifiListenOnUp();  // the listen interval of this association decides the dark power save (TIN-1798)
+      wifiTxOnUp();
       digitalWrite(LED_BUILTIN, HIGH);
       gHueWifiEpoch++;
       hueJobNotify();
     }
+    wifiTxTick(now, usbWifiBusy());  // the transmit power follows the signal (TIN-1972)
     return;
   }
   if (gWifiWasUp) {

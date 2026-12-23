@@ -1,12 +1,14 @@
 #pragma once
 
 #include <HTTPClient.h>
+#include <WiFi.h>
 #include <NetworkClientSecure.h>
 #include "tls_yield.h"
 #include <atomic>
 #include "config.h"
 #include "json_util.h"
 #include "two_lights.h"
+#include "wifi_tx.h"
 
 #ifndef HUE_BRIDGE_IP
 #define HUE_BRIDGE_IP ""
@@ -95,6 +97,8 @@ inline void hueNoteAuth(int code, const String *body, bool withKey) {
   if (!withKey) {
     return;
   }
+  // No answer from the Bridge: more transmit power, once per outage; any answer ends it (wifi_tx.h).
+  wifiTxNoteRequest(gWifiTxHueFailing, gWifiTxConsoleFailing, code, WiFi.status() == WL_CONNECTED, millis());
   if (code == HTTP_CODE_UNAUTHORIZED || code == HTTP_CODE_FORBIDDEN) {
     if (hueAuthGraceOpen()) {
       return;

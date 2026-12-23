@@ -10,8 +10,14 @@
 //   keep primary before secondary, current before next; then the home credentials the scan did
 //   not see (hidden SSIDs) directly; then the kept (dropped) ones; `backup` last, and only once
 //   every home network has been down for 3 minutes in a row.
-// - Connected to a home network below -75 dBm: scan every 15 minutes; move only to a home
-//   network at least 10 dB stronger.
+// - Connected to a home network below -70 dBm: scan every 3 minutes, doubling up to 15 while
+//   scans find nothing better; move only to a home network at least 10 dB stronger. The Round is
+//   portable (TIN-1972): it also scans when the signal (sampled once a second, smoothed) has been
+//   10 dB below the best it held for 10 s on this association, for 20 s: a sign it was carried
+//   away. Those scans come 1 min apart, doubling to 15 while they find nothing better; then the
+//   lower level is the new normal. A stopped scan changes nothing, and a failed move back to the
+//   same access point keeps the fall. #101's starting
+//   values were -75 dBm and 15 minutes, for wall switches.
 // - On the backup: scan every 60 s; join a home network as soon as one shows up (or try one the
 //   scan cannot see). If that join fails, rejoin the backup at once and retry that SSID with
 //   backoff (10 min doubling to 60) until the list revision changes.
@@ -38,10 +44,19 @@
 
 // ---------------------------------------------------------------- starting values (one place)
 
-static const int8_t kWifiPoorRssi = -75;                             // dBm: below it, look around
+static const int8_t kWifiPoorRssi = -70;                             // dBm: below it, look around
 static const int8_t kWifiRoamMarginDb = 10;                          // move only to this much stronger
 static const int8_t kWifiTieDb = 5;                                  // within it, the fixed order decides
-static const uint32_t kWifiRoamScanMs = 15UL * 60UL * 1000UL;        // poor signal: scan this often
+static const uint32_t kWifiRoamScanMs = 3UL * 60UL * 1000UL;         // poor signal: scan this often,
+static const uint32_t kWifiRoamScanMaxMs = 15UL * 60UL * 1000UL;     //   doubling to this with no move
+static const int8_t kWifiRoamFallDb = 10;                            // carried away: this much weaker
+static const uint32_t kWifiRoamFallScanMs = 60UL * 1000UL;           //   first scan gap, doubling to
+                                                                     //   kWifiRoamScanMaxMs with no move
+static const uint32_t kWifiRoamFallHoldMs = 20UL * 1000UL;           //   once the fall lasted this long
+static const uint32_t kWifiRoamFallResetMs = 15UL * 60UL * 1000UL;   //   the gap restarts after no fall this long
+static const uint32_t kWifiRoamRiseHoldMs = 10UL * 1000UL;           // a higher level is the best once it lasted
+static const uint32_t kWifiRssiSampleMs = 1000;                      // one signal sample per second
+static const uint32_t kWifiRssiSettleMs = 10UL * 1000UL;             // after a join, before the best counts
 static const uint32_t kWifiBackupAfterMs = 3UL * 60UL * 1000UL;      // every home network down this long
 static const uint32_t kWifiBackupScanMs = 60UL * 1000UL;             // on the backup: scan this often
 static const uint32_t kWifiScanIdleMs = 30UL * 1000UL;               // no input this long before a scan
@@ -95,6 +110,7 @@ struct JoinAction {
   uint8_t bssid[6];
   uint8_t channel;
   int8_t rssi;         // as seen by the scan; 0 when not seen
+  uint8_t apFails;     // failed joins to this access point (rotation), for the transmit power
   const char *reason;  // for the log line
 };
 
@@ -323,6 +339,7 @@ class WifiJoin {
 
       case P_ON: {
         apPrune(now);
+        noteRssi(in, now);
         if (!idle(in)) {
           return a;
         }
@@ -330,7 +347,8 @@ class WifiJoin {
           if (now - lastConnScan_ >= kWifiBackupScanMs && hasHome()) {
             return startConnScan(SCAN_LEAVE, now);
           }
-        } else if (in.rssi < kWifiPoorRssi && now - lastConnScan_ >= kWifiRoamScanMs && hasHome()) {
+        } else if (hasHome() && roamDue(now)) {
+          // roamDue set fallScan_ for a fall scan.
           return startConnScan(SCAN_ROAM, now);
         }
         return a;
@@ -358,7 +376,7 @@ class WifiJoin {
         }
         Cand c;
         if (scanPurpose_ == SCAN_ROAM) {
-          if (bestRoam(in.rssi, in.bssid, now, &c)) {
+          if (bestRoam(rssiAvgSet_ ? rssiAvg() : in.rssi, in.bssid, now, &c)) {
             // Where to go back to if the move fails: this credential on this access point.
             wifiCopyStr(backId_, sizeof(backId_), onId_);
             memcpy(backBssid_, in.bssid, 6);
@@ -366,6 +384,25 @@ class WifiJoin {
             leaveNetwork(now);
             return startJoin(c, P_MOVE, now);
           }
+          // Nothing better: look less often while it stays so.
+          roamPoorMs_ = roamPoorMs_ * 2 > kWifiRoamScanMaxMs ? kWifiRoamScanMaxMs : roamPoorMs_ * 2;
+          if (fallScan_) {
+            const int8_t avg = rssiAvg();
+            if (!fallFloorSet_ || avg < fallFloor_) {
+              fallFloor_ = avg;
+              fallFloorSet_ = true;
+            }
+            if (fallScanMs_ >= kWifiRoamScanMaxMs) {
+              // Still nothing after the longest gap: this level is the new normal. The gap stays
+              // long until kWifiRoamFallResetMs pass without a fall (a swinging signal).
+              rssiBest_ = rssiAvg();
+              fell_ = false;
+              lastFallAt_ = now;
+            } else {
+              fallScanMs_ = fallScanMs_ * 2 > kWifiRoamScanMaxMs ? kWifiRoamScanMaxMs : fallScanMs_ * 2;
+            }
+          }
+          fallScan_ = false;
         } else if (firstLeave(now, &c)) {
           wifiCopyStr(backId_, sizeof(backId_), onId_);
           leaveNetwork(now);
@@ -392,7 +429,9 @@ class WifiJoin {
           bc.seen = true;
           memcpy(bc.bssid, backBssid_, 6);
           bc.channel = backChannel_;
+          bc.rssi = rssiAvgSet_ ? rssiAvg() : 0;  // its signal before the move: the join's power
           bc.reason = "back after a failed move";
+          keepSignal_ = true;  // back on the same access point: its signal state stays (fall pending)
           return startJoin(bc, P_REJOIN, now);
         }
         return a;
@@ -520,6 +559,25 @@ class WifiJoin {
   uint32_t lastDriverRestart_;
   bool chipRestartUsed_;
   uint32_t lastConnScan_;
+  // The signal on this association (TIN-1972): smoothed, in 1/16 dB, one sample a second; the best
+  // it held once settled; a pending fall; the scan intervals.
+  int16_t rssiAvgQ_;
+  bool rssiAvgSet_;
+  uint32_t rssiAt_;
+  int8_t rssiBest_;
+  bool rssiBestSet_;
+  bool rising_;      // above the best since risingAt_
+  uint32_t risingAt_;
+  bool fell_;        // kWifiRoamFallDb below the best since fellAt_
+  uint32_t fellAt_;
+  uint32_t lastFallAt_;  // the last sample that was fallen
+  int8_t fallFloor_;     // the lowest level a fall scan found nothing better at
+  bool fallFloorSet_;
+  uint32_t fallScanMs_;
+  bool fallScan_;    // the roam scan in flight is for a fall
+  bool keepSignal_;  // the join in flight goes back after a failed move
+  uint32_t onAt_;
+  uint32_t roamPoorMs_;
   Backoff backoff_[kWifiMaxCreds];
   uint8_t nBackoff_;
   bool joinedNote_;
@@ -539,6 +597,80 @@ class WifiJoin {
   }
 
   bool idle(const JoinIn &in) const { return !in.busy && in.now - in.lastInputMs >= kWifiScanIdleMs; }
+
+  // The smoothed signal in whole dB, rounded.
+  int8_t rssiAvg() const { return static_cast<int8_t>((rssiAvgQ_ - 8) / 16); }
+
+  // On a network, once a second: the smoothed signal (a step of 1/8 per sample), the best it held
+  // for kWifiRoamRiseHoldMs once settled, and whether it has fallen kWifiRoamFallDb below that.
+  void noteRssi(const JoinIn &in, uint32_t now) {
+    if (in.rssi >= 0 || in.rssi < -127) {
+      return;  // no reading
+    }
+    if (rssiAvgSet_ && now - rssiAt_ < kWifiRssiSampleMs) {
+      return;
+    }
+    rssiAt_ = now;
+    if (!rssiAvgSet_) {
+      rssiAvgQ_ = static_cast<int16_t>(in.rssi * 16);
+      rssiAvgSet_ = true;
+    } else {
+      rssiAvgQ_ = static_cast<int16_t>(rssiAvgQ_ + (in.rssi * 16 - rssiAvgQ_) / 8);
+    }
+    if (now - onAt_ < kWifiRssiSettleMs) {
+      return;
+    }
+    const int8_t avg = rssiAvg();
+    if (!rssiBestSet_) {
+      rssiBest_ = avg;
+      rssiBestSet_ = true;
+    } else if (avg > rssiBest_) {
+      if (!rising_) {
+        rising_ = true;
+        risingAt_ = now;
+      } else if (now - risingAt_ >= kWifiRoamRiseHoldMs) {
+        rssiBest_ = avg;
+      }
+    } else {
+      rising_ = false;
+    }
+    if (avg <= rssiBest_ - kWifiRoamFallDb) {
+      if (!fell_) {
+        fell_ = true;
+        fellAt_ = now;
+      }
+      lastFallAt_ = now;
+      // Carried again, 10 dB below where the last fall scan found nothing: a new fall, from the start.
+      if (fallFloorSet_ && avg <= fallFloor_ - kWifiRoamFallDb) {
+        fallFloor_ = avg;
+        fallScanMs_ = kWifiRoamFallScanMs;
+        fellAt_ = now;
+      }
+    } else {
+      fell_ = false;
+      if (now - lastFallAt_ >= kWifiRoamFallResetMs) {
+        fallScanMs_ = kWifiRoamFallScanMs;
+        fallFloorSet_ = false;
+      }
+    }
+  }
+
+  // A roam scan is due: a fall that lasted kWifiRoamFallHoldMs (the smoothing has caught up), every
+  // fallScanMs_; or a poor signal, every roamPoorMs_. Sets fallScan_ for the result.
+  bool roamDue(uint32_t now) {
+    if (!rssiAvgSet_) {
+      return false;
+    }
+    if (fell_ && now - fellAt_ >= kWifiRoamFallHoldMs && now - lastConnScan_ >= fallScanMs_) {
+      fallScan_ = true;
+      return true;
+    }
+    if (rssiAvg() < kWifiPoorRssi && now - lastConnScan_ >= roamPoorMs_) {
+      fallScan_ = false;
+      return true;
+    }
+    return false;
+  }
 
   bool hasHome() const {
     for (uint8_t i = 0; i < nCreds_; i++) {
@@ -823,9 +955,8 @@ class WifiJoin {
     ApFail *e = apGet(target_, targetBssid_);
     if (e) {
       e->at = now;
-      if (e->joinFails < 255) {
-        e->joinFails++;
-      }
+      // At the limit, back to 252 (a multiple of 2 and 3): the join power keeps going round (wifi_tx.h).
+      e->joinFails = e->joinFails < 255 ? e->joinFails + 1 : 252;
     }
   }
 
@@ -838,9 +969,7 @@ class WifiJoin {
     if (e) {
       e->at = now;
       e->roamAt = now;
-      if (e->roamFails < 255) {
-        e->roamFails++;
-      }
+      e->roamFails = e->roamFails < 255 ? e->roamFails + 1 : 252;
     }
   }
 
@@ -923,6 +1052,10 @@ class WifiJoin {
     memcpy(a.bssid, c.bssid, 6);
     a.channel = c.channel;
     a.rssi = c.seen ? c.rssi : 0;
+    // Failed joins and failed moves to it: each raises the join's power (wifi_tx.h).
+    a.apFails = c.seen ? static_cast<uint8_t>(apJoinFails(creds_[c.cred].id, c.bssid) +
+                                              apRoamFails(creds_[c.cred].id, c.bssid))
+                       : 0;
     a.reason = c.reason;
     return a;
   }
@@ -939,6 +1072,20 @@ class WifiJoin {
     }
     onRole_ = k >= 0 ? creds_[k].role : static_cast<uint8_t>(WIFI_PRIMARY);
     lastConnScan_ = now;
+    const bool keep = keepSignal_ && bssid && memcmp(bssid, backBssid_, 6) == 0;
+    keepSignal_ = false;
+    fallScan_ = false;
+    if (!keep) {
+      rssiAvgSet_ = false;
+      rssiBestSet_ = false;
+      rising_ = false;
+      fell_ = false;
+      lastFallAt_ = now;
+      fallFloorSet_ = false;
+      fallScanMs_ = kWifiRoamFallScanMs;
+      onAt_ = now;
+      roamPoorMs_ = kWifiRoamScanMs;
+    }
     chipRestartUsed_ = false;  // the outage is over
     if (onRole_ != WIFI_BACKUP) {
       homeDownForce_ = false;
