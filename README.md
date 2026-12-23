@@ -20,7 +20,7 @@ What to buy and how the three parts go together (no soldering): the build guide 
 2. **Development:** copy `config.example.h` to `config.h` (only `SERIAL_DEBUG`). Provision the XIAO once from the console; `arduino-cli upload` does not erase NVS, so the network and token survive every flash.
 3. The XIAO finds the Bridge over mDNS and can pair the Hue key (screen: *Press the Bridge button*). Both are kept in flash.
 4. It registers with the console (`POST /api/device/register`) with `"product": "round"` and `channels: []`, and asks for its config (`GET /api/device/config`: `pages[]`, recipes per `pageId`, `dim`).
-5. In the console, edit the **pages** (group, tap, double tap, theme). A tap does **not** wait for Vercel: NVS → Bridge. The ring dims according to `pages[].dim` (`group` or `lights`).
+5. In the console, edit the **pages** (group, tap or left and right taps, double tap, theme). A tap does **not** wait for Vercel: NVS → Bridge. The ring dims according to `pages[].dim` (`group` or `lights`).
 
 Arduino IDE: open `hue-round-switch.ino`, board **XIAO_ESP32S3**, PSRAM **OPI**, USB CDC on boot **Enabled**. The IDE needs the core below: add its index URL in **Preferences > Additional boards manager URLs** and install **esp32** `3.3.12-pm1`.
 

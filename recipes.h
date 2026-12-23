@@ -8,7 +8,7 @@
 
 // Recipes in NVS (a different key from pages). The finger only reads this, never Vercel.
 
-static const uint8_t kMaxRecipes = 16;
+static const uint8_t kMaxRecipes = 18;  // 6 pages x 3 (left, right, double tap)
 static const uint8_t kMaxScenes = 8;
 static const size_t kNvsStrMax = 3900;
 
@@ -23,6 +23,7 @@ struct HueRecipe {
   char action[16];
   char rtype[16];
   char rid[40];
+  char rid2[40];  // double tap on both lights of a page with sides: the second light
   uint8_t sceneCount;
   RecipeScene scenes[kMaxScenes];
 };
@@ -37,8 +38,13 @@ inline bool gNeedConsoleSync = false;
 inline std::atomic<bool> gConsoleAuthRejected{false};
 inline bool gRecipesBidReset = false;
 
+// A tap on one side of a page with two lights (issue #120).
+inline bool recipeEventIsSide(const char *e) {
+  return e && (strcmp(e, "left") == 0 || strcmp(e, "right") == 0);
+}
+
 inline bool recipeEventOk(const char *e) {
-  return e && (strcmp(e, "short") == 0 || strcmp(e, "double_click") == 0);
+  return e && (strcmp(e, "short") == 0 || strcmp(e, "double_click") == 0 || recipeEventIsSide(e));
 }
 
 inline bool recipeActionOk(const char *a) {
@@ -82,6 +88,12 @@ inline void recipeAppendOneJson(String &s, const HueRecipe &r) {
       s += '}';
     }
     s += ']';
+  } else if (r.rid2[0]) {
+    s += ",\"targets\":[{\"rtype\":\"light\",\"rid\":";
+    jsonAppendEscaped(s, r.rid);
+    s += "},{\"rtype\":\"light\",\"rid\":";
+    jsonAppendEscaped(s, r.rid2);
+    s += "}]";
   } else {
     s += ",\"target\":{\"rtype\":";
     jsonAppendEscaped(s, r.rtype);
@@ -135,6 +147,26 @@ inline void recipeParseSceneTarget(const char *obj, void *ctx) {
   r->sceneCount++;
 }
 
+// The two lights of a double tap on a page with sides: exactly two different `light` targets.
+struct RecipeTwoLights {
+  uint8_t n;
+  bool bad;
+  char rid[2][40];
+};
+
+inline void recipeParseLightTarget(const char *obj, void *ctx) {
+  RecipeTwoLights *t = static_cast<RecipeTwoLights *>(ctx);
+  char rtype[16];
+  char rid[40];
+  if (t->n >= 2 || !jsonGetString(obj, "rtype", rtype, sizeof(rtype)) || strcmp(rtype, "light") != 0 ||
+      !jsonGetString(obj, "rid", rid, sizeof(rid)) || !rid[0]) {
+    t->bad = true;
+    return;
+  }
+  recipeCopyField(t->rid[t->n], sizeof(t->rid[0]), rid);
+  t->n++;
+}
+
 inline bool recipeFromObject(const char *obj, HueRecipe *out) {
   if (!obj || !out) {
     return false;
@@ -166,6 +198,18 @@ inline bool recipeFromObject(const char *obj, HueRecipe *out) {
     return true;
   }
 
+  if (strcmp(event, "double_click") == 0 && jsonHasKey(obj, "targets") && !jsonHasKey(obj, "target")) {
+    RecipeTwoLights two{};
+    jsonEachArrayObject(obj, "targets", recipeParseLightTarget, &two);
+    if (two.bad || two.n != 2 || strcmp(two.rid[0], two.rid[1]) == 0) {
+      return false;
+    }
+    recipeCopyField(out->rtype, sizeof(out->rtype), "light");
+    recipeCopyField(out->rid, sizeof(out->rid), two.rid[0]);
+    recipeCopyField(out->rid2, sizeof(out->rid2), two.rid[1]);
+    return true;
+  }
+
   char rtype[16];
   char rid[40];
   if (!jsonGetObjectString(obj, "target", "rtype", rtype, sizeof(rtype)) || !recipeRtypeOk(rtype)) {
@@ -175,6 +219,10 @@ inline bool recipeFromObject(const char *obj, HueRecipe *out) {
     return false;
   }
   if (strcmp(rtype, "scene") == 0) {
+    return false;
+  }
+  // A side is always a toggle of one light.
+  if (recipeEventIsSide(event) && (strcmp(rtype, "light") != 0 || strcmp(action, "toggle") != 0)) {
     return false;
   }
   recipeCopyField(out->rtype, sizeof(out->rtype), rtype);
@@ -274,6 +322,31 @@ inline bool recipesSave() {
   return recipesSaveData() && recipesSaveRev();
 }
 
+// A new config: recipes and pages first, the rev only after both (recipesSaveRev).
+// NVS writes a new value before it frees the old one, so a big config can need twice its own room
+// (the partition is 20 KB). If the write fails, the old recipes and pages go first and it is
+// written again. Their rev goes before them: after a power cut in between, the switch has no pages
+// until the next poll, and that poll brings the whole config.
+// False: the config works from RAM with its new rev, so the console takes it as applied and does not
+// send it again. NVS has the old rev or none, so the first poll after the next boot brings it back.
+inline bool recipesSaveConfig() {
+  bool ok = recipesSaveData() && pagesSave();
+  if (!ok) {
+    LOGLN("NVS: no room beside the old config, replacing it");
+    Preferences prefs;
+    if (prefs.begin("recipes", false)) {
+      prefs.remove("rev");
+      for (uint8_t part = 0; part < kRecipeJsonParts; part++) {
+        prefs.remove(kRecipeJsonKeys[part]);
+      }
+      prefs.end();
+    }
+    pagesDropSaved();
+    ok = recipesSaveData() && pagesSave();
+  }
+  return ok && recipesSaveRev();
+}
+
 inline void recipesClear() {
   gRecipeCount = 0;
   gRecipeRev = 0;
@@ -349,11 +422,54 @@ inline bool recipeIsChildLight(const HueRecipe *r) {
           strcmp(r->action, "off") == 0);
 }
 
-// Tap and double are two different child lights: split fill, state per rid.
+// A page with sides (issue #120): `left` and `right` on two different lights, and no `short`.
+// Anything else is not one: one side alone, or a side next to `short`, does nothing.
+inline bool recipesSides(const char *pageId, const HueRecipe **left, const HueRecipe **right) {
+  const HueRecipe *l = recipesFind(pageId, "left");
+  const HueRecipe *r = recipesFind(pageId, "right");
+  if (!recipeIsChildLight(l) || !recipeIsChildLight(r) || strcmp(l->rid, r->rid) == 0 ||
+      recipesFind(pageId, "short")) {
+    return false;
+  }
+  if (left) {
+    *left = l;
+  }
+  if (right) {
+    *right = r;
+  }
+  return true;
+}
+
+// The double tap the page can run, or nullptr (then a tap does not wait for a second one). With
+// sides: scenes, or on / off / toggle of exactly the page's two lights. Without: one target.
+inline const HueRecipe *recipesDouble(const char *pageId) {
+  const HueRecipe *d = recipesFind(pageId, "double_click");
+  if (!d) {
+    return nullptr;
+  }
+  const HueRecipe *l = nullptr;
+  const HueRecipe *r = nullptr;
+  if (!recipesSides(pageId, &l, &r)) {
+    return d->rid2[0] ? nullptr : d;
+  }
+  if (strcmp(d->action, "recall_scene") == 0) {
+    return d;
+  }
+  const bool both = (strcmp(d->rid, l->rid) == 0 && strcmp(d->rid2, r->rid) == 0) ||
+                    (strcmp(d->rid, r->rid) == 0 && strcmp(d->rid2, l->rid) == 0);
+  return both ? d : nullptr;
+}
+
+// The page's two child lights: split disc or two waves, state per rid. tap is drawn on the left and dbl on the
+// right: the sides of a page with sides, or the tap and the double tap of the old pair (a console
+// or a stored config from before 0.17.0).
 inline bool recipesTwoChildLights(const char *pageId, const HueRecipe **tap, const HueRecipe **dbl) {
+  if (recipesSides(pageId, tap, dbl)) {
+    return true;
+  }
   const HueRecipe *a = recipesFind(pageId, "short");
   const HueRecipe *b = recipesFind(pageId, "double_click");
-  if (!recipeIsChildLight(a) || !recipeIsChildLight(b) || strcmp(a->rid, b->rid) == 0) {
+  if (!recipeIsChildLight(a) || !recipeIsChildLight(b) || b->rid2[0] || strcmp(a->rid, b->rid) == 0) {
     return false;
   }
   if (tap) {
@@ -365,12 +481,14 @@ inline bool recipesTwoChildLights(const char *pageId, const HueRecipe **tap, con
   return true;
 }
 
-// The face the active page DRAWS (console round-pages rule 24): a Fill page whose tap and
-// double tap are two different child lights draws the classic split face while its recipes say
-// so, and Fill again once they change. Drawing and gestures follow this (uiFillFace). The
-// STORED face (pagesActiveIsFill, pagesAnyFill, hence the swipe axis) stays what the console sent.
+// The face the active page DRAWS (console round-pages rule 24): a Fill page with sides draws Fill,
+// with a wave per light (sea.h). One with the old pair (short and double_click on two lights) draws
+// the classic split face while its recipes say so, and Fill again once they change. Drawing and
+// gestures follow this (uiFillFace). The STORED face (pagesActiveIsFill, pagesAnyFill, hence the swipe
+// axis) stays what the console sent.
 inline bool recipesActiveDrawsFill() {
-  return pagesActiveIsFill() && !recipesTwoChildLights(pagesActiveId(), nullptr, nullptr);
+  return pagesActiveIsFill() && (recipesSides(pagesActiveId(), nullptr, nullptr) ||
+                                 !recipesTwoChildLights(pagesActiveId(), nullptr, nullptr));
 }
 
 inline const HueRecipe *recipesFindScene(const char *pageId) {

@@ -6,6 +6,7 @@
 #include <atomic>
 #include "config.h"
 #include "json_util.h"
+#include "two_lights.h"
 
 #ifndef HUE_BRIDGE_IP
 #define HUE_BRIDGE_IP ""
@@ -326,35 +327,45 @@ inline String hueResourceUrl(const char *rtype, const char *rid) {
   return url;
 }
 
-inline bool hueGetOn(const char *rtype, const char *rid, bool *on) {
+// The HTTP code (a 404 matters to a page with two lights), or -1: not sent, or an answer without
+// an on/off state.
+inline int hueGetOnHttp(const char *rtype, const char *rid, bool *on) {
   if (!hueRamReady() || !rtype || !rid || !on) {
-    return false;
+    return -1;
   }
   String body;
   const int code = hueHttp(hueResourceUrl(rtype, rid), "GET", nullptr, &body, 4000);
   if (code != HTTP_CODE_OK) {
     LOGLN(body);
-    return false;
+    return code;
   }
   if (!jsonHueOn(body.c_str(), on)) {
     LOGLN("Hue GET: could not parse on");
-    return false;
+    return -1;
   }
-  return true;
+  return code;
 }
 
-inline bool hueSetOn(const char *rtype, const char *rid, bool on) {
+inline bool hueGetOn(const char *rtype, const char *rid, bool *on) {
+  return hueGetOnHttp(rtype, rid, on) == HTTP_CODE_OK;
+}
+
+// The HTTP code, or -1: not sent.
+inline int hueSetOnHttp(const char *rtype, const char *rid, bool on) {
   if (!hueRamReady() || !rtype || !rid) {
-    return false;
+    return -1;
   }
   const char *payload = on ? "{\"on\":{\"on\":true}}" : "{\"on\":{\"on\":false}}";
   String body;
   const int code = hueHttp(hueResourceUrl(rtype, rid), "PUT", payload, &body);
   if (code != HTTP_CODE_OK) {
     LOGLN(body);
-    return false;
   }
-  return true;
+  return code;
+}
+
+inline bool hueSetOn(const char *rtype, const char *rid, bool on) {
+  return hueSetOnHttp(rtype, rid, on) == HTTP_CODE_OK;
 }
 
 inline bool hueSceneActive(const char *rid, bool *active) {
@@ -381,6 +392,27 @@ inline int hueRecallSceneHttp(const char *rid) {
   return code;
 }
 
+// One light for a page with sides: the HTTP code, or -1: not sent, or an answer without an on/off
+// state. haveLevel: it has a level (1-100, lightLevelRead).
+inline int hueGetLightHttp(const char *rid, bool *on, bool *haveLevel, int *pct) {
+  *haveLevel = false;
+  if (!hueRamReady() || !rid || !rid[0]) {
+    return -1;
+  }
+  String body;
+  const int code = hueHttp(hueResourceUrl("light", rid), "GET", nullptr, &body, 4000);
+  if (code != HTTP_CODE_OK) {
+    return code;
+  }
+  if (!jsonHueOn(body.c_str(), on)) {
+    LOGLN("Hue GET: could not parse on");
+    return -1;
+  }
+  int v = 0;
+  *haveLevel = jsonHueBrightness(body.c_str(), &v) && lightLevelRead(*on, v, pct);
+  return code;
+}
+
 inline bool hueGetLightState(const char *rtype, const char *rid, bool *on, int *pct) {
   if (!hueRamReady() || !rtype || !rid || !rid[0]) {
     return false;
@@ -403,10 +435,11 @@ inline bool hueGetLightState(const char *rtype, const char *rid, bool *on, int *
   return parsed;
 }
 
-// Brightness PUT. turnOn adds on.on=true (the light, light set or group is all off). 404 is skipped.
-inline bool huePutDimming(const char *rtype, const char *rid, int pct, bool turnOn) {
+// Brightness PUT. turnOn adds on.on=true (the light, light set or group is all off). The HTTP code (a
+// 404 matters to a page with two lights), or -1: not sent.
+inline int huePutDimming(const char *rtype, const char *rid, int pct, bool turnOn) {
   if (!hueRamReady() || !rtype || !rid || !rid[0]) {
-    return false;
+    return -1;
   }
   char payload[80];
   hueDimPayload(payload, sizeof(payload), pct, turnOn);
@@ -414,7 +447,6 @@ inline bool huePutDimming(const char *rtype, const char *rid, int pct, bool turn
   const int code = hueHttp(hueResourceUrl(rtype, rid), "PUT", payload, &body, 4000);
   if (code != HTTP_CODE_OK) {
     LOG("Hue PUT dim %s/%s %d -> %d %s\n", rtype, rid, code, pct, body.c_str());
-    return false;
   }
-  return true;
+  return code;
 }

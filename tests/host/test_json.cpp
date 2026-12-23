@@ -862,6 +862,251 @@ static void testWaveBackCol() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// A page with two lights: left, right and a double tap for both (console issue #120)
+
+#define LIGHT(rid) "{\"rtype\":\"light\",\"rid\":\"" rid "\"}"
+#define SIDE(page, ev, rid) \
+  "{\"pageId\":\"" page "\",\"event\":\"" ev "\",\"action\":\"toggle\",\"target\":" LIGHT(rid) "}"
+#define DOUBLE(page, action, targets) \
+  "{\"pageId\":\"" page "\",\"event\":\"double_click\",\"action\":\"" action "\",\"targets\":" targets "}"
+#define BOTH "[" LIGHT("light-a") "," LIGHT("light-b") "]"
+
+// Parses the recipes of one Fill page p1. The number that were accepted.
+static uint8_t sidesParse(const std::string &recipes) {
+  uint32_t rev = 0;
+  gPageCount = 0;
+  gPageIndex = 0;
+  const std::string body = "{\"rev\":14,\"pages\":[{\"id\":\"p1\",\"face\":\"fill\",\"dim\":{\"mode\":\"lights\","
+                           "\"rids\":[\"light-a\",\"light-b\"]}}],\"recipes\":[" + recipes + "]}";
+  CHECK(recipesParseConfig(body.c_str(), &rev));
+  return gRecipeCount;
+}
+
+static const std::string kSides = SIDE("p1", "left", "light-a") "," SIDE("p1", "right", "light-b");
+
+static void testSidesParse() {
+  CHECK(sidesParse(kSides + "," DOUBLE("p1", "off", BOTH)) == 3);
+  const HueRecipe *l = nullptr;
+  const HueRecipe *r = nullptr;
+  CHECK(recipesSides("p1", &l, &r));
+  CHECK_STR(l->rid, "light-a");
+  CHECK_STR(r->rid, "light-b");
+  const HueRecipe *d = recipesDouble("p1");
+  CHECK(d != nullptr);
+  CHECK_STR(d->action, "off");
+  CHECK_STR(d->rid, "light-a");
+  CHECK_STR(d->rid2, "light-b");
+  // Two lights to draw, whatever the double tap is: a wave each on Fill (this page), a half each on
+  // Classic.
+  CHECK(recipesTwoChildLights("p1", &l, &r));
+  CHECK_STR(l->rid, "light-a");
+  CHECK_STR(r->rid, "light-b");
+  CHECK(recipesActiveDrawsFill());
+
+  // Stored and loaded the same.
+  const String before = recipesToJson();
+  gRecipeRev = 14;
+  CHECK(recipesSaveConfig());
+  gRecipeCount = 0;
+  recipesLoad();
+  CHECK(gRecipeCount == 3);
+  CHECK_STR(recipesToJson().c_str(), before.c_str());
+  CHECK(recipesSides("p1", nullptr, nullptr));
+  CHECK(recipesDouble("p1") != nullptr);
+
+  // The order of the two targets has no meaning.
+  CHECK(sidesParse(kSides + "," DOUBLE("p1", "toggle", "[" LIGHT("light-b") "," LIGHT("light-a") "]")) == 3);
+  CHECK(recipesDouble("p1") != nullptr);
+  // No double tap: a side tap does not wait.
+  CHECK(sidesParse(kSides) == 2);
+  CHECK(recipesDouble("p1") == nullptr);
+  // Scenes on the double tap.
+  CHECK(sidesParse(kSides + "," DOUBLE("p1", "recall_scene", "[{\"rtype\":\"scene\",\"rid\":\"s1\",\"name\":\"Relax\"}]")) == 3);
+  CHECK(recipesDouble("p1") != nullptr);
+  CHECK(recipesFindScene("p1") == recipesDouble("p1"));
+  CHECK(recipesTwoChildLights("p1", nullptr, nullptr));
+}
+
+static void testSidesMalformed() {
+  static const char *kBad[] = {
+      "[]",
+      "[" LIGHT("light-a") "]",
+      "[" LIGHT("light-a") "," LIGHT("light-a") "]",
+      "[" LIGHT("light-a") "," LIGHT("light-b") "," LIGHT("light-c") "]",
+      "[" LIGHT("light-a") ",{\"rtype\":\"light\"}]",
+      "[" LIGHT("light-a") "," LIGHT("") "]",
+      "[" LIGHT("light-a") ",{\"rtype\":\"grouped_light\",\"rid\":\"light-b\"}]",
+      "[" LIGHT("light-a") ",{\"rid\":\"light-b\"}]",
+      "null",
+      "\"light-a\"",
+  };
+  for (const char *t : kBad) {
+    CHECK(sidesParse(kSides + ",{\"pageId\":\"p1\",\"event\":\"double_click\",\"action\":\"on\",\"targets\":" + t + "}") == 2);
+    CHECK(recipesSides("p1", nullptr, nullptr));  // the sides still work
+    CHECK(recipesDouble("p1") == nullptr);
+  }
+  // Two lights that are not the page's two: stored, never run.
+  CHECK(sidesParse(kSides + "," DOUBLE("p1", "on", "[" LIGHT("light-a") "," LIGHT("light-c") "]")) == 3);
+  CHECK(recipesDouble("p1") == nullptr);
+  // One target on a page with sides is not a double tap for both.
+  CHECK(sidesParse(kSides + "," SIDE("p1", "double_click", "light-a")) == 3);
+  CHECK(recipesDouble("p1") == nullptr);
+
+  // A side is a toggle of one light.
+  CHECK(sidesParse("{\"pageId\":\"p1\",\"event\":\"left\",\"action\":\"on\",\"target\":" LIGHT("light-a") "}") == 0);
+  CHECK(sidesParse("{\"pageId\":\"p1\",\"event\":\"left\",\"action\":\"toggle\",\"target\":{\"rtype\":\"grouped_light\",\"rid\":\"g\"}}") == 0);
+  CHECK(sidesParse("{\"pageId\":\"p1\",\"event\":\"left\",\"action\":\"toggle\",\"targets\":" BOTH "}") == 0);
+  // Not a page with sides: one side alone, the same light twice, or a side next to short.
+  CHECK(sidesParse(SIDE("p1", "left", "light-a")) == 1);
+  CHECK(!recipesSides("p1", nullptr, nullptr));
+  CHECK(sidesParse(SIDE("p1", "left", "light-a") "," SIDE("p1", "right", "light-a")) == 2);
+  CHECK(!recipesSides("p1", nullptr, nullptr));
+  CHECK(sidesParse(kSides + "," SIDE("p1", "short", "light-c")) == 3);
+  CHECK(!recipesSides("p1", nullptr, nullptr));
+}
+
+// The pair of firmware below 0.17.0: an older console, or the time between an update and its first poll.
+static void testOldPair() {
+  CHECK(sidesParse(SIDE("p1", "short", "light-a") "," SIDE("p1", "double_click", "light-b")) == 2);
+  gRecipeRev = 12;
+  const String before = recipesToJson();
+  CHECK(recipesSaveConfig());
+  gRecipeCount = 0;
+  recipesLoad();
+  CHECK_STR(recipesToJson().c_str(), before.c_str());
+  CHECK(!recipesSides("p1", nullptr, nullptr));
+  const HueRecipe *tap = nullptr;
+  const HueRecipe *dbl = nullptr;
+  CHECK(recipesTwoChildLights("p1", &tap, &dbl));
+  CHECK_STR(tap->rid, "light-a");
+  CHECK_STR(dbl->rid, "light-b");
+  CHECK(recipesDouble("p1") == dbl);  // the second light's own tap
+  CHECK(!recipesActiveDrawsFill());
+  // short with a double tap on two lights is neither shape: the page draws and taps as one target.
+  CHECK(sidesParse(SIDE("p1", "short", "light-c") "," DOUBLE("p1", "off", BOTH)) == 2);
+  CHECK(!recipesTwoChildLights("p1", nullptr, nullptr));
+  CHECK(recipesDouble("p1") == nullptr);
+}
+
+// Fills gRecipes for the pages testNvsLongestNames left in gPages: bit i of `sided` makes page i one
+// with sides and scenes on the double tap, else it has scenes on the tap and the double tap.
+static void fillLargest(unsigned sided) {
+  static const char *kRid = "0123abcd-4567-89ef-0123-456789abcdef";
+  gRecipeCount = 0;
+  for (uint8_t i = 0; i < kMaxPages; i++) {
+    static const char *kSided[] = {"left", "right", "double_click"};
+    static const char *kPlain[] = {"short", "double_click"};
+    const bool s = (sided >> i) & 1;
+    for (uint8_t e = 0; e < (s ? 3 : 2); e++) {
+      HueRecipe &r = gRecipes[gRecipeCount++];
+      memset(&r, 0, sizeof(r));
+      recipeCopyField(r.pageId, sizeof(r.pageId), gPages[i].id);
+      recipeCopyField(r.event, sizeof(r.event), s ? kSided[e] : kPlain[e]);
+      if (s && e < 2) {
+        recipeCopyField(r.action, sizeof(r.action), "toggle");
+        recipeCopyField(r.rtype, sizeof(r.rtype), "light");
+        recipeCopyField(r.rid, sizeof(r.rid), gPages[i].dimLights[e]);
+        continue;
+      }
+      recipeCopyField(r.action, sizeof(r.action), "recall_scene");
+      recipeCopyField(r.rtype, sizeof(r.rtype), "scene");
+      recipeCopyField(r.rid, sizeof(r.rid), kRid);
+      r.sceneCount = kMaxScenes;
+      for (uint8_t n = 0; n < kMaxScenes; n++) {
+        recipeCopyField(r.scenes[n].rid, sizeof(r.scenes[0].rid), kRid);
+        circleFoldClip(r.scenes[n].name, sizeof(r.scenes[0].name), "üüüüüüüüüüüüüüüüüüüüüüüü", kSceneNameMax);
+      }
+    }
+  }
+}
+
+static size_t recipeBytes() {
+  size_t n = 0;
+  for (const auto &kv : Preferences::store()["recipes"]) {
+    CHECK(kv.second.size() < 4000);  // the NVS limit of one string
+    n += kv.second.size();
+  }
+  return n;
+}
+
+// Six full pages with sides, and every mix with pages of one target, fit the recipe keys.
+static void testNvsEighteen() {
+  testNvsLongestNames();  // six pages with the longest names
+  for (unsigned sided = 0; sided < 64; sided++) {
+    fillLargest(sided);
+    const uint8_t count = gRecipeCount;
+    const String before = recipesToJson();
+    CHECK(recipesSave());
+    recipeBytes();
+    gRecipeCount = 0;
+    recipesLoad();
+    CHECK(gRecipeCount == count);
+    CHECK_STR(recipesToJson().c_str(), before.c_str());
+  }
+  CHECK(gRecipeCount == 18);
+  CHECK(kMaxRecipes >= 18);
+  for (uint8_t i = 0; i < kMaxPages; i++) {
+    CHECK(recipesSides(gPages[i].id, nullptr, nullptr));
+    CHECK(recipesDouble(gPages[i].id) && recipesDouble(gPages[i].id)->sceneCount == kMaxScenes);
+  }
+  printf("  NVS, six pages with sides and 8 scenes, longest names: recipes %u bytes, pages %u bytes\n",
+         static_cast<unsigned>(recipeBytes()), static_cast<unsigned>(pagesToJson().length()));
+}
+
+// NVS without room for the old and the new config at once: the old one goes first.
+static void testNvsNoRoomForBoth() {
+  testNvsLongestNames();
+  fillLargest(63);
+  gRecipeRev = 20;
+  CHECK(recipesSaveConfig());
+  size_t used = 0;
+  for (const auto &ns : Preferences::store()) {
+    for (const auto &kv : ns.second) {
+      used += kv.second.size();
+    }
+  }
+  Preferences::roomFor(used + 200);
+  recipeCopyField(gRecipes[0].rid, sizeof(gRecipes[0].rid), "changed");
+  const String want = recipesToJson();
+  gRecipeRev = 21;
+  CHECK(!recipesSaveData());  // the plain write cannot
+  CHECK(recipesSaveConfig());
+  gRecipeCount = 0;
+  gPageCount = 0;
+  recipesLoad();
+  pagesLoad();
+  CHECK(gRecipeRev == 21);
+  CHECK(gPageCount == kMaxPages);
+  CHECK_STR(recipesToJson().c_str(), want.c_str());
+
+  // Cut anywhere in it: never the new rev, and a config that is not whole has no rev at all once
+  // the old one is gone.
+  for (long cut = 0; cut < 40; cut++) {
+    Preferences::roomFor(0);
+    Preferences::powerCutAfter(-1);
+    gRecipeRev = 21;
+    CHECK(recipesSaveConfig());
+    Preferences::roomFor(used + 200);
+    gRecipeRev = 22;
+    Preferences::powerCutAfter(cut);
+    const bool ok = recipesSaveConfig();
+    Preferences::powerCutAfter(-1);
+    gRecipeCount = 0;
+    recipesLoad();
+    CHECK(ok == (gRecipeRev == 22));
+    if (!ok && gRecipeRev != 0) {
+      CHECK(gRecipeRev == 21);
+      CHECK(Preferences::store()["recipes"].count("json") == 1);
+      CHECK(Preferences::store()["pages"].count("json") == 1);
+    }
+    gRecipeCount = 0;
+    fillLargest(63);
+    recipeCopyField(gRecipes[0].rid, sizeof(gRecipes[0].rid), "changed");
+  }
+  Preferences::roomFor(0);
+}
+
 int main() {
   testGetString();
   testObjectString();
@@ -887,6 +1132,11 @@ int main() {
   testFaceDrawn();
   testPagesSchema();
   testWaveBackCol();
+  testSidesParse();
+  testSidesMalformed();
+  testOldPair();
+  testNvsEighteen();
+  testNvsNoRoomForBoth();
   if (gFailures) {
     fprintf(stderr, "%d of %d checks failed\n", gFailures, gChecks);
     return 1;
