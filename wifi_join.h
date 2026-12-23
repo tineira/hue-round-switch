@@ -33,10 +33,15 @@
 //   every 30 minutes; restart the chip once per outage after 60 minutes, not while an updated
 //   image waits for its confirmation.
 // - Access points (TIN-1537 items 2 and 3, one table per credential id, up to 3 BSSIDs each):
-//   - Rotation: a join to an access point the scan saw that fails counts against that BSSID; the
-//     next round picks the SSID's access point with the fewest such failures (strongest among
-//     them), so a refusing, rogue or wrong-password access point is passed over whatever the
-//     reason. Every round still tries every credential once.
+//   - Rotation: a join to an access point the scan saw that fails (a refusal) ranks that BSSID
+//     last: the next round picks the SSID's strongest access point without one, or else the one
+//     whose refusal is oldest, so a refusing, rogue or wrong-password access point is passed over
+//     whatever the reason. Every round still tries every credential once.
+//   - Only for kWifiApRefusedMs after its latest refusal (0.19.1): an access point that was just
+//     starting competes on signal again at the next outage, and one that always refuses costs one
+//     try per window. The rank ends only on a home network: rounds, and tries from the backup, can
+//     be so far apart that the same access point would be tried every time.
+//   - The count of failed joins stays with the record: it sets the power of a join (wifi_tx.h).
 //   - Roam window: a failed move (P_MOVE) keeps that BSSID out of roam targets for 15 min, then
 //     30, 60 and 120 (capped), counted apart from rotation failures. A failed move goes back to
 //     the exact access point it left, without a scan.
@@ -84,6 +89,7 @@ static const uint8_t kWifiMaxSeen = 24;             // scan results kept
 static const uint8_t kWifiApFailMax = 3;            // access points remembered per credential
 static const uint32_t kWifiRoamBackoffMinMs = 15UL * 60UL * 1000UL;  // a failed move: first window
 static const uint32_t kWifiRoamBackoffMaxMs = 120UL * 60UL * 1000UL;
+static const uint32_t kWifiApRefusedMs = 5UL * 60UL * 1000UL;  // a refusal ranks it last this long
 static const uint32_t kWifiApFailForgetMs = 24UL * 60UL * 60UL * 1000UL;  // no new failure this long
 
 // ---------------------------------------------------------------- types
@@ -269,6 +275,7 @@ class WifiJoin {
 
     if ((phase_ == P_ON || phase_ == P_ON_SCAN) && !in.connected) {
       const bool wasScanning = phase_ == P_ON_SCAN;
+      apPrune(now);  // the last tick may be long ago (light sleep)
       leaveNetwork(now);
       phase_ = P_START;
       if (wasScanning) {
@@ -555,7 +562,9 @@ class WifiJoin {
     bool used;
     uint8_t bssid[6];
     uint32_t at;        // last failure of either kind: eviction (oldest) and the 24 h prune
-    uint8_t joinFails;  // failed joins in rounds or leaving the backup
+    uint8_t joinFails;  // failed joins in rounds or leaving the backup: the join's power, not its rank
+    bool refused;       // ranked last (seenPick) until kWifiApRefusedMs after refusedAt
+    uint32_t refusedAt;  // last failed join
     uint8_t roamFails;  // failed moves
     uint32_t roamAt;    // last failed move: the window runs from here
   };
@@ -738,20 +747,33 @@ class WifiJoin {
     return !hasHome() || homeDownForce_ || now - homeDownSince_ >= kWifiBackupAfterMs;
   }
 
-  // The access point to try for a credential: among the scan's entries for its SSID, the fewest
-  // failed joins, the strongest among those (rotation across rounds, TIN-1537 item 2).
+  // Whether access point a goes before b for a join: not refused lately before refused, the oldest
+  // refusal first among those, then the signal.
+  static bool pickBefore(const ApFail *a, int8_t aRssi, const ApFail *b, int8_t bRssi) {
+    const bool ar = a && a->refused;
+    const bool br = b && b->refused;
+    if (ar != br) {
+      return br;
+    }
+    if (ar && a->refusedAt != b->refusedAt) {
+      return static_cast<int32_t>(a->refusedAt - b->refusedAt) < 0;
+    }
+    return aRssi > bRssi;
+  }
+
+  // The access point to try for a credential among the scan's entries for its SSID (rotation across
+  // rounds, TIN-1537 item 2).
   bool seenPick(uint8_t cred, JoinSeen *out) const {
     int best = -1;
-    uint8_t bestFails = 0;
+    const ApFail *bestFail = nullptr;
     for (uint8_t i = 0; i < nSeen_; i++) {
       if (strcmp(seen_[i].ssid, creds_[cred].ssid) != 0) {
         continue;
       }
       const ApFail *e = apFind(creds_[cred].id, seen_[i].bssid);
-      const uint8_t f = e ? e->joinFails : 0;
-      if (best < 0 || f < bestFails || (f == bestFails && seen_[i].rssi > seen_[best].rssi)) {
+      if (best < 0 || pickBefore(e, seen_[i].rssi, bestFail, seen_[best].rssi)) {
         best = i;
-        bestFails = f;
+        bestFail = e;
       }
     }
     if (best < 0) {
@@ -1008,6 +1030,8 @@ class WifiJoin {
     ApFail *e = apGet(target_, targetBssid_);
     if (e) {
       e->at = now;
+      e->refused = true;
+      e->refusedAt = now;
       // At the limit, back to 252 (a multiple of 2 and 3): the join power keeps going round (wifi_tx.h).
       e->joinFails = e->joinFails < 255 ? e->joinFails + 1 : 252;
     }
@@ -1058,7 +1082,8 @@ class WifiJoin {
   }
 
   // A day without a new failure: forgotten (resets the escalation; keeps unsigned differences
-  // far from their wrap).
+  // far from their wrap). On a home network, a refusal older than kWifiApRefusedMs stops ranking
+  // its access point last.
   void apPrune(uint32_t now) {
     for (uint8_t i = 0; i < kWifiMaxCreds; i++) {
       if (!apFail_[i].id[0]) {
@@ -1069,6 +1094,9 @@ class WifiJoin {
         ApFail &e = apFail_[i].e[k];
         if (e.used && now - e.at > kWifiApFailForgetMs) {
           memset(&e, 0, sizeof(e));
+        }
+        if (e.refused && onRole_ != WIFI_BACKUP && now - e.refusedAt >= kWifiApRefusedMs) {
+          e.refused = false;
         }
         any = any || e.used;
       }

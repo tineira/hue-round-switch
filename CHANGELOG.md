@@ -4,6 +4,10 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.19.1 — 2026-12-23
+
+- When a Wi-Fi access point refuses the switch, for example while it starts again after a power cut, the switch tries the other access points of that network first. This could last up to a day even while the switch was on your home Wi-Fi. Now it ends there about five minutes after the last refusal: if the switch then has to connect again, the signal decides.
+
 ### 0.19.0 — 2026-12-23
 
 - The switch now reports which Wi-Fi access point it is on, how long it was on each one and with what signal, and how long it was without Wi-Fi. In the console you can see whether it stays on a poor access point. It sends only the last part of an access point's address, never the full address.
