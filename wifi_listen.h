@@ -30,6 +30,7 @@
 #include <mbedtls/platform_util.h>
 #include <mutex>
 #include "log.h"
+#include "wifi_tx.h"
 
 #ifndef WIFI_LISTEN_INTERVAL
 #define WIFI_LISTEN_INTERVAL 10
@@ -44,6 +45,23 @@
 inline int gWifiListenUp = -1;
 // The last join set the longer beacon timeout (wifiStaBegin); MAX_MODEM needs it. Loop task.
 inline bool gWifiListenTimeoutSet = false;
+// The transmit power cap in the driver, units of 0.25 dBm (TIN-1972, wifi_tx.h); -1 when unknown
+// (a set failed), so the next tick sets it again. Loop task.
+inline int8_t gWifiTxApplied = -1;
+// The tick since the last join applied the level (wifi_net.h); a join clears it. Loop task.
+inline bool gWifiTxTicked = false;
+
+// Sets the driver's transmit power cap. Loop task.
+inline void wifiTxSetDriver(int8_t qdbm) {
+  const esp_err_t err = esp_wifi_set_max_tx_power(qdbm);
+  if (err == ESP_OK) {
+    gWifiTxApplied = qdbm;
+  } else {
+    gWifiTxApplied = -1;
+    LOG("wifi: tx cap %d not set (%s)\n", qdbm, esp_err_to_name(err));
+  }
+}
+
 // Joins since the last Wi-Fi up edge (wifiStaBegin; loop task): the join cycle's, and Improv's.
 inline uint32_t gWifiListenJoins = 0;
 inline uint32_t gWifiListenImprov = 0;
@@ -150,6 +168,8 @@ inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0
   if (err != ESP_OK) {
     LOG("wifi: beacon timeout not set (%s)\n", esp_err_to_name(err));
   }
+  wifiTxSetDriver(kWifiTxQdbm[kWifiTxFull]);  // joins at full power; the cap follows once up (wifi_tx.h)
+  gWifiTxTicked = false;
   err = esp_wifi_connect();
   if (err != ESP_OK) {
     LOG("wifi: connect failed (%s)\n", esp_err_to_name(err));  // the join cycle times out and tries again
@@ -157,5 +177,7 @@ inline void wifiStaBegin(const char *ssid, const char *pass, int32_t channel = 0
 #else
   (void)improv;
   WiFi.begin(ssid, pass, channel, bssid);
+  wifiTxSetDriver(kWifiTxQdbm[kWifiTxFull]);  // joins at full power; the cap follows once up (wifi_tx.h)
+  gWifiTxTicked = false;
 #endif
 }

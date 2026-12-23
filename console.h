@@ -7,6 +7,7 @@
 #include "tls_yield.h"
 #include <Preferences.h>
 #include <string.h>
+#include <esp_timer.h>
 #include "config.h"
 #include "pm_lock.h"
 #include "channels.h"
@@ -265,6 +266,8 @@ inline int consoleHttp(const char *method, const String &path, const char *body,
       *response = "";
     }
   }
+  // No answer from the console: more transmit power, once per outage (wifi_tx.h).
+  wifiTxNoteRequest(gWifiTxConsoleFailing, gWifiTxHueFailing, code, WiFi.status() == WL_CONNECTED, millis());
   consoleNoteHttp(code);
   return code;
 }
@@ -369,6 +372,22 @@ inline void consoleFetchConfigHttp() {
   }
   otaAppendQuery(path);
   wifiNetAppendQuery(path);
+  {
+    // Signal, drops since start, the last drop's reason and up time (console docs/device-api.md,
+    // "Wi-Fi report"). The console ignores them before it knows them, so they go on every poll.
+    char report[96];
+    const bool joined = WiFi.status() == WL_CONNECTED;
+    const uint32_t drops = gWifiReportDrops;  // before the reason (wifi_report.h)
+    const int32_t reason = gWifiReportReason;
+    if (wifiReportQuery(report, sizeof(report), joined, joined ? WiFi.RSSI() : 0, drops, reason,
+                        static_cast<uint64_t>(esp_timer_get_time()) / 60000000ULL)) {
+      path += report;
+    }
+    // The transmit power in use and the battery's limit (wifi_tx.h; contract #123).
+    if (wifiTxQuery(report, sizeof(report), joined, gWifiTxApplied, gWifiTxLimitPub)) {
+      path += report;
+    }
+  }
   String body;
   uint32_t pollSec = 0;
   bool truncated = false;

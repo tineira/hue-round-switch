@@ -38,6 +38,7 @@
 #include "ui.h"
 #include "wifi_join.h"
 #include "wifi_listen.h"
+#include "wifi_report.h"
 #include "wifi_list.h"
 #include "wifi_seal.h"
 
@@ -369,11 +370,64 @@ inline void wifiDriverEraseWhenSafe() {
   }
 }
 
-inline void wifiNetOnEvent(arduino_event_id_t e) {
+inline void wifiNetOnEvent(arduino_event_id_t e, arduino_event_info_t info) {
   if (e == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
     gStaGotIp++;
+    wifiReportOnGotIp();
   } else if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     gStaDisc++;
+    if (wifiReportOnDisconnected(info.wifi_sta_disconnected.reason)) {
+      wifiTxNoteDrop(info.wifi_sta_disconnected.reason);  // the transmit power reacts after the rejoin (wifi_tx.h)
+    }
+  }
+}
+
+// The transmit power cap follows the signal (TIN-1972, wifi_tx.h). Loop task.
+inline WifiTx gWifiTx;
+inline uint32_t gWifiTxTickAt = 0;
+
+// The Wi-Fi up edge: the next tick applies the level at once (the join ran at full power), and a
+// new association starts with no host failing.
+inline void wifiTxOnUp() {
+  gWifiTxTicked = false;
+  gWifiTxHueFailing.store(false);
+  gWifiTxConsoleFailing.store(false);
+}
+inline bool gWifiTxTickOnBattery = false;
+
+// On a network, every kWifiTxTickMs, and at once after a failure or a drop. Not while a join runs
+// (the core can still say connected during a rejoin) or USB setup has the radio (`busy`).
+inline void wifiTxTick(uint32_t now, bool busy) {
+  if (busy || gWifiJoin.joining()) {
+    return;
+  }
+  const bool onBattery = gWifiTxOnBattery.load();
+  const bool dropped = gWifiTxDropNoted.exchange(false);
+  const bool failed = gWifiTxFailNoted.exchange(false);
+  if (dropped) {
+    // A failed request noted with it is the same outage: the drop alone counts.
+    const uint8_t reason = gWifiTxDropReason.load();
+    if (wifiTxOnDrop(gWifiTx, now, gWifiTxDropOnBattery.load(), reason)) {
+      LOG("wifi: drops on battery above the signal's level (reason %u): at most %d.%02d dBm\n", reason,
+          kWifiTxQdbm[gWifiTx.ceiling] / 4, (kWifiTxQdbm[gWifiTx.ceiling] % 4) * 25);
+    }
+  } else if (failed) {
+    wifiTxOnFailure(gWifiTx, now, onBattery);
+  }
+  const bool powerChanged = onBattery != gWifiTxTickOnBattery;  // an unplug applies the ceiling at once
+  gWifiTxTickOnBattery = onBattery;
+  if (!dropped && !failed && !powerChanged && gWifiTxTicked && now - gWifiTxTickAt < kWifiTxTickMs) {
+    return;
+  }
+  gWifiTxTicked = true;
+  gWifiTxTickAt = now;
+  const int rssi = WiFi.RSSI();
+  const int8_t q = kWifiTxQdbm[wifiTxStep(gWifiTx, now, rssi, onBattery, wifiTxBothFailing())];
+  gWifiTxLimitPub = gWifiTx.ceiling < kWifiTxFull ? kWifiTxQdbm[gWifiTx.ceiling] : -1;
+  if (q != gWifiTxApplied) {
+    wifiTxSetDriver(q);
+    LOG("wifi: tx cap %d.%02d dBm (signal %d dBm, floor %u, ceiling %u)\n", q / 4, (q % 4) * 25, rssi,
+        gWifiTx.floor, gWifiTx.ceiling);
   }
 }
 

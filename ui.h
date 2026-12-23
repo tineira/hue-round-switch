@@ -112,10 +112,12 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 // - Default (TIN-1774, TIN-1797): "87% w0 s93 u121": level before hysteresis, Wi-Fi drops since
 //   boot, % of the time since the switch went on battery spent in light sleep (power.h), and
 //   minutes since boot (a restart shows as a u lower than the time on the wall).
-//   TIN-1798: a second row above it, "b540 f71 t234 l10": the last battery run's minutes (from the
-//   unplug, power.h), its Wi-Fi and timer light-sleep wakes per minute, and the listen interval of
-//   the current association (wifi_listen.h; 0: the driver's default). A part not known yet is left out. Kept once
-//   back on USB. Fill only (the Classic button disc is too narrow there).
+//   TIN-1972: then "p8", the transmit power cap in whole dBm (wifi_tx.h: 8, 14 or 20; 0 unknown).
+//   TIN-1798: a second row above it, "b540 f71 t234 l10 q-52": the last battery run's minutes (from
+//   the unplug, power.h), its Wi-Fi and timer light-sleep wakes per minute, the listen interval of
+//   the current association (wifi_listen.h; 0: the driver's default) and, while on a network, the
+//   received signal in dBm (TIN-1972). A part not known yet is left out. Kept once back on USB.
+//   Fill only (the Classic button disc is too narrow there).
 // - BATT_DBG_MV=1 (TIN-1771 calibration): "1995mV 4.02V 80% w0" (smoothed pin mV, the cell voltage
 //   from kBattPinPerCell, the level before hysteresis, Wi-Fi drops); "no batt" below kBattNoneMv.
 static const int16_t kBattDbgY = 50;
@@ -125,7 +127,8 @@ static const int16_t kBattDbgY2 = 36;
 #endif
 #if !BATT_DBG_MV
 inline void uiBattDbgText(char *buf, size_t n) {
-  snprintf(buf, n, "%d%% w%d s%d u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL);
+  snprintf(buf, n, "%d%% w%d s%d u%lu p%d", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL,
+           gWifiTxApplied / 4);
 }
 inline void uiBattDbgText2(char *buf, size_t n) {
   if (!n) {
@@ -140,6 +143,10 @@ inline void uiBattDbgText2(char *buf, size_t n) {
       continue;
     }
     len += snprintf(buf + len, n - len, "%s%c%d", len ? " " : "", tags[i], parts[i]);
+  }
+  // TIN-1972: the signal of the current association, dBm.
+  if (WiFi.status() == WL_CONNECTED && len >= 0 && (size_t)len < n) {
+    snprintf(buf + len, n - len, "%sq%d", len ? " " : "", (int)WiFi.RSSI());
   }
 }
 // Both rows, hashed (FNV-1a): they repaint whenever any part changes.
