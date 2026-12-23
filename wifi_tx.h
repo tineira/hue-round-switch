@@ -120,6 +120,10 @@ inline std::atomic<bool> gWifiTxUpSet{false};
 
 inline void wifiTxNoteFailure() { gWifiTxFailNoted.store(true); }
 
+// A request to the Bridge got no answer: with a poor signal, and a touch in the last minute, the
+// join cycle scans at once (wifi_join.h, 0.18.2). Set by the Hue task (hue.h), taken by wifiNetTick.
+inline std::atomic<bool> gWifiCmdFailed{false};
+
 inline bool wifiTxBothFailing() { return gWifiTxHueFailing.load() && gWifiTxConsoleFailing.load(); }
 
 // A request to one host ended at `now` (ms): `code` < 0 is no answer. Only the first failure after

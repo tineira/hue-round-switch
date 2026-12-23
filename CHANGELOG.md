@@ -4,6 +4,10 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.18.2 — 2026-12-23
+
+- If a tap fails while the Round's Wi-Fi signal is weak, for example after you carried it to another room, it looks for a closer access point right away and moves there, instead of waiting until you stop touching it.
+
 ### 0.18.1 — 2026-12-23
 
 - When the Round moves to another Wi-Fi access point, it sets its transmit power from the new signal right away instead of keeping the power it needed on the old one. A request cut off by the move no longer makes it transmit more strongly afterwards.

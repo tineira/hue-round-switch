@@ -956,8 +956,10 @@ inline void wifiNetDoScan(const JoinAction &a) {
 }
 
 // Each loop pass. usbBusy: Improv has the radio. busy: an update or a console or Hue call in
-// flight (no scan or move while connected then).
-inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy) {
+// flight (no scan or move while connected then, except an urgent one). updating: an update over
+// Wi-Fi or its confirmation (not even an urgent one).
+inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy, bool updating) {
+  const bool urgent = gWifiCmdFailed.exchange(false);  // taken every pass: never an old one later
   if (usbBusy) {
     gWifiJoin.pause();
     gWifiScanOurs = false;
@@ -1036,6 +1038,8 @@ inline void wifiNetTick(unsigned long now, bool usbBusy, bool busy) {
   in.lastInputMs = static_cast<uint32_t>(gWifiLastInputMs);
   in.inputEdge = edge;
   in.busy = busy;
+  in.urgent = urgent;
+  in.updating = updating || gWifiOtaWaiting;
   in.otaPending = gWifiOtaWaiting;
 
   const JoinAction a = gWifiJoin.tick(in);
