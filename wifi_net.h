@@ -388,6 +388,10 @@ inline void wifiNetOnEvent(arduino_event_id_t e, arduino_event_info_t info) {
 
 // The transmit power cap follows the signal (TIN-1972, wifi_tx.h). Loop task.
 inline WifiTx gWifiTx;
+// The first tick after a join: the access point's own floor and the new signal (wifi_tx.h).
+inline bool gWifiTxFreshPending = false;
+// The level the join in flight got through at when failed joins came before it (0 otherwise).
+inline uint8_t gWifiTxJoinFloor = 0;
 inline uint32_t gWifiTxTickAt = 0;
 
 // The Wi-Fi up edge: the next tick applies the level at once (the join ran at its own), and a
@@ -396,7 +400,12 @@ inline void wifiTxOnUp() {
   gWifiTxTicked = false;
   gWifiTxHueFailing.store(false);
   gWifiTxConsoleFailing.store(false);
+  gWifiTxUpAtMs.store(millis());
+  gWifiTxUpSet.store(true);
+  gWifiTxFreshPending = true;
+  gWifiTxFailNoted.store(false);  // a request that ended before this edge belongs to the old link
 }
+
 inline bool gWifiTxTickOnBattery = false;
 
 // On a network, every kWifiTxTickMs, and at once after a failure or a drop. Not while a join runs
@@ -426,8 +435,18 @@ inline void wifiTxTick(uint32_t now, bool busy) {
   gWifiTxTicked = true;
   gWifiTxTickAt = now;
   const int rssi = WiFi.RSSI();
+  if (gWifiTxFreshPending) {
+    // After the drop above was judged with the old connection's state.
+    gWifiTxFreshPending = false;
+    if (wifiTxOnAssociated(gWifiTx, now, rssi, WiFi.BSSID(), gWifiTxJoinFloor)) {
+      LOG("wifi: tx on a new access point: signal %d dBm, floor %u\n", rssi, gWifiTx.floor);
+    }
+    gWifiTxJoinFloor = 0;
+  }
   const int8_t q = kWifiTxQdbm[wifiTxStep(gWifiTx, now, rssi, onBattery, wifiTxBothFailing())];
   gWifiTxLimitPub = gWifiTx.ceiling < kWifiTxFull ? kWifiTxQdbm[gWifiTx.ceiling] : -1;
+  gWifiTxDbgFloor = gWifiTx.floor;
+  gWifiTxDbgCeiling = gWifiTx.ceiling;
   if (q != gWifiTxApplied) {
     wifiTxSetDriver(q);
     LOG("wifi: tx cap %d.%02d dBm (signal %d dBm, floor %u, ceiling %u)\n", q / 4, (q % 4) * 25, rssi,
@@ -561,6 +580,7 @@ inline WifiNetUsb wifiNetUsbWrite(uint8_t role, const char *ssid, const char *pa
 
 // Improv 0x01 started a join: keep the network until it is known to work.
 inline void wifiNetImprovBegin(const char *ssid, const char *pass) {
+  gWifiTxJoinFloor = 0;  // a join cycle's raised level is not this network's (wifi_tx.h)
   wifiCopyStr(gImprovPendSsid, sizeof(gImprovPendSsid), ssid);
   wifiCopyStr(gImprovPendPass, sizeof(gImprovPendPass), pass);
 }
@@ -915,6 +935,7 @@ inline void wifiNetDoJoin(const JoinAction &a) {
   // The power the access point's scanned signal asks for, one level more per failed join to it
   // (wifi_tx.h): a Round can be refused at full power (TIN-1972).
   const uint8_t txLevel = wifiTxJoinLevel(a.hasBssid ? a.rssi : 0, a.apFails);
+  gWifiTxJoinFloor = a.apFails > 0 ? txLevel : 0;  // the connection starts at the level that got through
   LOG("wifi: join tx cap %d.%02d dBm\n", kWifiTxQdbm[txLevel] / 4, (kWifiTxQdbm[txLevel] % 4) * 25);
   wifiStaBegin(c.ssid, c.pass, a.hasBssid ? a.channel : 0, a.hasBssid ? a.bssid : nullptr, false,
                kWifiTxQdbm[txLevel]);  // wifi_listen.h

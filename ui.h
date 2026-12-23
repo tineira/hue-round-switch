@@ -17,6 +17,7 @@
 #include "text_style.h"
 #include "touch.h"
 #include "wifi_listen.h"
+#include "wifi_report.h"
 
 // English copy. Ready does not teach gestures.
 
@@ -122,13 +123,21 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 //   from kBattPinPerCell, the level before hysteresis, Wi-Fi drops); "no batt" below kBattNoneMv.
 static const int16_t kBattDbgY = 50;
 static const int16_t kBattDbgY2 = 36;
+// 0.18.1: row 1 has "F1 C2" after p (u moves to the end, where a long run's ellipsis cuts it last), the
+// transmit power floor and battery ceiling levels (wifi_tx.h:
+// 0 is 8.5 dBm, 1 is 14, 2 is 20). A third row above the second, "d0 m2 r8" (Fill only): the Wi-Fi
+// report's drops (unwanted disconnects, what the console shows), the links that ended with reason 8
+// (the switch's own leaves: moves between access points, list changes; also an access point that
+// sends 8 itself), and the last disconnect reason of any kind (ESP-IDF; failed joins too). w (row 1)
+// counts every down edge, own leaves included.
+static const int16_t kBattDbgY3 = 22;
 #ifndef BATT_DBG_MV
 #define BATT_DBG_MV 0
 #endif
 #if !BATT_DBG_MV
 inline void uiBattDbgText(char *buf, size_t n) {
-  snprintf(buf, n, "%d%% w%d s%d u%lu p%d", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct, millis() / 60000UL,
-           gWifiTxApplied / 4);
+  snprintf(buf, n, "%d%% w%d s%d p%d F%u C%u u%lu", gBattDbgPct, gPowerDbgWifiDrops, gPowerDbgSleepPct,
+           gWifiTxApplied / 4, gWifiTxDbgFloor, gWifiTxDbgCeiling, millis() / 60000UL);
 }
 inline void uiBattDbgText2(char *buf, size_t n) {
   if (!n) {
@@ -149,16 +158,21 @@ inline void uiBattDbgText2(char *buf, size_t n) {
     snprintf(buf + len, n - len, "%sq%d", len ? " " : "", (int)WiFi.RSSI());
   }
 }
-// Both rows, hashed (FNV-1a): they repaint whenever any part changes.
+inline void uiBattDbgText3(char *buf, size_t n) {
+  snprintf(buf, n, "d%lu m%lu r%ld", (unsigned long)gWifiReportDrops, (unsigned long)gWifiReportLeaves,
+           (long)gWifiReportLastReason);
+}
+// The rows, hashed (FNV-1a): they repaint whenever any part changes.
 inline int uiBattDbgKey() {
   if (gBattDbgMv < 0) {
     return -1;
   }
-  char rows[2][32];
+  char rows[3][32];
   uiBattDbgText(rows[0], sizeof(rows[0]));
   uiBattDbgText2(rows[1], sizeof(rows[1]));
+  uiBattDbgText3(rows[2], sizeof(rows[2]));
   uint32_t h = 2166136261u;
-  for (int r = 0; r < 2; r++) {
+  for (int r = 0; r < 3; r++) {
     for (const char *c = rows[r]; *c; c++) {
       h = (h ^ (uint8_t)*c) * 16777619u;
     }
@@ -180,6 +194,11 @@ inline void uiBattDbgText(char *buf, size_t n) {
   }
 }
 inline void uiBattDbgText2(char *buf, size_t n) {
+  if (n) {
+    buf[0] = 0;
+  }
+}
+inline void uiBattDbgText3(char *buf, size_t n) {
   if (n) {
     buf[0] = 0;
   }
@@ -1488,8 +1507,8 @@ static const UiFillElem kFillElemDots = {
 static const UiFillElem kFillElemToken = {kTokenMarkY - 5, kTokenMarkY + 5};
 static const UiFillElem kFillElemBatt = {kBattSignY - kBattChipH / 2 - 1, kBattSignY + kBattChipH / 2 + 1};
 #if SERIAL_DEBUG
-// Both rows: the second (kBattDbgY2) sits above the first.
-static const UiFillElem kFillElemBattDbg = {uiFillTextElem(kFontSceneClassic, kBattDbgY2).y0,
+// The rows: the third (kBattDbgY3) above the second (kBattDbgY2), above the first.
+static const UiFillElem kFillElemBattDbg = {uiFillTextElem(kFontSceneClassic, kBattDbgY3).y0,
                                             uiFillTextElem(kFontSceneClassic, kBattDbgY).y1};
 #endif
 
@@ -1565,6 +1584,8 @@ struct UiSeaSurf {
       displayTextCenter(buf, kBattDbgY, kFontSceneClassic, f.t->ink);
       uiBattDbgText2(buf, sizeof(buf));
       displayTextCenter(buf, kBattDbgY2, kFontSceneClassic, f.t->ink);
+      uiBattDbgText3(buf, sizeof(buf));
+      displayTextCenter(buf, kBattDbgY3, kFontSceneClassic, f.t->ink);
     }
 #endif
   }
@@ -1811,6 +1832,10 @@ inline void uiFillDraw() {
     uiBattDbgText2(buf, sizeof(buf));
     if (buf[0]) {
       uiFillText(buf, kBattDbgY2, kFontSceneClassic, t->mute, t->ink, w, 1);
+    }
+    uiBattDbgText3(buf, sizeof(buf));
+    if (buf[0]) {
+      uiFillText(buf, kBattDbgY3, kFontSceneClassic, t->mute, t->ink, w, 1);
     }
   }
 #endif

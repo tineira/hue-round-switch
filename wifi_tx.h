@@ -34,6 +34,12 @@
 //   failed join to it (wifiTxJoinLevel), full when the signal is unknown (a hidden network, Improv).
 //   Round 1 was refused by a -47 dBm access point at full power (reason 4) and joined it at once at
 //   8.5 dBm. The level applies once the switch has an IP and no join is running.
+// - Each access point has its own floor (0.18.1): what one needed says nothing about the next. On a
+//   join the level comes straight from the new signal (no hysteresis), and the floor is the one that
+//   access point learned before (kWifiTxApFloors kept), less one level per kWifiTxQuietMs since,
+//   or 0 for one it does not know; a join that only got through at a raised level (failed joins
+//   before it) starts there. A request that fails within kWifiTxSettleMs of joining started on the
+//   old connection (a move cuts it): it raises nothing.
 //
 // The rules are plain C++ (the host tests include this file). The loop owns WifiTx; other tasks
 // (Hue job, console, Wi-Fi events) only note a failure or a drop through the atomics below.
@@ -60,6 +66,16 @@ constexpr uint32_t kWifiTxStrikeGapMs = 60000;
 constexpr uint32_t kWifiTxStrikeDropGapMs = 180000;
 constexpr uint32_t kWifiTxRenoteMs = 60000;
 constexpr uint32_t kWifiTxTickMs = 10000;
+constexpr uint32_t kWifiTxSettleMs = 20000;  // longer than any request's timeout
+constexpr uint8_t kWifiTxApFloors = 4;       // access points whose floor is remembered
+
+struct WifiTxApFloor {
+  uint8_t bssid[6];
+  uint8_t floor;
+  uint32_t floorAt;
+  uint32_t usedAt;
+  bool set;
+};
 
 struct WifiTx {
   uint8_t sig = kWifiTxFull;      // the level the signal asks for
@@ -78,6 +94,9 @@ struct WifiTx {
   uint32_t lastStrikeAt = 0;
   bool learnPaused = false;       // strikes that were drops undid a ceiling: no learning until
   uint32_t learnPausedAt = 0;     // kWifiTxCeilingRetryMs after this
+  uint8_t bssid[6] = {0};         // the access point the floor belongs to
+  bool bssidSet = false;
+  WifiTxApFloor ap[kWifiTxApFloors] = {};  // other access points' floors
 };
 
 // --- Notes from other tasks ---
@@ -95,6 +114,9 @@ inline std::atomic<bool> gWifiTxOnBattery{false};
 inline std::atomic<bool> gWifiTxHueFailing{false};
 inline std::atomic<bool> gWifiTxConsoleFailing{false};
 inline std::atomic<uint32_t> gWifiTxRenoteAt{0};
+// When the switch last joined (ms), set by the loop at the Wi-Fi up edge.
+inline std::atomic<uint32_t> gWifiTxUpAtMs{0};
+inline std::atomic<bool> gWifiTxUpSet{false};
 
 inline void wifiTxNoteFailure() { gWifiTxFailNoted.store(true); }
 
@@ -111,6 +133,10 @@ inline void wifiTxNoteRequest(std::atomic<bool> &failing, const std::atomic<bool
   }
   if (!joined) {
     return;
+  }
+  if (gWifiTxUpSet.load() &&
+      static_cast<int32_t>(now - gWifiTxUpAtMs.load()) < static_cast<int32_t>(kWifiTxSettleMs)) {
+    return;  // it started on the old connection: a move or a rejoin cut it
   }
   if (!failing.exchange(true)) {
     gWifiTxRenoteAt.store(now);
@@ -254,6 +280,99 @@ inline bool wifiTxOnDrop(WifiTx &t, uint32_t now, bool onBattery, uint8_t reason
   }
   wifiTxOnFailure(t, now, onBattery, true);
   return false;
+}
+
+// The level the signal asks for with no history: a new access point.
+inline uint8_t wifiTxRawLevel(int rssi) { return rssi >= kWifiTxRssiLow ? 0 : rssi >= kWifiTxRssiMid ? 1 : 2; }
+
+inline bool wifiTxSameBssid(const uint8_t *a, const uint8_t *b) {
+  for (int i = 0; i < 6; i++) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A remembered floor, less one level per kWifiTxQuietMs since it last moved (the rest kept).
+inline void wifiTxDecayFloor(uint8_t &floor, uint32_t &floorAt, uint32_t now) {
+  while (floor > 0 && now - floorAt >= kWifiTxQuietMs) {
+    floor--;
+    floorAt += kWifiTxQuietMs;
+  }
+}
+
+// Just joined `bssid` with signal `rssi` (0: no reading); `joinLevel`: the level the join got
+// through at after failed joins to it (0 otherwise). A different access point: the old one's floor
+// is kept in the table, the new one's comes from it (or 0), never below `joinLevel`, and the level
+// comes from the signal alone. The same one keeps its floor. Returns whether the access point changed.
+inline bool wifiTxOnAssociated(WifiTx &t, uint32_t now, int rssi, const uint8_t *bssid, uint8_t joinLevel = 0) {
+  const bool changed = !t.bssidSet || (bssid && !wifiTxSameBssid(t.bssid, bssid));
+  if (!changed) {
+    if (joinLevel > t.floor) {
+      t.floor = joinLevel;
+      t.floorAt = now;
+    }
+    return false;
+  }
+  // The new access point's floor first: saving the old one may take its slot.
+  uint8_t newFloor = 0;
+  uint32_t newFloorAt = now;
+  if (bssid) {
+    for (int i = 0; i < kWifiTxApFloors; i++) {
+      if (t.ap[i].set && wifiTxSameBssid(t.ap[i].bssid, bssid)) {
+        newFloor = t.ap[i].floor;
+        newFloorAt = t.ap[i].floorAt;
+        wifiTxDecayFloor(newFloor, newFloorAt, now);
+        t.ap[i].usedAt = now;
+      }
+    }
+  }
+  if (t.bssidSet) {
+    // Keep the old access point's floor: in its slot, else a free one, else the least used.
+    int slot = -1;
+    for (int i = 0; i < kWifiTxApFloors && slot < 0; i++) {
+      if (t.ap[i].set && wifiTxSameBssid(t.ap[i].bssid, t.bssid)) {
+        slot = i;
+      }
+    }
+    for (int i = 0; i < kWifiTxApFloors && slot < 0; i++) {
+      if (!t.ap[i].set) {
+        slot = i;
+      }
+    }
+    if (slot < 0) {
+      slot = 0;
+      for (int i = 1; i < kWifiTxApFloors; i++) {
+        if (now - t.ap[i].usedAt > now - t.ap[slot].usedAt) {
+          slot = i;
+        }
+      }
+    }
+    for (int i = 0; i < 6; i++) {
+      t.ap[slot].bssid[i] = t.bssid[i];
+    }
+    t.ap[slot].floor = t.floor;
+    t.ap[slot].floorAt = t.floorAt;
+    t.ap[slot].usedAt = now;
+    t.ap[slot].set = true;
+  }
+  t.floor = newFloor;
+  t.floorAt = newFloorAt;
+  if (bssid) {
+    for (int i = 0; i < 6; i++) {
+      t.bssid[i] = bssid[i];
+    }
+    t.bssidSet = true;
+  }
+  if (joinLevel > t.floor) {
+    t.floor = joinLevel;
+    t.floorAt = now;
+  }
+  if (rssi < 0 && rssi >= -127) {
+    t.sig = wifiTxRawLevel(rssi);
+  }
+  return true;
 }
 
 // One step on a network with signal `rssi` at `now` (ms). `hold`: both hosts get no answer, so the

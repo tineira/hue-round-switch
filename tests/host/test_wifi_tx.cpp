@@ -38,6 +38,8 @@ static void wifiReportReset() {
   gWifiReportLinked = false;
   gWifiReportDrops = 0;
   gWifiReportReason = -1;
+  gWifiReportLeaves = 0;
+  gWifiReportLastReason = -1;
 }
 
 static void testReportDrops() {
@@ -412,6 +414,150 @@ static void testJoinLevel() {
   CHECK(wifiTxJoinLevel(0, 0) == 2);
 }
 
+// 0.18.1: a new access point starts from scratch; the same one keeps its floor.
+static void testFreshStart() {
+  const uint8_t a[6] = {1, 2, 3, 4, 5, 6};
+  const uint8_t b[6] = {1, 2, 3, 4, 5, 7};
+  WifiTx t;
+  CHECK(wifiTxOnAssociated(t, 0, -45, a));  // the first association
+  CHECK(wifiTxStep(t, 1000, -45, true) == 0);
+  // Two failures: p20.
+  wifiTxOnFailure(t, 2000, true);
+  wifiTxStep(t, 3000, -45, true);
+  wifiTxOnFailure(t, 4000, true);
+  CHECK(wifiTxStep(t, 5000, -45, true) == 2);
+  // A rejoin of the same access point keeps the floor.
+  CHECK(!wifiTxOnAssociated(t, 6000, -45, a));
+  CHECK(wifiTxStep(t, 7000, -45, true) == 2);
+  // A move to another one starts from its signal at once, no hysteresis, floor 0.
+  CHECK(wifiTxOnAssociated(t, 8000, -45, b));
+  CHECK(t.floor == 0);
+  CHECK(wifiTxStep(t, 9000, -45, true) == 0);
+  // From a weak one to a -58 dBm one: level 0 at once (the hysteresis would have said 1).
+  WifiTx w;
+  wifiTxOnAssociated(w, 0, -80, a);
+  CHECK(wifiTxStep(w, 1000, -80, true) == 2);
+  wifiTxOnAssociated(w, 2000, -58, b);
+  CHECK(wifiTxStep(w, 3000, -58, true) == 0);
+  // The battery ceiling stays: it belongs to the battery.
+  WifiTx c;
+  wifiTxOnAssociated(c, 0, -45, a);
+  c.ceiling = 0;
+  wifiTxOnAssociated(c, 1000, -80, b);
+  CHECK(c.ceiling == 0);
+  CHECK(wifiTxStep(c, 2000, -80, true) == 0);
+  // No reading: the signal level is kept, the floor still resets.
+  WifiTx n;
+  wifiTxOnAssociated(n, 0, -80, a);
+  wifiTxStep(n, 1000, -80, true);
+  n.floor = 2;
+  wifiTxOnAssociated(n, 2000, 0, b);
+  CHECK(n.floor == 0);
+  CHECK(n.sig == 2);
+}
+
+// 0.18.1: each access point keeps its floor. Two nodes that both need more than their signal says:
+// the lesson of each drop is not lost when the rejoin alternates.
+static void testFloorPerAp() {
+  const uint8_t a[6] = {1, 2, 3, 4, 5, 6};
+  const uint8_t b[6] = {1, 2, 3, 4, 5, 7};
+  WifiTx t;
+  wifiTxOnAssociated(t, 0, -50, a);
+  CHECK(wifiTxStep(t, 1000, -50, true) == 0);
+  CHECK(!wifiTxOnDrop(t, 2000, true, 34));  // at the signal's level: the signal, floor 1
+  CHECK(t.floor == 1);
+  CHECK(wifiTxOnAssociated(t, 3000, -52, b));  // the rejoin lands on B: B is new
+  CHECK(t.floor == 0);
+  CHECK(wifiTxStep(t, 4000, -52, true) == 0);
+  CHECK(!wifiTxOnDrop(t, 5000, true, 34));
+  CHECK(wifiTxOnAssociated(t, 6000, -50, a));  // back to A: its floor of 1
+  CHECK(t.floor == 1);
+  CHECK(wifiTxStep(t, 7000, -50, true) == 1);
+  CHECK(wifiTxOnAssociated(t, 8000, -52, b));  // and B remembers its own
+  CHECK(t.floor == 1);
+  // A remembered floor comes down one level per quiet period since it was learned.
+  CHECK(wifiTxOnAssociated(t, 6000 + kWifiTxQuietMs + 1000, -50, a));
+  CHECK(t.floor == 0);
+  // A join that only got through at 14 dBm starts there, on a new access point or the same one.
+  WifiTx j;
+  CHECK(wifiTxOnAssociated(j, 0, -47, a, 1));
+  CHECK(wifiTxStep(j, 1000, -47, true) == 1);
+  CHECK(!wifiTxOnAssociated(j, 2000, -47, a, 2));
+  CHECK(j.floor == 2);
+  // Five access points: the least used one is forgotten, the others kept.
+  WifiTx m;
+  uint8_t ids[5][6];
+  for (int i = 0; i < 5; i++) {
+    for (int k = 0; k < 6; k++) {
+      ids[i][k] = static_cast<uint8_t>(10 * i + k);
+    }
+  }
+  for (int i = 0; i < 5; i++) {
+    wifiTxOnAssociated(m, 1000 * (i + 1), -50, ids[i]);
+    m.floor = 2;
+    m.floorAt = 1000 * (i + 1);
+  }
+  wifiTxOnAssociated(m, 6000, -50, ids[1]);
+  CHECK(m.floor == 2);
+  wifiTxOnAssociated(m, 7000, -50, ids[0]);  // forgotten (least used): starts at 0
+  CHECK(m.floor == 0);
+  // A, B, C, D, E, then A: saving E must not evict the A being joined.
+  WifiTx e;
+  for (int i = 0; i < 5; i++) {
+    wifiTxOnAssociated(e, 1000 * (i + 1), -50, ids[i]);
+    e.floor = 2;
+    e.floorAt = 1000 * (i + 1);
+  }
+  wifiTxOnAssociated(e, 6000, -50, ids[1]);  // B, then back to E's neighbours below
+  wifiTxOnAssociated(e, 7000, -50, ids[2]);
+  CHECK(e.floor == 2);
+  wifiTxOnAssociated(e, 8000, -50, ids[3]);
+  CHECK(e.floor == 2);
+  wifiTxOnAssociated(e, 9000, -50, ids[4]);
+  CHECK(e.floor == 2);
+  wifiTxOnAssociated(e, 10000, -50, ids[1]);
+  CHECK(e.floor == 2);
+  // The exact case: A..E with the table full of A..D, then A, the least used one.
+  WifiTx f;
+  for (int i = 0; i < 5; i++) {
+    wifiTxOnAssociated(f, 1000 * (i + 1), -50, ids[i]);
+    f.floor = 2;
+    f.floorAt = 1000 * (i + 1);
+  }
+  wifiTxOnAssociated(f, 6000, -50, ids[0]);
+  CHECK(f.floor == 2);
+}
+
+// 0.18.1: a request that fails within kWifiTxSettleMs of joining started on the old connection.
+static void testSettleGuard() {
+  std::atomic<bool> failing{false};
+  std::atomic<bool> other{false};
+  gWifiTxFailNoted.store(false);
+  gWifiTxUpAtMs.store(100000);
+  gWifiTxUpSet.store(true);
+  wifiTxNoteRequest(failing, other, -11, true, 100000 + kWifiTxSettleMs - 1);
+  CHECK(!gWifiTxFailNoted.load());
+  CHECK(!failing.load());
+  wifiTxNoteRequest(failing, other, -11, true, 100000 + kWifiTxSettleMs);
+  CHECK(gWifiTxFailNoted.exchange(false));
+  gWifiTxUpSet.store(false);
+}
+
+static void testLeaves() {
+  wifiReportReset();
+  wifiReportOnGotIp();
+  CHECK(!wifiReportOnDisconnected(kWifiReasonAssocLeave));  // a move
+  CHECK(gWifiReportLeaves == 1);
+  CHECK(gWifiReportLastReason == 8);
+  CHECK(!wifiReportOnDisconnected(201));  // a failed join: no leave, no drop
+  CHECK(gWifiReportLeaves == 1);
+  CHECK(gWifiReportLastReason == 201);
+  wifiReportOnGotIp();
+  CHECK(wifiReportOnDisconnected(6));
+  CHECK(gWifiReportLeaves == 1);
+  CHECK(gWifiReportDrops == 1);
+}
+
 static void testReasons() {
   CHECK(wifiTxUplinkReason(6));
   CHECK(wifiTxUplinkReason(7));
@@ -517,6 +663,10 @@ int main() {
   testNoisyAccessPointRequestFirst();
   testHoldWhileBothFail();
   testReasons();
+  testFreshStart();
+  testFloorPerAp();
+  testSettleGuard();
+  testLeaves();
   testJoinLevel();
   testTxQuery();
   testNotes();
