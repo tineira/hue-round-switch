@@ -90,6 +90,8 @@ struct Sim {
   uint32_t lastInput = 0;
   bool edge = false;
   bool busy = false;
+  bool urgent = false;  // a command failed (taken at the next step)
+  bool updating = false;
   bool otaPending = false;
   std::vector<std::pair<uint32_t, std::string>> joins;
   std::vector<JoinAction> joinActs;
@@ -135,6 +137,9 @@ struct Sim {
     in.inputEdge = edge;
     edge = false;
     in.busy = busy;
+    in.urgent = urgent;
+    urgent = false;
+    in.updating = updating;
     in.otaPending = otaPending;
     const JoinAction a = j.tick(in);
     switch (a.kind) {
@@ -767,6 +772,146 @@ static void testPortableRoam() {
   }
 }
 
+// 0.18.2: a failed command while the signal is poor scans at once, even while the person keeps
+// touching and a request is in flight, and the move follows; with a good signal it does nothing.
+static void testUrgentRoam() {
+  {
+    Sim s = portableSim(-45);
+    s.runFor(2 * kMin);
+    // Carried to a far room: -76, a node at -48 is close. The person keeps tapping (every 5 s) and a
+    // request is always in flight: the normal rules would never scan.
+    s.rssi = -76;
+    s.visible = {js("Casa", -76, 1), js("Casa", -48, 2)};
+    s.busy = true;
+    for (int i = 0; i < 4 && !(s.connected && s.ap == 2); i++) {
+      s.lastInput = s.now;
+      s.edge = true;
+      s.urgent = true;  // that tap failed
+      s.runFor(5 * kSec);
+    }
+    s.runFor(10 * kSec);
+    CHECK(s.connected && s.ap == 2);
+  }
+  {
+    // One failed tap right after being carried: the move within about 10 s, judged on the current
+    // signal (the smoothed one still lags at about -55).
+    Sim s = portableSim(-45);
+    s.runFor(2 * kMin);
+    s.rssi = -76;
+    s.visible = {js("Casa", -76, 1), js("Casa", -48, 2)};
+    s.lastInput = s.now;
+    s.urgent = true;
+    s.runFor(10 * kSec);
+    CHECK(s.connected && s.ap == 2);
+  }
+  {
+    // No touch for a minute (nobody there): a failed background request scans nothing urgent.
+    Sim s = portableSim(-45);
+    s.runFor(2 * kMin);
+    s.rssi = -76;
+    s.visible = {js("Casa", -76, 1), js("Casa", -48, 2)};
+    s.lastInput = s.now - 2 * kMin;
+    s.busy = true;
+    s.urgent = true;
+    s.runFor(5 * kSec);
+    CHECK_EQ(s.connScans, 0);
+  }
+  {
+    // An update over Wi-Fi: no urgent scan, no move.
+    Sim s = portableSim(-45);
+    s.runFor(2 * kMin);
+    s.rssi = -76;
+    s.visible = {js("Casa", -76, 1), js("Casa", -48, 2)};
+    s.updating = true;
+    s.busy = true;
+    s.lastInput = s.now;
+    s.urgent = true;
+    s.runFor(30 * kSec);
+    CHECK_EQ(s.connScans, 0);
+    CHECK(s.ap == 1);
+  }
+  {
+    // An update starts while an urgent is pending, or while the urgent scan runs: no move.
+    Sim s = portableSim(-45);
+    s.runFor(2 * kMin);
+    s.rssi = -76;
+    s.visible = {js("Casa", -76, 1), js("Casa", -48, 2)};
+    s.busy = true;        // a request in flight: no ordinary scan in the meantime
+    s.runFor(25 * kSec);
+    s.lastInput = s.now;
+    s.urgent = true;
+    s.step();             // the urgent scan starts
+    s.updating = true;    // the download starts before the result
+    s.runFor(20 * kSec);
+    CHECK(s.ap == 1);
+    CHECK(s.scanStops >= 1);
+  }
+  {
+    // An urgent scan cut by a drop: after the rejoin, an ordinary scan still stops on a touch.
+    Sim s = portableSim(-45);
+    s.runFor(2 * kMin);
+    s.rssi = -76;
+    s.visible = {js("Casa", -76, 1)};
+    s.lastInput = s.now;
+    s.urgent = true;
+    while (s.connScans == 0 && s.now < 10 * kMin) {
+      s.step();
+    }
+    s.drop();
+    s.runFor(1 * kMin);  // the rejoin
+    CHECK(s.connected);
+    s.rssi = -78;
+    const int stops = s.scanStops;
+    const int scans = s.connScans;
+    while (s.connScans == scans && s.now < 30 * kMin) {
+      s.step();
+    }
+    s.edge = true;
+    s.lastInput = s.now;
+    s.step();
+    CHECK(s.scanStops > stops);
+  }
+  {
+    // Urgent scans with nothing better do not use up the normal schedule: after six of them, left
+    // alone, the switch still finds a node on the normal fall schedule.
+    Sim s = portableSim(-45);
+    s.runFor(2 * kMin);
+    s.rssi = -60;
+    s.visible = {js("Casa", -60, 1)};
+    for (int i = 0; i < 6; i++) {
+      s.lastInput = s.now;
+      s.urgent = true;
+      s.runFor(25 * kSec);
+    }
+    s.visible = {js("Casa", -60, 1), js("Casa", -45, 2)};
+    s.runFor(4 * kMin);
+    CHECK(s.connected && s.ap == 2);
+  }
+  {
+    // A good signal: a failed command scans nothing (the problem is not the access point).
+    Sim s = portableSim(-45);
+    s.runFor(2 * kMin);
+    s.lastInput = s.now;
+    s.urgent = true;
+    s.runFor(10 * kSec);
+    CHECK_EQ(s.connScans, 0);
+  }
+  {
+    // At most one urgent scan per 20 s, however many taps fail.
+    Sim s = portableSim(-78);
+    s.runFor(30 * kSec);
+    const int before = s.connScans;
+    for (int i = 0; i < 20; i++) {  // a failed tap every second for 20 s
+      s.lastInput = s.now;
+      s.edge = true;
+      s.urgent = true;
+      s.runFor(1 * kSec);
+    }
+    CHECK(s.connScans - before <= 2);
+    CHECK(s.connScans - before >= 1);
+  }
+}
+
 // TIN-1537 item 3: a refused move waits 15, 30, 60, 120, 120 min before that access point is a
 // roam target again; the switch goes back to the exact access point it left, without a scan.
 static void testRoamBackoff() {
@@ -904,6 +1049,7 @@ int main() {
   testIdleScans();
   testRoaming();
   testPortableRoam();
+  testUrgentRoam();
   testRestarts();
   testRotation();
   testRoamBackoff();

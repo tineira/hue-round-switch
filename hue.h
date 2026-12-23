@@ -99,6 +99,9 @@ inline void hueNoteAuth(int code, const String *body, bool withKey) {
   }
   // No answer from the Bridge: more transmit power, once per outage; any answer ends it (wifi_tx.h).
   wifiTxNoteRequest(gWifiTxHueFailing, gWifiTxConsoleFailing, code, WiFi.status() == WL_CONNECTED, millis());
+  if (code < 0) {
+    gWifiCmdFailed.store(true);  // with a poor signal, look for a closer access point at once
+  }
   if (code == HTTP_CODE_UNAUTHORIZED || code == HTTP_CODE_FORBIDDEN) {
     if (hueAuthGraceOpen()) {
       return;

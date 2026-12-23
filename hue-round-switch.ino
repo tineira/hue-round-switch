@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.18.1"
+#define FIRMWARE_VERSION "0.18.2"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -162,9 +162,11 @@ static void wifiTick(unsigned long now) {
     wifiKeepForgotten();
   }
   // Busy: an update, a console call or a Hue call in flight: no scan or move while connected
-  // (a lost network is still rejoined).
+  // (a lost network is still rejoined), except an urgent one after failures (wifi_join.h);
+  // updating holds back even that.
   const bool busy = gUi == UI_UPDATING || consoleJobBusy() || !hueJobUserIdle();
-  wifiNetTick(now, usbWifiBusy(), busy);
+  const bool updating = gUi == UI_UPDATING || gOtaUiPhase.load() != OTA_UI_NONE;
+  wifiNetTick(now, usbWifiBusy(), busy, updating);
   const bool up = !gWifiStaForgotten && WiFi.status() == WL_CONNECTED;
   if (up) {
     if (!gWifiWasUp) {

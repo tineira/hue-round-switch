@@ -16,12 +16,19 @@
 //   10 dB below the best it held for 10 s on this association, for 20 s: a sign it was carried
 //   away. Those scans come 1 min apart, doubling to 15 while they find nothing better; then the
 //   lower level is the new normal. A stopped scan changes nothing, and a failed move back to the
-//   same access point keeps the fall. #101's starting
-//   values were -75 dBm and 15 minutes, for wall switches.
+//   same access point keeps the fall. #101's starting values were -75 dBm and 15 minutes, for wall
+//   switches.
+// - Urgent (0.18.2): a request to the Bridge with no answer (hue.h), while the person touched the switch within kWifiUrgentPresenceMs and the signal is poor or
+//   fallen, scans at once: no 30 s wait, and neither touches nor Hue or console calls in flight stop
+//   that scan or the move after it. Those presses fail anyway; waiting for 30 s without touches kept
+//   a Round on a far access point while every tap failed. A move can still cut a later tap. At most
+//   one urgent scan per kWifiUrgentScanGapMs; it uses the current signal (not the smoothed one,
+//   which lags) and leaves the normal backoff alone. Never during an update or its confirmation.
 // - On the backup: scan every 60 s; join a home network as soon as one shows up (or try one the
 //   scan cannot see). If that join fails, rejoin the backup at once and retry that SSID with
 //   backoff (10 min doubling to 60) until the list revision changes.
-// - A scan while connected starts only after 30 s without input, and stops on any input edge.
+// - A scan while connected starts only after 30 s without input, and stops on any input edge
+//   (except an urgent one, above).
 // - Never give up: without a network, cycle through every credential; restart the Wi-Fi driver
 //   every 30 minutes; restart the chip once per outage after 60 minutes, not while an updated
 //   image waits for its confirmation.
@@ -57,6 +64,9 @@ static const uint32_t kWifiRoamFallResetMs = 15UL * 60UL * 1000UL;   //   the ga
 static const uint32_t kWifiRoamRiseHoldMs = 10UL * 1000UL;           // a higher level is the best once it lasted
 static const uint32_t kWifiRssiSampleMs = 1000;                      // one signal sample per second
 static const uint32_t kWifiRssiSettleMs = 10UL * 1000UL;             // after a join, before the best counts
+static const uint32_t kWifiUrgentScanGapMs = 20UL * 1000UL;          // urgent: at most one scan per
+static const uint32_t kWifiUrgentPresenceMs = 60UL * 1000UL;         //   a touch this recent: the person is there
+static const uint32_t kWifiUrgentKeepMs = 60UL * 1000UL;             //   a pending urgent expires after
 static const uint32_t kWifiBackupAfterMs = 3UL * 60UL * 1000UL;      // every home network down this long
 static const uint32_t kWifiBackupScanMs = 60UL * 1000UL;             // on the backup: scan this often
 static const uint32_t kWifiScanIdleMs = 30UL * 1000UL;               // no input this long before a scan
@@ -124,7 +134,10 @@ struct JoinIn {
   bool joinFailed;       // the driver gave up on the join in flight
   uint32_t lastInputMs;  // last input edge (touch)
   bool inputEdge;        // an input edge since the last tick
-  bool busy;             // an update or a console call in flight: no scan or move while connected
+  bool busy;             // an update or a console call in flight: no scan or move while connected,
+                         // except an urgent one (below)
+  bool urgent;           // a Bridge request with no answer since the last tick
+  bool updating;         // an update over Wi-Fi or its confirmation: no urgent scan or move
   bool otaPending;       // the running image waits for its confirmation
 };
 
@@ -192,6 +205,7 @@ class WifiJoin {
     }
     phase_ = on_ ? P_ON : P_START;
     scanReady_ = false;
+    urgentScan_ = false;
   }
 
   // Connected by someone else (Improv) to `id`.
@@ -340,6 +354,13 @@ class WifiJoin {
       case P_ON: {
         apPrune(now);
         noteRssi(in, now);
+        noteUrgent(in, now);
+        if (urgentPending_ && onRole_ != WIFI_BACKUP && hasHome() && signalBad(in) &&
+            now - lastConnScan_ >= kWifiUrgentScanGapMs) {
+          urgentPending_ = false;
+          fallScan_ = fell_;
+          return startConnScan(SCAN_ROAM, now, true);
+        }
         if (!idle(in)) {
           return a;
         }
@@ -355,7 +376,9 @@ class WifiJoin {
       }
 
       case P_ON_SCAN: {
-        if (in.inputEdge || in.busy) {
+        noteUrgent(in, now);
+        if (urgentScan_ ? in.updating : (in.inputEdge || in.busy)) {
+          urgentScan_ = false;
           phase_ = P_ON;  // retried once the switch is idle again
           a.kind = JOIN_SCAN_STOP;
           return a;
@@ -371,12 +394,20 @@ class WifiJoin {
         scanReady_ = false;
         lastConnScan_ = now;
         phase_ = P_ON;
-        if (!idle(in)) {
+        const bool urgent = urgentScan_;
+        urgentScan_ = false;
+        if (urgent ? in.updating : !idle(in)) {
           return a;
         }
         Cand c;
         if (scanPurpose_ == SCAN_ROAM) {
-          if (bestRoam(rssiAvgSet_ ? rssiAvg() : in.rssi, in.bssid, now, &c)) {
+          // An urgent scan compares with the weaker of the smoothed and the current signal: walking,
+          // the smoothed one lags.
+          int8_t cur = rssiAvgSet_ ? rssiAvg() : in.rssi;
+          if (urgent && in.rssi < 0 && in.rssi < cur) {
+            cur = in.rssi;
+          }
+          if (bestRoam(cur, in.bssid, now, &c)) {
             // Where to go back to if the move fails: this credential on this access point.
             wifiCopyStr(backId_, sizeof(backId_), onId_);
             memcpy(backBssid_, in.bssid, 6);
@@ -384,9 +415,12 @@ class WifiJoin {
             leaveNetwork(now);
             return startJoin(c, P_MOVE, now);
           }
-          // Nothing better: look less often while it stays so.
-          roamPoorMs_ = roamPoorMs_ * 2 > kWifiRoamScanMaxMs ? kWifiRoamScanMaxMs : roamPoorMs_ * 2;
-          if (fallScan_) {
+          // Nothing better: look less often while it stays so (not counted for an urgent scan:
+          // the 20 s gap limits those, and the normal schedule must not be used up by them).
+          if (!urgent) {
+            roamPoorMs_ = roamPoorMs_ * 2 > kWifiRoamScanMaxMs ? kWifiRoamScanMaxMs : roamPoorMs_ * 2;
+          }
+          if (fallScan_ && !urgent) {
             const int8_t avg = rssiAvg();
             if (!fallFloorSet_ || avg < fallFloor_) {
               fallFloor_ = avg;
@@ -576,6 +610,9 @@ class WifiJoin {
   uint32_t fallScanMs_;
   bool fallScan_;    // the roam scan in flight is for a fall
   bool keepSignal_;  // the join in flight goes back after a failed move
+  bool urgentPending_;  // a failed command waits for its scan (0.18.2)
+  uint32_t urgentAt_;
+  bool urgentScan_;     // the roam scan in flight is for a failed command: not stopped by input
   uint32_t onAt_;
   uint32_t roamPoorMs_;
   Backoff backoff_[kWifiMaxCreds];
@@ -652,6 +689,22 @@ class WifiJoin {
         fallScanMs_ = kWifiRoamFallScanMs;
         fallFloorSet_ = false;
       }
+    }
+  }
+
+  // The signal is poor (smoothed or now), or has fallen from its best (a pending fall).
+  bool signalBad(const JoinIn &in) const {
+    return rssiAvgSet_ && (rssiAvg() < kWifiPoorRssi || fell_ || (in.rssi < 0 && in.rssi < kWifiPoorRssi));
+  }
+
+  // An urgent sign from the person's side: kept for kWifiUrgentKeepMs, never during an update.
+  void noteUrgent(const JoinIn &in, uint32_t now) {
+    if (in.urgent && now - in.lastInputMs < kWifiUrgentPresenceMs) {
+      urgentAt_ = now;
+      urgentPending_ = true;
+    }
+    if (in.updating || (urgentPending_ && now - urgentAt_ >= kWifiUrgentKeepMs)) {
+      urgentPending_ = false;
     }
   }
 
@@ -1025,9 +1078,10 @@ class WifiJoin {
     }
   }
 
-  JoinAction startConnScan(uint8_t purpose, uint32_t now) {
+  JoinAction startConnScan(uint8_t purpose, uint32_t now, bool urgent = false) {
     JoinAction a;
     memset(&a, 0, sizeof(a));
+    urgentScan_ = urgent;
     phase_ = P_ON_SCAN;
     phaseAt_ = now;
     scanPurpose_ = purpose;
@@ -1071,6 +1125,7 @@ class WifiJoin {
       apClear(target_, bssid);
     }
     onRole_ = k >= 0 ? creds_[k].role : static_cast<uint8_t>(WIFI_PRIMARY);
+    urgentPending_ = false;
     lastConnScan_ = now;
     const bool keep = keepSignal_ && bssid && memcmp(bssid, backBssid_, 6) == 0;
     keepSignal_ = false;
@@ -1097,6 +1152,8 @@ class WifiJoin {
   }
 
   void leaveNetwork(uint32_t now) {
+    urgentScan_ = false;
+    urgentPending_ = false;
     if (on_ && onRole_ != WIFI_BACKUP) {
       homeDownSince_ = now;
     }
