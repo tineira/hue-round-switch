@@ -3,6 +3,8 @@
 // scans, roaming, the driver and chip restarts. Plain C++, see run.sh.
 
 #include <stdio.h>
+#include <functional>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -77,6 +79,7 @@ struct Sim {
   uint32_t nrev = 1;
   std::set<std::string> avail;
   std::set<int> refuseAp;  // access points (bssid[5]) that refuse every join (TIN-1537)
+  bool refuseFast = false;  // a refusal is an answer after 1 s, not a timeout
   int joinAp = 0;          // the access point the join in flight asked for (0: any)
   uint32_t joinDelay = 2 * kSec;  // how long an available network takes to connect
   std::vector<JoinSeen> visible;
@@ -141,6 +144,10 @@ struct Sim {
     urgent = false;
     in.updating = updating;
     in.otaPending = otaPending;
+    if (refuseFast && !joining.empty() && !connected && refuseAp.count(joinAp) && now - joinAt >= kSec) {
+      in.joinFailed = true;
+      joining.clear();
+    }
     const JoinAction a = j.tick(in);
     switch (a.kind) {
       case JOIN_SCAN:
@@ -659,6 +666,269 @@ static void testRotation() {
   }
 }
 
+// 0.19.1: a refusal ranks an access point last for kWifiApRefusedMs, not for a day.
+struct FlakyDay {
+  double onA = 0;   // share of the day on A, in %
+  int offline = 0;  // seconds without a network
+  int drops = 0;
+  int refusals = 0;  // joins A refused
+};
+
+// A day next to A (1, -60 dBm), which refuses for the first `refuseS` seconds, and B (2, levelB),
+// whose link drops every 60 to 240 s (or never).
+static FlakyDay flakyDay(int8_t levelB, uint32_t refuseS, bool fast, bool drops = true) {
+  std::mt19937 rng(7);
+  std::uniform_int_distribution<uint32_t> life(60, 240);
+  FlakyDay r;
+  Sim s;
+  s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+  s.avail = {"u1"};
+  s.visible = {js("Casa", -60, 1), js("Casa", levelB, 2)};
+  s.refuseAp = {1};
+  s.refuseFast = fast;
+  s.begin();
+  uint32_t dropAt = 0;
+  int halvesOnA = 0;
+  int halvesOff = 0;
+  const uint32_t day = 24 * 60 * kMin;
+  while (s.now < day) {
+    if (s.now >= refuseS * kSec && !s.refuseAp.empty()) {
+      s.refuseAp.clear();
+      if (!s.connected && s.joinAp == 1) {
+        s.joining.clear();  // a join it already refused does not come through later
+      }
+    }
+    const bool refusing = !s.refuseAp.empty();
+    const bool onB = s.connected && s.ap == 2;
+    if (!onB) {
+      dropAt = 0;
+    } else if (!dropAt) {
+      dropAt = s.now + life(rng) * kSec;
+    } else if (drops && s.now >= dropAt) {
+      s.drop();
+      s.joining.clear();
+      dropAt = 0;
+      r.drops++;
+    }
+    s.rssi = s.ap == 1 ? -60 : levelB;
+    const JoinAction a = s.step(500);
+    r.refusals += a.kind == JOIN_CONNECT && a.bssid[5] == 1 && refusing;
+    halvesOff += !s.j.connected();
+    halvesOnA += s.j.connected() && s.ap == 1;
+  }
+  r.onA = 100.0 * halvesOnA / (day / 500);
+  r.offline = halvesOff / 2;
+  return r;
+}
+
+static void testRefusalDays() {
+  // A was only starting: some minutes later the switch is back on it, with B very weak and with B
+  // good enough that no scan ever looks for a stronger one.
+  for (const int8_t b : {-86, -65}) {
+    for (const bool fast : {true, false}) {
+      const FlakyDay r = flakyDay(b, 20, fast);
+      printf("  A refuses 20 s, B at %d, %s: %.1f%% on A, %d drops, %d s offline\n", b,
+             fast ? "answers" : "timeouts", r.onA, r.drops, r.offline);
+      CHECK(r.onA > 98);
+      CHECK(r.drops <= 8);
+      CHECK(r.offline < 120);
+    }
+  }
+  // A refuses for ever: B carries the switch, and A costs at most one try per window (a round: the
+  // join, 2 s of pause and the scan), beside the failed moves (at most 20 a day).
+  for (const int8_t b : {-86, -65}) {
+    for (const bool fast : {true, false}) {
+      const FlakyDay r = flakyDay(b, 2 * 86400, fast);
+      printf("  A always refuses, B at %d, %s: %d drops, %d refusals, %d s offline\n", b,
+             fast ? "answers" : "timeouts", r.drops, r.refusals, r.offline);
+      CHECK_EQ(r.onA, 0);
+      CHECK(r.refusals <= 86400 / 300 + 20);
+      CHECK(r.offline <= r.drops * 5 + r.refusals * (fast ? 5 : 19));
+    }
+    // A steady B: no outage, so only failed moves cost time.
+    const FlakyDay q = flakyDay(b, 2 * 86400, false, false);
+    printf("  A always refuses, steady B at %d, timeouts: %d refusals, %d s offline\n", b, q.refusals, q.offline);
+    CHECK(q.offline <= 20 + q.refusals * 19);
+    CHECK(q.refusals <= 20);
+  }
+}
+
+// Steps until cond() or `limit` ms pass; safe across the clock's wrap.
+static bool stepUntil(Sim &s, uint32_t limit, const std::function<bool()> &cond) {
+  const uint32_t from = s.now;
+  while (s.now - from < limit) {
+    s.step();
+    if (cond()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Drops the link; the access point it is on afterwards (0: none in 5 minutes).
+static int dropAndRejoin(Sim &s) {
+  s.drop();
+  s.joining.clear();
+  s.step();
+  return stepUntil(s, 5 * kMin, [&] { return s.j.connected(); }) ? s.ap : 0;
+}
+
+// The window, from the latest refusal, at start times around the clock's wrap.
+static void testRefusalWindow(uint32_t start) {
+  Sim s;
+  s.now = start;
+  s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+  s.avail = {"u1"};
+  s.refuseAp = {1, 2};
+  s.visible = {js("Casa", -60, 1), js("Casa", -65, 2)};
+  s.begin();
+  // Both refuse for 100 s: they take turns.
+  stepUntil(s, 100 * kSec, [] { return false; });
+  CHECK(s.joinActs.size() >= 4);
+  uint32_t last1 = start;
+  for (size_t i = 0; i < s.joinActs.size(); i++) {
+    CHECK_EQ(s.joinActs[i].bssid[5], i % 2 ? 2 : 1);
+    if (s.joinActs[i].bssid[5] == 1) {
+      last1 = s.joins[i].first + kWifiJoinTimeoutMs;  // when that refusal ends
+    }
+  }
+  s.refuseAp = {1};
+  CHECK(stepUntil(s, kMin, [&] { return s.j.connected(); }));
+  CHECK_EQ(s.ap, 2);
+  s.refuseAp.clear();
+  s.rssi = -65;
+  for (size_t i = 0; i < s.joinActs.size(); i++) {
+    if (s.joinActs[i].bssid[5] == 1) {
+      last1 = s.joins[i].first + kWifiJoinTimeoutMs;
+    }
+  }
+  const uint8_t fails = s.j.apJoinFails("u1", apb(1));
+  CHECK(fails >= 2);
+  // An outage inside the window, more than 5 minutes after the first refusal: still last.
+  CHECK(last1 - start > kMin);
+  while (s.now - last1 < 270 * kSec) {
+    s.step();
+  }
+  CHECK_EQ(dropAndRejoin(s), 2);
+  while (s.now - last1 < 300 * kSec + kSec) {
+    s.step();
+  }
+  // The window is over. The count for the transmit power is not: the next join uses it.
+  CHECK_EQ(s.j.apJoinFails("u1", apb(1)), fails);
+  CHECK_EQ(dropAndRejoin(s), 1);
+  CHECK_EQ(s.joinActs.back().apFails, fails);
+  CHECK_EQ(s.j.apJoinFails("u1", apb(1)), 0);  // joined: the record goes
+}
+
+static void testRefusalRank() {
+  testRefusalWindow(0);
+  testRefusalWindow(UINT32_MAX - 30 * kSec);   // wraps between refusals
+  testRefusalWindow(UINT32_MAX - 200 * kSec);  // wraps inside the window
+  testRefusalWindow(UINT32_MAX - 385 * kSec);  // wraps about when it ends
+  {
+    // The first tick after the window already finds the link gone (light sleep): signal decides.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {1};
+    s.visible = {js("Casa", -60, 1), js("Casa", -65, 2)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", kMin));
+    CHECK_EQ(s.ap, 2);
+    s.refuseAp.clear();
+    s.drop();
+    s.joining.clear();
+    s.step(6 * kMin);
+    CHECK(stepUntil(s, kMin, [&] { return s.j.connected(); }));
+    CHECK_EQ(s.ap, 1);
+  }
+  {
+    // Rounds longer than a third of the window (five more networks that never answer) and three
+    // access points that refuse: the fourth still gets its turn.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa"),       jc("u2", WIFI_PRIMARY, true, "B"),
+               jc("u3", WIFI_SECONDARY, false, "C"),        jc("u4", WIFI_SECONDARY, true, "D"),
+               jc("u5", WIFI_PRIMARY, false, "E", true),    jc("u6", WIFI_SECONDARY, false, "F", true),
+               jc("u7", WIFI_SECONDARY, false, "G", true)};
+    s.avail = {"u1"};
+    s.refuseAp = {1, 2, 3};
+    s.visible = {js("Casa", -50, 1), js("Casa", -55, 2), js("Casa", -60, 3), js("Casa", -65, 4)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 8 * kMin));
+    CHECK_EQ(s.ap, 4);
+  }
+  {
+    // On the backup, tries for home are 10 minutes or more apart: the second one takes the other
+    // access point, not the one that refused.
+    Sim s;
+    s.creds = {jc("c1", WIFI_PRIMARY, false, "Casa"), jc("u2", WIFI_BACKUP, false, "Phone")};
+    s.avail = {"u2"};
+    s.visible = {js("Phone", -50, 9)};
+    s.begin(true);
+    CHECK(s.runUntilOn("u2", kMin));
+    s.avail.insert("c1");
+    s.refuseAp = {1};
+    s.visible = {js("Phone", -50, 9), js("Casa", -60, 1), js("Casa", -65, 2)};
+    CHECK(s.runUntilOn("c1", 15 * kMin));
+    CHECK_EQ(s.ap, 2);
+  }
+  {
+    // A failed move after a refusal does not make the rank last longer: it ends 5 minutes after the
+    // refusal, not after the move.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {2};
+    s.visible = {js("Casa", -80, 1), js("Casa", -62, 2)};
+    s.rssi = -80;
+    s.begin();
+    CHECK(stepUntil(s, kMin, [&] { return s.j.apJoinFails("u1", apb(2)) == 1; }));
+    const uint32_t refusedAt = s.now;
+    CHECK(stepUntil(s, 5 * kMin, [&] { return s.j.apRoamFails("u1", apb(2)) == 1; }));
+    CHECK(s.now - refusedAt > 2 * kMin);  // the move failed well after the refusal, inside its window
+    CHECK(s.now - refusedAt < kWifiApRefusedMs - 30 * kSec);
+    CHECK(stepUntil(s, 30 * kSec, [&] { return s.j.connected(); }));
+    CHECK_EQ(s.ap, 1);
+    s.refuseAp.clear();
+    while (s.now - refusedAt < kWifiApRefusedMs + kSec) {
+      s.step();
+    }
+    CHECK_EQ(s.j.apJoinFails("u1", apb(2)), 1);  // no other refusal meanwhile
+    CHECK_EQ(dropAndRejoin(s), 2);
+  }
+  {
+    // A failed move keeps its own wait (15 minutes, then 30) when a refusal's window ends.
+    Sim s;
+    s.creds = {jc("u1", WIFI_PRIMARY, false, "Casa")};
+    s.avail = {"u1"};
+    s.refuseAp = {2};
+    s.visible = {js("Casa", -80, 1)};
+    s.begin();
+    CHECK(s.runUntilOn("u1", 30 * kSec));
+    s.rssi = -80;
+    s.visible = {js("Casa", -80, 1), js("Casa", -62, 2)};
+    CHECK(stepUntil(s, 5 * kMin, [&] { return s.j.apRoamFails("u1", apb(2)) == 1; }));
+    const uint32_t moveAt = s.now;
+    CHECK(stepUntil(s, 30 * kSec, [&] { return s.j.connected(); }));
+    CHECK_EQ(dropAndRejoin(s), 1);  // refused by 2 in the first round, then back on 1
+    CHECK_EQ(s.j.apJoinFails("u1", apb(2)), 1);
+    const size_t n = s.joinActs.size();
+    while (s.now - moveAt < 15 * kMin) {
+      s.step();
+    }
+    CHECK_EQ(s.joinActs.size(), n);  // no move inside the wait
+    CHECK_EQ(s.j.apRoamFails("u1", apb(2)), 1);
+    CHECK(stepUntil(s, 20 * kMin, [&] { return s.j.apRoamFails("u1", apb(2)) == 2; }));
+    CHECK_EQ(s.joinActs[n].apFails, 2);  // both failures still raise the join's power
+    const uint32_t again = s.now;
+    const size_t m = s.joinActs.size() + 1;  // and the way back
+    while (s.now - again < 30 * kMin) {
+      s.step();
+    }
+    CHECK(s.joinActs.size() <= m);
+  }
+}
+
 // TIN-1972: the Round is carried between rooms. A signal that stays 10 dB below the best it held
 // looks around within about a minute, even above -70 dBm; a short dip or swing does not; with
 // nothing better the fall scans back off (1, 2, 4, 8, 15 min) and the level becomes the new normal;
@@ -1052,6 +1322,8 @@ int main() {
   testUrgentRoam();
   testRestarts();
   testRotation();
+  testRefusalRank();
+  testRefusalDays();
   testRoamBackoff();
   testHeldId();
   if (gFailures) {
