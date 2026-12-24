@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.20.2"
+#define FIRMWARE_VERSION "0.21.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -163,6 +163,7 @@ static void gestureDrop() {
 // Never blocks. Which network to join, and when, is wifi_join.h's (no driver auto-reconnect).
 static void wifiTick(unsigned long now) {
   gWifiTxOnBattery.store(gPowerLast.onBattery);  // the Wi-Fi event task reads it at a drop (wifi_tx.h)
+  gBattReportPct.store(battReportPct(gBattShownPct, gPowerLast.onBattery));  // the poll sends it (console.h)
   if (gWifiStaForgotten) {
     wifiKeepForgotten();
   }

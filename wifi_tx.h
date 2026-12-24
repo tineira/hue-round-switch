@@ -28,6 +28,18 @@
 //   power did not help: the ceiling goes back to full and is not learned again for
 //   kWifiTxCeilingRetryMs. It also tries one level more after each kWifiTxCeilingRetryMs, and starts
 //   at full at every restart. On USB from a computer it does not apply.
+// - A charge clears the ceiling (0.21.0, TIN-2003): it was learned at a battery level, and once the
+//   level reads kWifiTxChargePct points more (100 when learned at 90 or more) for kWifiTxChargeMs in
+//   a row, it goes back to full. By the level alone: a charger sends no USB frames, so the switch
+//   cannot tell it from the battery (battery.h). A long rest after heavy use can read that much more
+//   too; clearing it then costs two drops to learn it again. The level must first have read below that
+//   mark, so a ceiling learned on a full battery needs a charge.
+// - With a ceiling learned and a signal that asks for the lowest level, the floor does not count
+//   (0.21.0): Round 1 stayed at 14 dBm at -50 dBm, where 8.5 dBm had no drops. If kWifiTxStrikes
+//   failures come at that level within kWifiTxQuietMs, or a join only got through at a raised one,
+//   that access point may not hear it, and the floor counts again there for kWifiTxCeilingRetryMs.
+//   While the ceiling is above the lowest level, one host that keeps failing notes a failure again
+//   every kWifiTxRenoteMs, so the three come within minutes. Without a ceiling nothing changes.
 // - While the Bridge and the console both get no answer, a failed request notes a failure again at
 //   most once per kWifiTxRenoteMs, and the floor does not come down.
 // - A join runs at the level the access point's scanned signal asks for, one level more for each
@@ -68,6 +80,9 @@ constexpr uint32_t kWifiTxRenoteMs = 60000;
 constexpr uint32_t kWifiTxTickMs = 10000;
 constexpr uint32_t kWifiTxSettleMs = 20000;  // longer than any request's timeout
 constexpr uint8_t kWifiTxApFloors = 4;       // access points whose floor is remembered
+constexpr int kWifiTxChargePct = 10;         // battery points above where the ceiling was learned
+constexpr uint32_t kWifiTxChargeMs = 30UL * 60UL * 1000UL;
+constexpr uint32_t kWifiTxChargeGapMs = 5UL * 60UL * 1000UL;  // no reading for longer: the time starts over
 
 struct WifiTxApFloor {
   uint8_t bssid[6];
@@ -75,6 +90,8 @@ struct WifiTxApFloor {
   uint32_t floorAt;
   uint32_t usedAt;
   bool set;
+  bool lowNotHeard;  // WifiTx::lowNotHeard and its time, for that access point
+  uint32_t lowNotHeardAt;
 };
 
 struct WifiTx {
@@ -94,6 +111,17 @@ struct WifiTx {
   uint32_t lastStrikeAt = 0;
   bool learnPaused = false;       // strikes that were drops undid a ceiling: no learning until
   uint32_t learnPausedAt = 0;     // kWifiTxCeilingRetryMs after this
+  int8_t ceilingPct = -1;         // battery level when the ceiling last came down (-1: not known)
+  bool chargeBelow = false;       // the level has read below the mark since then
+  bool chargeUp = false;          // at or above the mark since chargeUpAt
+  uint32_t chargeUpAt = 0;
+  uint32_t chargeSeenAt = 0;      // the last reading at or above it
+  uint8_t lowFails = 0;           // failures while the ceiling keeps the lowest level (wifiTxKeepLow)
+  uint32_t lowFailAt = 0;         // the first of them
+  uint32_t lowFailLastAt = 0;
+  bool lastLowDrop = false;       // the last of them was a drop
+  bool lowNotHeard = false;       // enough of them: the floor counts on this access point until
+  uint32_t lowNotHeardAt = 0;     // kWifiTxCeilingRetryMs after this
   uint8_t bssid[6] = {0};         // the access point the floor belongs to
   bool bssidSet = false;
   WifiTxApFloor ap[kWifiTxApFloors] = {};  // other access points' floors
@@ -124,11 +152,14 @@ inline void wifiTxNoteFailure() { gWifiTxFailNoted.store(true); }
 // join cycle scans at once (wifi_join.h, 0.18.2). Set by the Hue task (hue.h), taken by wifiNetTick.
 inline std::atomic<bool> gWifiCmdFailed{false};
 
+// The lowest level is kept below a ceiling that allows more (wifiTxLowHeld; the loop writes it).
+inline std::atomic<bool> gWifiTxLowHeld{false};
+
 inline bool wifiTxBothFailing() { return gWifiTxHueFailing.load() && gWifiTxConsoleFailing.load(); }
 
 // A request to one host ended at `now` (ms): `code` < 0 is no answer. Only the first failure after
-// an answer counts, and only on a network (`joined`); while the `other` host fails too, a failure
-// counts again at most once per kWifiTxRenoteMs.
+// an answer counts, and only on a network (`joined`); while the `other` host fails too, or the lowest
+// level is kept (gWifiTxLowHeld), a failure counts again at most once per kWifiTxRenoteMs.
 inline void wifiTxNoteRequest(std::atomic<bool> &failing, const std::atomic<bool> &other, int code, bool joined,
                               uint32_t now) {
   if (code >= 0) {
@@ -145,7 +176,7 @@ inline void wifiTxNoteRequest(std::atomic<bool> &failing, const std::atomic<bool
   if (!failing.exchange(true)) {
     gWifiTxRenoteAt.store(now);
     wifiTxNoteFailure();
-  } else if (other.load() && now - gWifiTxRenoteAt.load() >= kWifiTxRenoteMs) {
+  } else if ((other.load() || gWifiTxLowHeld.load()) && now - gWifiTxRenoteAt.load() >= kWifiTxRenoteMs) {
     gWifiTxRenoteAt.store(now);
     wifiTxNoteFailure();
   }
@@ -229,6 +260,79 @@ inline bool wifiTxCeilingGiveWay(WifiTx &t, uint32_t now, bool onBattery, bool d
   return true;
 }
 
+// With a learned ceiling, on battery, and a signal that asks for the lowest level: stay there, until
+// kWifiTxStrikes failures say the access point does not hear it.
+inline bool wifiTxKeepLow(const WifiTx &t, bool onBattery) {
+  return onBattery && t.ceiling < kWifiTxFull && t.sig == 0 && !t.lowNotHeard;
+}
+
+// It is kept there although the ceiling allows more: failures are noted again (wifiTxNoteRequest).
+inline bool wifiTxLowHeld(const WifiTx &t, bool onBattery) { return wifiTxKeepLow(t, onBattery) && t.ceiling > 0; }
+
+// A failure while wifiTxKeepLow holds. The same gaps as the strikes: a request that fails just before
+// its drop is one.
+inline void wifiTxLowFailure(WifiTx &t, uint32_t now, bool drop) {
+  if (t.lowFails > 0 && now - t.lowFailAt >= kWifiTxQuietMs) {
+    t.lowFails = 0;
+  }
+  const uint32_t gap = drop && !t.lastLowDrop ? kWifiTxStrikeDropGapMs : kWifiTxStrikeGapMs;
+  if (t.lowFails > 0 && now - t.lowFailLastAt < gap) {
+    t.lastLowDrop = t.lastLowDrop || drop;  // the same event, seen twice
+    return;
+  }
+  if (t.lowFails == 0) {
+    t.lowFailAt = now;
+  }
+  t.lowFailLastAt = now;
+  t.lastLowDrop = drop;
+  if (++t.lowFails >= kWifiTxStrikes) {
+    t.lowFails = 0;
+    t.lowNotHeard = true;
+    t.lowNotHeardAt = now;
+  }
+}
+
+inline int wifiTxChargeMark(int learnedPct) {
+  return learnedPct >= 100 - kWifiTxChargePct ? 100 : learnedPct + kWifiTxChargePct;
+}
+
+// `pct`: the battery level (-1: none read). Returns true when a charge cleared the ceiling.
+inline bool wifiTxChargeStep(WifiTx &t, uint32_t now, int pct) {
+  if (t.ceiling >= kWifiTxFull || t.ceilingPct < 0 || pct < 0) {
+    t.chargeUp = false;
+    return false;
+  }
+  if (pct < wifiTxChargeMark(t.ceilingPct)) {
+    t.chargeBelow = true;
+    t.chargeUp = false;
+    return false;
+  }
+  if (!t.chargeBelow) {
+    return false;
+  }
+  const bool gap = now - t.chargeSeenAt > kWifiTxChargeGapMs;  // not read since: no network, a join
+  t.chargeSeenAt = now;
+  if (!t.chargeUp || gap) {
+    t.chargeUp = true;
+    t.chargeUpAt = now;
+    return false;
+  }
+  if (now - t.chargeUpAt < kWifiTxChargeMs) {
+    return false;
+  }
+  t.ceiling = kWifiTxFull;
+  t.ceilingAt = now;
+  t.ceilingPct = -1;
+  t.chargeBelow = false;
+  t.chargeUp = false;
+  t.powerDrops = 0;
+  t.strikes = 0;
+  t.strikeDrops = 0;
+  t.lastStrikeDrop = false;
+  t.lowFails = 0;
+  return true;
+}
+
 // The level a join starts with: what the scanned signal `scanRssi` asks for (full when unknown, 0),
 // one level more per failed join or move to that access point (`apFails`), and round again from the
 // base after full: 8.5, 14, 20, 8.5, ... at -47 dBm. A switch that is refused at full power (Round 1)
@@ -242,6 +346,9 @@ inline uint8_t wifiTxJoinLevel(int scanRssi, uint8_t apFails) {
 // the level used on the network, up to full. The floor counts from the level that dropped, not
 // the join's.
 inline void wifiTxOnFailure(WifiTx &t, uint32_t now, bool onBattery, bool drop = false) {
+  if (wifiTxKeepLow(t, onBattery)) {
+    wifiTxLowFailure(t, now, drop);
+  }
   wifiTxCeilingGiveWay(t, now, onBattery, drop);
   const uint8_t up = t.level < kWifiTxFull ? t.level + 1 : kWifiTxFull;
   if (up > t.floor) {
@@ -252,9 +359,9 @@ inline void wifiTxOnFailure(WifiTx &t, uint32_t now, bool onBattery, bool drop =
 
 // A drop with ESP-IDF `reason`, on battery or not at the time. A supply drop (on battery, above
 // what the signal asks for, an uplink reason) counts toward a lower ceiling and does not raise the
-// floor: more power is what failed. Any other drop is a failure. Returns true when the ceiling came
-// down.
-inline bool wifiTxOnDrop(WifiTx &t, uint32_t now, bool onBattery, uint8_t reason) {
+// floor: more power is what failed. Any other drop is a failure. `pct`: the battery level now.
+// Returns true when the ceiling came down.
+inline bool wifiTxOnDrop(WifiTx &t, uint32_t now, bool onBattery, uint8_t reason, int pct = -1) {
   if (t.learnPaused && now - t.learnPausedAt >= kWifiTxCeilingRetryMs) {
     t.learnPaused = false;
   }
@@ -276,6 +383,10 @@ inline bool wifiTxOnDrop(WifiTx &t, uint32_t now, bool onBattery, uint8_t reason
       t.ceiling = below;
     }
     t.ceilingAt = now;
+    t.ceilingPct = pct >= 0 && pct <= 100 ? static_cast<int8_t>(pct) : -1;
+    t.chargeBelow = false;
+    t.chargeUp = false;
+    t.lowFails = 0;
     if (t.floor > t.ceiling) {
       t.floor = t.ceiling;
       t.floorAt = now;
@@ -309,7 +420,8 @@ inline void wifiTxDecayFloor(uint8_t &floor, uint32_t &floorAt, uint32_t now) {
 // Just joined `bssid` with signal `rssi` (0: no reading); `joinLevel`: the level the join got
 // through at after failed joins to it (0 otherwise). A different access point: the old one's floor
 // is kept in the table, the new one's comes from it (or 0), never below `joinLevel`, and the level
-// comes from the signal alone. The same one keeps its floor. Returns whether the access point changed.
+// comes from the signal alone. The same one keeps its floor. A `joinLevel` with a signal that asks for
+// the lowest level says this access point does not hear it (lowNotHeard). Returns whether the access point changed.
 inline bool wifiTxOnAssociated(WifiTx &t, uint32_t now, int rssi, const uint8_t *bssid, uint8_t joinLevel = 0) {
   const bool changed = !t.bssidSet || (bssid && !wifiTxSameBssid(t.bssid, bssid));
   if (!changed) {
@@ -317,17 +429,26 @@ inline bool wifiTxOnAssociated(WifiTx &t, uint32_t now, int rssi, const uint8_t 
       t.floor = joinLevel;
       t.floorAt = now;
     }
+    // With the signal now, not the one before the join.
+    if (joinLevel > 0 && (rssi < 0 && rssi >= -127 ? wifiTxSignalLevel(rssi, t.sig) : t.sig) == 0) {
+      t.lowNotHeard = true;
+      t.lowNotHeardAt = now;
+    }
     return false;
   }
   // The new access point's floor first: saving the old one may take its slot.
   uint8_t newFloor = 0;
   uint32_t newFloorAt = now;
+  bool newNotHeard = false;
+  uint32_t newNotHeardAt = now;
   if (bssid) {
     for (int i = 0; i < kWifiTxApFloors; i++) {
       if (t.ap[i].set && wifiTxSameBssid(t.ap[i].bssid, bssid)) {
         newFloor = t.ap[i].floor;
         newFloorAt = t.ap[i].floorAt;
         wifiTxDecayFloor(newFloor, newFloorAt, now);
+        newNotHeard = t.ap[i].lowNotHeard;
+        newNotHeardAt = t.ap[i].lowNotHeardAt;
         t.ap[i].usedAt = now;
       }
     }
@@ -358,11 +479,16 @@ inline bool wifiTxOnAssociated(WifiTx &t, uint32_t now, int rssi, const uint8_t 
     }
     t.ap[slot].floor = t.floor;
     t.ap[slot].floorAt = t.floorAt;
+    t.ap[slot].lowNotHeard = t.lowNotHeard;
+    t.ap[slot].lowNotHeardAt = t.lowNotHeardAt;
     t.ap[slot].usedAt = now;
     t.ap[slot].set = true;
   }
   t.floor = newFloor;
   t.floorAt = newFloorAt;
+  t.lowNotHeard = newNotHeard;
+  t.lowNotHeardAt = newNotHeardAt;
+  t.lowFails = 0;
   if (bssid) {
     for (int i = 0; i < 6; i++) {
       t.bssid[i] = bssid[i];
@@ -375,6 +501,10 @@ inline bool wifiTxOnAssociated(WifiTx &t, uint32_t now, int rssi, const uint8_t 
   }
   if (rssi < 0 && rssi >= -127) {
     t.sig = wifiTxRawLevel(rssi);
+  }
+  if (joinLevel > 0 && t.sig == 0) {
+    t.lowNotHeard = true;
+    t.lowNotHeardAt = now;
   }
   return true;
 }
@@ -398,7 +528,11 @@ inline uint8_t wifiTxStep(WifiTx &t, uint32_t now, int rssi, bool onBattery, boo
   if (rssi < 0 && rssi >= -127) {
     t.sig = wifiTxSignalLevel(rssi, t.sig);
   }
-  uint8_t level = t.sig > t.floor ? t.sig : t.floor;
+  if (t.lowNotHeard && now - t.lowNotHeardAt >= kWifiTxCeilingRetryMs) {
+    t.lowNotHeard = false;
+  }
+  const uint8_t floor = wifiTxKeepLow(t, onBattery) ? 0 : t.floor;
+  uint8_t level = t.sig > floor ? t.sig : floor;
   if (onBattery && level > t.ceiling) {
     level = t.ceiling;
   }

@@ -483,9 +483,11 @@ inline void wifiTxTick(uint32_t now, bool busy) {
   if (dropped) {
     // A failed request noted with it is the same outage: the drop alone counts.
     const uint8_t reason = gWifiTxDropReason.load();
-    if (wifiTxOnDrop(gWifiTx, now, gWifiTxDropOnBattery.load(), reason)) {
+    if (wifiTxOnDrop(gWifiTx, now, gWifiTxDropOnBattery.load(), reason, gBattShownPct)) {
       LOG("wifi: drops on battery above the signal's level (reason %u): at most %d.%02d dBm\n", reason,
           kWifiTxQdbm[gWifiTx.ceiling] / 4, (kWifiTxQdbm[gWifiTx.ceiling] % 4) * 25);
+      LOG("wifi: limit learned at %d%%, a charge to %d%% clears it\n", gWifiTx.ceilingPct,
+          wifiTxChargeMark(gWifiTx.ceilingPct));
     }
   } else if (failed) {
     wifiTxOnFailure(gWifiTx, now, onBattery);
@@ -506,8 +508,12 @@ inline void wifiTxTick(uint32_t now, bool busy) {
     }
     gWifiTxJoinFloor = 0;
   }
+  if (wifiTxChargeStep(gWifiTx, now, gBattShownPct)) {
+    LOG("wifi: battery charged to %d%%: no transmit power limit\n", gBattShownPct);
+  }
   const int8_t q = kWifiTxQdbm[wifiTxStep(gWifiTx, now, rssi, onBattery, wifiTxBothFailing())];
   gWifiTxLimitPub = gWifiTx.ceiling < kWifiTxFull ? kWifiTxQdbm[gWifiTx.ceiling] : -1;
+  gWifiTxLowHeld.store(wifiTxLowHeld(gWifiTx, onBattery));
   gWifiTxDbgFloor = gWifiTx.floor;
   gWifiTxDbgCeiling = gWifiTx.ceiling;
   if (q != gWifiTxApplied) {
