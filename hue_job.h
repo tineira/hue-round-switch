@@ -1198,7 +1198,7 @@ inline bool hueLinkDue() { return (long)(millis() - gLinkNextMs) >= 0; }
 // the loop's light sleep gate (power.h, TIN-1774), which must never freeze the worker mid-call.
 inline std::atomic<bool> gHueWorkerBusy{false};
 
-// An update's download needs the RAM of the kept-alive Bridge connection (ota.h): while held, the
+// An update's download runs without the kept-alive Bridge connection (ota.h): while held, the
 // worker keeps it closed and makes no request. gHueHeld: it is closed.
 // (gHueHold itself is in hue.h: requests check it too.)
 inline std::atomic<bool> gHueHeld{false};

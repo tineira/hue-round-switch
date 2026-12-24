@@ -2,6 +2,7 @@
 // TLS client for every HTTPS request the switch makes (Hue Bridge, console, OTA).
 #include <Arduino.h>
 #include <NetworkClientSecure.h>
+#include "tls_mem.h"
 #include "wifi_listen.h"
 
 // A TLS client that gives the CPU away for a tick each time it polls and finds no data. The core's

@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.20.1"
+#define FIRMWARE_VERSION "0.20.2"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -57,6 +57,8 @@ void setup() {
   // the driver keeps its settings in RAM only, so no join this boot is stored in its NVS copy
   // (core 3.3.12 reads this once, at the first WiFi.mode(); TIN-1537 N1).
   WiFi.persistent(false);
+  // Before the first TLS session (tls_mem.h). Kept for the log below: Serial is not up yet.
+  [[maybe_unused]] const bool tlsMem = tlsMemBegin();
   // The chip restart after an hour without a network: backlight off before anything else.
   wifiNetQuietCheck();
   // 2 KB TX ring (core default 256 B): Improv replies and bursts of log lines fit without
@@ -86,6 +88,9 @@ void setup() {
 #endif
   LOGLN("hue-round-switch");
   LOG("firmware %s\n", FIRMWARE_VERSION);
+  if (!tlsMem) {
+    LOGLN("tls: no PSRAM, buffers stay in internal RAM");
+  }
   crumbBoot();
   // The battery before Wi-Fi: the first reading has no radio load (battery.h).
   battBegin();
