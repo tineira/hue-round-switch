@@ -17,6 +17,7 @@
 #include "unconfirmed.h"
 #include "snapshot.h"
 #include "wifi_net.h"
+#include "restart_offer.h"
 
 // The version lives only in hue-round-switch.ino, defined before this header is included.
 #ifndef FIRMWARE_VERSION
@@ -89,6 +90,27 @@ struct ConsoleConfigMsg {
 
 inline QueueHandle_t gConsoleConfigQ = nullptr;
 inline std::atomic<uint32_t> gConsoleEpoch{1};
+
+// Restart asked from the console (restart_offer.h). gRestartOffer, gRestartHeard: the console
+// task's, what the running poll was answered and whether it was a whole answer. gRestartAsk: what
+// the loop does once idle (restartTick, the .ino).
+inline RestartAsk gRestartOffer{false, 0};
+inline bool gRestartHeard = false;
+inline portMUX_TYPE gRestartMux = portMUX_INITIALIZER_UNLOCKED;
+inline RestartAsk gRestartAsk{false, 0};
+
+inline void restartAskSet(const RestartAsk &a) {
+  portENTER_CRITICAL(&gRestartMux);
+  gRestartAsk = a;
+  portEXIT_CRITICAL(&gRestartMux);
+}
+
+inline RestartAsk restartAskGet() {
+  portENTER_CRITICAL(&gRestartMux);
+  const RestartAsk a = gRestartAsk;
+  portEXIT_CRITICAL(&gRestartMux);
+  return a;
+}
 
 // Minted keys are hsw_ plus base64url. Anything else is not a console token.
 inline bool consoleLooksLikeToken(const char *tok) {
@@ -364,6 +386,8 @@ inline bool consoleRegister() {
 }
 
 inline void consoleFetchConfigHttp() {
+  gRestartOffer = RestartAsk{false, 0};
+  gRestartHeard = false;
   if (!consoleConfigured()) {
     return;
   }
@@ -396,12 +420,15 @@ inline void consoleFetchConfigHttp() {
       path += report;
     }
   }
+  uint32_t sentBoot = 0;
   {
     // The time on each access point and without Wi-Fi since the start (wifi_ap_time.h; contract #124).
     char aps[kWifiApQueryMax];
-    if (wifiApQuery(aps, sizeof(aps), wifiApSnapshot())) {
+    const auto ap = wifiApSnapshot();
+    if (wifiApQuery(aps, sizeof(aps), ap)) {
       path += aps;
     }
+    sentBoot = ap.boot;
   }
   if (epoch != gConsoleEpoch) {
     return;  // HUECLR while this was built: it may hold the old home's totals, and a new token may follow
@@ -427,6 +454,7 @@ inline void consoleFetchConfigHttp() {
   // Other errors keep the last interval (gConsolePollSec), with no quick retry.
   if (code == HTTP_CODE_NO_CONTENT) {
     // Same rev as NVS: keep it, nothing to parse or hand to the loop.
+    gRestartHeard = true;
     return;
   }
   if (code != HTTP_CODE_OK) {
@@ -448,6 +476,8 @@ inline void consoleFetchConfigHttp() {
   }
   // Whatever the rev: while an update is offered the console answers 200 with an unchanged rev.
   otaParseOffer(body.c_str());
+  gRestartOffer = RestartAsk{restartParse(body.c_str(), sentBoot), sentBoot};
+  gRestartHeard = true;
   // Likewise a `networks` list (applied here, in the console task: opening it is crypto work).
   wifiNetApplyFromBody(body.c_str(), complete, strncmp(consoleUrl(), "https://", 8) == 0);
   if (epoch != gConsoleEpoch || !gConsoleConfigQ) {
@@ -570,10 +600,15 @@ inline void consoleJobTask(void * /*arg*/) {
       gOtaOfferValid = false;
       consoleFetchConfigHttp();
       // The poll's connection is closed and its body is the loop's: the download runs alone.
+      bool otaStarted = false;
       if (consoleConfigured()) {
-        otaMaybeApply();
+        otaStarted = otaMaybeApply();
       }
       gOtaOfferValid = false;
+      // Last. A poll with no whole answer leaves an earlier ask as it was.
+      if (gRestartHeard) {
+        restartAskSet(restartAfterPoll(gRestartOffer.wanted, gRestartOffer.boot, otaStarted));
+      }
     }
   }
 }

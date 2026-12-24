@@ -92,10 +92,13 @@ inline unsigned long gWifiLastInputMs = 0;
 inline char gImprovPendSsid[kWifiSsidMax + 1] = "";
 inline char gImprovPendPass[kWifiPassMax + 1] = "";
 
-// This boot is the chip restart after 60 min without a network: keep the screen dark (night use)
-// and the state machine knows the outage began before.
+// gWifiQuietBoot: this boot keeps the screen dark (night use): the chip restart after 60 min without
+// a network, or one asked from the console while the screen was dark. gWifiOutageBoot: only the
+// first, so the state machine knows the outage began before.
 inline bool gWifiQuietBoot = false;
+inline bool gWifiOutageBoot = false;
 static const uint32_t kWifiRtcMagic = 0x57514254;
+static const uint32_t kWifiRtcDark = 0x4b524144;
 RTC_NOINIT_ATTR static uint32_t gWifiRtcMarker;
 static const unsigned long kWifiJoinFailMinMs = 4000;
 
@@ -324,10 +327,12 @@ inline bool wifiUsbCommitLocked(const WifiList &next) {
 
 // ---------------------------------------------------------------- boot
 
-// The very first thing in setup, before Serial.begin: on the chip restart after an hour without
-// a network the backlight goes off at once (the pad's pull-up would light it).
+// The very first thing in setup, before Serial.begin: on a restart that keeps the screen dark
+// the backlight goes off at once (the pad's pull-up would light it).
 inline void wifiNetQuietCheck() {
-  gWifiQuietBoot = esp_reset_reason() == ESP_RST_SW && gWifiRtcMarker == kWifiRtcMagic;
+  const bool sw = esp_reset_reason() == ESP_RST_SW;
+  gWifiOutageBoot = sw && gWifiRtcMarker == kWifiRtcMagic;
+  gWifiQuietBoot = gWifiOutageBoot || (sw && gWifiRtcMarker == kWifiRtcDark);
   gWifiRtcMarker = 0;
   if (gWifiQuietBoot) {
     displayBl(false);
@@ -353,7 +358,7 @@ inline void wifiNetEarly() {
     }
     gWifiGen++;
   }
-  if (gWifiQuietBoot) {
+  if (gWifiOutageBoot) {
     LOG("wifi: restarted after 60 min without a network, screen stays dark\n");
   }
 }
@@ -598,7 +603,7 @@ inline void wifiNetBegin() {
           c.stale ? " (repaired at boot)" : "", wifiLogSsid(c.ssid).s);
     }
   }
-  gWifiJoin.begin(millis(), gWifiQuietBoot);
+  gWifiJoin.begin(millis(), gWifiOutageBoot);
   // begin() cleared the credentials: the next wifiNetRefreshCreds() must hand them over again,
   // even if an Improv join before this point already set gWifiJoinGen (the list loads in
   // wifiNetEarly since N1).

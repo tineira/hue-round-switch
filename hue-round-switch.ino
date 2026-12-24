@@ -2,7 +2,7 @@
 #include "config.h"
 #include "log.h"
 
-#define FIRMWARE_VERSION "0.19.1"
+#define FIRMWARE_VERSION "0.20.0"
 
 SET_LOOP_TASK_STACK_SIZE(24576);
 
@@ -352,6 +352,34 @@ static void tokenMarkTick() {
   }
 }
 
+// Someone pressed Restart in the console (restart_offer.h): once nothing is under way, and the loop
+// took what that poll brought. Nothing is erased. A dark screen stays dark through the restart.
+static void restartTick(unsigned long now) {
+  const RestartAsk ask = restartAskGet();
+  if (!ask.wanted) {
+    return;
+  }
+  const bool touchQuiet = !gTouchDown && !gTouchPend && !gIdleWakeHold && !gDimDragging && !gTap.wait && !gUiPressed &&
+                          !touchIrqPressed() && (gScreenIdle || now - gIdleLastMs >= kOtaQuietMs);
+  // Someone may be on their way to the Bridge's button (the first 90 s of pairing). Later it only waits.
+  const bool pairing = gHueLink == LINK_PAIRING && millis() - gPairStartMs < kPairFastMs;
+  const bool hueQuiet = hueJobUserIdle() && !gHueWorkerBusy && gHueSnapReqSeq == gHueSnapDoneSeq && !pairing;
+  const bool wifiQuiet = WiFi.status() == WL_CONNECTED && !gWifiJoin.joining() && !gWifiJoin.scanning() &&
+                         !gWifiScanOurs && !usbWifiBusy();
+  const bool consoleQuiet = !consoleJobBusy() && (!gConsoleConfigQ || uxQueueMessagesWaiting(gConsoleConfigQ) == 0);
+  const bool screenQuiet = gUi != UI_UPDATING && gOtaUiPhase.load() == OTA_UI_NONE;
+  if (!restartDue(ask, wifiApSnapshot().boot, touchQuiet && hueQuiet && wifiQuiet && consoleQuiet && screenQuiet)) {
+    return;
+  }
+  LOG("console: restart asked, restarting%s\n", gScreenIdle ? " (dark)" : "");
+  pagesFlushLazy(true);  // the page shown now is the one after the restart
+  if (gScreenIdle) {
+    gWifiRtcMarker = kWifiRtcDark;
+  }
+  delay(50);
+  ESP.restart();
+}
+
 void loop() {
   PERF_LOOP_START();
   gCrumb.pass++;
@@ -383,6 +411,7 @@ void loop() {
   pagesFlushLazy(false);
   CRUMB(CRUMB_OTA);
   otaLoopTick(now);
+  restartTick(now);
   CRUMB(CRUMB_SCREEN);
   applyScreen(now);
   uiQuietTick(now);

@@ -5,6 +5,7 @@
 #include "json_util.h"
 #include "pages.h"
 #include "recipes.h"
+#include "page_target.h"
 
 #include <string>
 #include <vector>
@@ -381,6 +382,51 @@ static void testSinkBasic() {
   CHECK(runSink("{\"errors\":[{\"description\":\"unauthorized user\"}]}", 1).objs.empty());
 }
 
+static void sinkFeed(const std::string &body, size_t step, JsonDataSink *sink) {
+  std::vector<std::string> got;  // the sink counts only what it hands over
+  sink->onObject = collect;
+  sink->ctx = &got;
+  for (size_t i = 0; i < body.size(); i += step) {
+    const std::string part = body.substr(i, step);
+    sink->write(reinterpret_cast<const uint8_t *>(part.data()), part.size());
+  }
+}
+
+// A body cut short hands over whole objects, so only the end of data[] says the list is complete
+// (snapshot.h refuses it otherwise: the console would lose the lights that did not arrive).
+static void testSinkCutBody() {
+  const std::string body =
+      "{\"errors\":[],\"data\":[{\"id\":\"a\",\"metadata\":{\"name\":\"One ] }\"}},{\"id\":\"b\",\"n\":[1,[2]]}]}";
+  const size_t end = body.size() - 1;  // up to and with the ']' that ends data[]
+  for (size_t cut = 0; cut <= body.size(); cut++) {
+    for (size_t step : {size_t(1), size_t(16)}) {
+      JsonDataSink sink;
+      sinkFeed(body.substr(0, cut), step, &sink);
+      CHECK(sink.complete() == (cut >= end));
+      CHECK(!sink.complete() || sink.objects == 2);
+    }
+  }
+  // Many lights, with and without the last one.
+  std::string many = "{\"data\":[";
+  for (int i = 0; i < 300; i++) many += (i ? ",{\"id\":\"l" : "{\"id\":\"l") + std::to_string(i) + "\"}";
+  JsonDataSink all;
+  sinkFeed(many + "]}", 512, &all);
+  CHECK(all.complete() && all.objects == 300);
+  JsonDataSink part;
+  sinkFeed(many, 512, &part);
+  CHECK(!part.complete() && part.objects == 300);
+  // An empty list is complete; an answer without one, or nothing at all, is not. Neither is one whose
+  // actions are cut inside.
+  for (const auto &c : std::vector<std::pair<std::string, bool>>{{"{\"errors\":[],\"data\":[]}", true},
+                                                                  {"{\"errors\":[{\"description\":\"x\"}]}", false},
+                                                                  {"", false},
+                                                                  {"{\"data\":[{\"id\":\"s\",\"actions\":[{\"a\":[1]}", false}}) {
+    JsonDataSink s;
+    sinkFeed(c.first, 1, &s);
+    CHECK(s.complete() == c.second);
+  }
+}
+
 // An object bigger than the buffer is dropped; the ones after it still arrive.
 static void testSinkOversizedObjectDropped() {
   std::string big = "{\"id\":\"big\",\"pad\":\"";
@@ -565,6 +611,76 @@ static void testConfigPollRejects() {
 }
 
 // What pagesSave / recipesSave write to NVS parses back to the same config.
+// The loop's order after a config lands (ui.h, uiTargetConfigTick): new targets move the generation,
+// so a read queued before it is dropped (TIN-2004).
+struct TargetSim {
+  PageTargetWatch watch;
+  uint32_t gen = 1;
+  bool known = false;  // the state a tap would trust
+  void config(const std::string &pages, const std::string &recipes, int rev) {
+    uint32_t got = 0;
+    CHECK(recipesParseConfig(("{\"rev\":" + std::to_string(rev) + ",\"pages\":[" + pages + "],\"recipes\":[" + recipes + "]}").c_str(), &got));
+    if (watch.changed(pageTargetSig(pagesActive()))) {
+      gen++;
+      known = false;
+    }
+  }
+  bool read(const char *page, uint32_t g) {
+    if (!pageReadCurrent(page, g, pagesActiveId(), gen)) return false;
+    known = true;
+    return true;
+  }
+};
+
+static std::string tapOn(const char *page, const char *event, const char *rid, const char *action = "toggle") {
+  return std::string("{\"pageId\":\"") + page + "\",\"event\":\"" + event + "\",\"action\":\"" + action +
+         "\",\"target\":{\"rtype\":\"light\",\"rid\":\"" + rid + "\"}}";
+}
+
+static void testReadAfterTargetsChange() {
+  const std::string pages = "{\"id\":\"p1\",\"name\":\"A\"},{\"id\":\"p2\"}";
+  // Each change of the active page: a one-light tap, its double tap, each side, the ring.
+  struct Case {
+    std::string pagesA, a, pagesB, b;
+  };
+  const std::string ringA = "{\"id\":\"p1\",\"dim\":{\"mode\":\"lights\",\"rids\":[\"l1\"]}}";
+  const std::string ringB = "{\"id\":\"p1\",\"dim\":{\"mode\":\"lights\",\"rids\":[\"l2\"]}}";
+  const std::string sides = tapOn("p1", "left", "l1") + "," + tapOn("p1", "right", "l2");
+  for (const Case &c : {Case{pages, tapOn("p1", "short", "l1"), pages, tapOn("p1", "short", "l2")},
+                        Case{pages, tapOn("p1", "short", "l1"), pages, tapOn("p1", "short", "l1", "on")},
+                        Case{pages, tapOn("p1", "double_click", "l1"), pages, tapOn("p1", "double_click", "l2")},
+                        Case{pages, tapOn("p1", "short", "l1"), pages, ""},
+                        Case{pages, tapOn("p1", "short", "l1"), pages, sides},
+                        Case{pages, sides, pages, tapOn("p1", "left", "l3") + "," + tapOn("p1", "right", "l2")},
+                        Case{pages, sides, pages, tapOn("p1", "left", "l1") + "," + tapOn("p1", "right", "l3")},
+                        Case{pages, sides, pages, tapOn("p1", "left", "l2") + "," + tapOn("p1", "right", "l1")},
+                        Case{ringA, tapOn("p1", "short", "l1"), ringB, tapOn("p1", "short", "l1")},
+                        Case{pages, tapOn("p1", "short", "l1"), "{\"id\":\"p2\"}", tapOn("p2", "short", "l1")}}) {
+    gPageCount = 0;
+    gPageIndex = 0;
+    TargetSim s;
+    s.config(c.pagesA, c.a, 1);
+    CHECK(s.gen == 1);  // the first config is not a change
+    CHECK(s.read("p1", s.gen) && s.known);
+    const uint32_t before = s.gen;
+    s.config(c.pagesB, c.b, 2);
+    CHECK(!s.known);                // the first tap asks the Bridge
+    CHECK(!s.read("p1", before));   // the old light's answer arrives now
+    CHECK(!s.known);
+    CHECK(s.read(pagesActiveId(), s.gen) && s.known);  // the read for the new light counts
+  }
+  // Another page, a name or a theme changed: what is known and the read on its way still hold.
+  gPageCount = 0;
+  gPageIndex = 0;
+  TargetSim s;
+  s.config(pages, tapOn("p1", "short", "l1") + "," + tapOn("p2", "short", "l5"), 1);
+  s.known = true;
+  s.config("{\"id\":\"p1\",\"name\":\"B\",\"theme\":\"ocean\"},{\"id\":\"p2\"}",
+           tapOn("p1", "short", "l1") + "," + tapOn("p2", "short", "l6"), 2);
+  CHECK(s.gen == 1 && s.known && s.read("p1", 1));
+  CHECK(!s.read("p2", 1));
+}
+
 static void testNvsRoundTrip() {
   uint32_t rev = 0;
   gPageCount = 0;
@@ -1120,12 +1236,14 @@ int main() {
   testEachArray();
   testEachTopLevel();
   testSinkBasic();
+  testSinkCutBody();
   testSinkOversizedObjectDropped();
   testSinkSkipsSceneActions();
   testSinkKeepsOtherActions();
   testConfigPoll();
   testConfigPollKeepsActivePage();
   testConfigPollRejects();
+  testReadAfterTargetsChange();
   testNvsRoundTrip();
   testNvsLongestNames();
   testPageFace();
