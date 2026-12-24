@@ -11,6 +11,7 @@
 #include "hue_job.h"
 #include "pages.h"
 #include "recipes.h"
+#include "page_target.h"
 #include "sea.h"
 #include "side_state.h"
 #include "tap_sides.h"
@@ -2908,7 +2909,7 @@ inline void uiReadbackNote(const HueJobResult &r, bool haveState, unsigned long 
 
 inline void uiApplyRefresh(const HueJobResult &r) {
   // A command since this read was queued: its state is newer than the read.
-  if (strcmp(r.pageId, pagesActiveId()) != 0 || r.gen != hueJobGen()) {
+  if (!pageReadCurrent(r.pageId, r.gen, pagesActiveId(), hueJobGen())) {
     return;
   }
   if (gUi != UI_READY && gUi != UI_EMPTY) {
@@ -3069,8 +3070,10 @@ inline void uiSidesEnsure() {
   }
 }
 
-inline void uiOnPageChanged() {
-  gUiPressed = false;
+inline PageTargetWatch gPageTarget;
+
+// Everything the face knows about the page's lights.
+inline void uiForgetState() {
   gLightOn = false;
   gLightOnKnown = false;
   gTapOn = false;
@@ -3088,6 +3091,44 @@ inline void uiOnPageChanged() {
   gSceneName[0] = 0;
   gRefreshAt = false;
   gReadback = RB_NONE;
+}
+
+// A poll gave the active page other targets (page_target.h, TIN-2004): the reads on their way are
+// about the old ones, and so is the state shown, except per light on a page with sides
+// (uiSidesConfigTick did those). Commands already sent still run, once; their results stop painting.
+// Right after a config can land, before touch: the first tap finds no state and asks the Bridge.
+inline void uiTargetConfigTick() {
+  if (!gPageTarget.changed(pageTargetSig(pagesActive()))) {
+    return;
+  }
+  LOGLN("page targets changed: state forgotten");
+  hueJobForgetReads();
+  gNeedHueState = true;
+  if (gSidesLive) {
+    return;
+  }
+  if (gDimDragging) {
+    // The finger was setting a level for the old lights: as in uiSidesConfigTick.
+    gDimDragging = false;
+    gDimHavePct = false;
+    gTouchMode = TOUCH_IDLE;
+    gSwipeDone = true;
+    gTouchGesture = "dim (dropped: lights changed)";
+  }
+  uiForgetState();
+  uiFbCancel();  // the answer it waited for will not be shown
+  if (!gScreenIdle && (gUi == UI_READY || gUi == UI_EMPTY)) {
+    uiUnconfLoadActive();
+  } else {
+    uiUnconfDrop();  // the next Ready face starts the wait (uiUnconfEnsure)
+  }
+  gNeedFullPaint = true;
+}
+
+inline void uiOnPageChanged() {
+  gUiPressed = false;
+  uiForgetState();
+  gPageTarget.changed(pageTargetSig(pagesActive()));  // this is the page's start, not a change
   uiSidesLoadRids();
   hueJobClearPending();
   uiFbCancel();  // the old page's comet or red rim does not follow; uiPaint repaints
@@ -3632,6 +3673,7 @@ inline void uiTouchEndStuck(unsigned long now) {
 // and fires on the new face, as a waiting first tap does.
 inline void uiFaceFlipTick() {
   uiSidesConfigTick();
+  uiTargetConfigTick();
   if (gUi != UI_READY || gUiPainted != UI_READY) {
     return;
   }

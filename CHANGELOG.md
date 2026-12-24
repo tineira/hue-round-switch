@@ -4,6 +4,12 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.20.0 — 2026-12-23
+
+- You can restart the Round from the console, without opening it: press Restart in its details on the Switches page. It restarts at its next check-in and keeps its Wi-Fi, its Bridge, its pages and its settings. If its screen is dark, it stays dark.
+- When you give a page another light in the console, the first tap on that page now looks at the new light first. Before, it could use what it knew about the old light and do the opposite of what you wanted.
+- If the Bridge's answer is cut off while the Round reads your lights, rooms and scenes, the console keeps the last complete list. Before, the lights that had not arrived could disappear from the console.
+
 ### 0.19.1 — 2026-12-23
 
 - When a Wi-Fi access point refuses the switch, for example while it starts again after a power cut, the switch tries the other access points of that network first. This could last up to a day even while the switch was on your home Wi-Fi. Now it ends there about five minutes after the last refusal: if the switch then has to connect again, the signal decides.

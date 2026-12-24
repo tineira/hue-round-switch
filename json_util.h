@@ -716,6 +716,10 @@ class JsonDataSink : public Stream {
     free(buf_);
   }
 
+  // The end of data[] arrived: every object was handed over (except oversized ones). A body cut
+  // short, whatever the transport said, or no buffer to read it with: false.
+  bool complete() const { return buf_ && state_ == kDone; }
+
   size_t write(uint8_t c) override {
     feed(static_cast<char>(c));
     return 1;

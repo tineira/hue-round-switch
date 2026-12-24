@@ -35,6 +35,7 @@
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
 #include "json_util.h"
+#include "restart_offer.h"
 #include "ui.h"
 
 struct OtaOffer {
@@ -253,18 +254,19 @@ inline void otaParseOffer(const char *body) {
 }
 
 inline bool otaShouldStart(const OtaOffer &o) {
-  if (strcmp(o.version, FIRMWARE_VERSION) == 0) {
-    return false;
+  switch (otaGo(o.version, FIRMWARE_VERSION, gOtaBlockedVersion, gOtaFailedVersion, millis() - gOtaFailedMs,
+                kOtaRetryMs)) {
+    case OTA_GO:
+      return true;
+    case OTA_GO_BLOCKED:
+      LOG("ota %s: not retried until reboot\n", o.version);
+      return false;
+    case OTA_GO_WAIT:
+      LOG("ota %s: retry after an hour\n", o.version);
+      return false;
+    default:
+      return false;
   }
-  if (strcmp(o.version, gOtaBlockedVersion) == 0) {
-    LOG("ota %s: not retried until reboot\n", o.version);
-    return false;
-  }
-  if (strcmp(o.version, gOtaFailedVersion) == 0 && millis() - gOtaFailedMs < kOtaRetryMs) {
-    LOG("ota %s: retry after an hour\n", o.version);
-    return false;
-  }
-  return true;
 }
 
 // Asks the loop for the Updating screen. true: the loop took it (phase DOWNLOADING), the screen
@@ -476,22 +478,23 @@ inline bool otaDownload(const OtaOffer &o) {
 }
 
 // After the poll that carried the offer, its connection closed and its body handed to the loop.
-inline void otaMaybeApply() {
+// true: the update was tried and failed (a good one never returns); false: none to try now.
+inline bool otaMaybeApply() {
   if (!gOtaOfferValid) {
-    return;
+    return false;
   }
   gOtaOfferValid = false;
   const OtaOffer o = gOtaOffer;
   if (!otaShouldStart(o)) {
-    return;
+    return false;
   }
   if (!otaAskLoop(o.version)) {
-    return;
+    return false;
   }
   LOG("ota: %s -> %s (%u bytes)\n", FIRMWARE_VERSION, o.version, static_cast<unsigned>(o.size));
   if (!otaDownload(o)) {
     gOtaUiPhase = OTA_UI_FAILED;
-    return;
+    return true;
   }
   Preferences p;
   if (p.begin("ota", false)) {
@@ -503,6 +506,7 @@ inline void otaMaybeApply() {
   gOtaUiPhase = OTA_UI_RESTARTING;
   delay(600);  // the loop paints "Restarting"
   ESP.restart();
+  return true;
 }
 
 // ---------------------------------------------------------------- screen (loop)
