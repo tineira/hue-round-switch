@@ -57,6 +57,9 @@ static const unsigned long kOtaStallMs = 20000;
 // The screen must have been left alone this long before an update starts.
 static const unsigned long kOtaQuietMs = 10000;
 static const unsigned long kOtaAskWaitMs = 2000;
+// For the Bridge request in flight to end, before the download. Usually a second; one that fails
+// slowly (connect, handshake, a second attempt) can take longer, and then the memory check decides.
+static const unsigned long kOtaHueWaitMs = 20000;
 static const unsigned long kOtaFailShowMs = 2000;
 
 inline bool gOtaOfferValid = false;  // set by the poll that carried `ota`
@@ -491,8 +494,16 @@ inline bool otaMaybeApply() {
   if (!otaAskLoop(o.version)) {
     return false;
   }
+  // The Bridge connection stays open up to a minute after its last request, and the register before
+  // this poll has just used it: two TLS sessions do not fit in the internal RAM. No touch reaches
+  // the page while the Updating screen is on, so nothing waits for the Bridge.
+  OtaHeapLow held{SIZE_MAX, SIZE_MAX, SIZE_MAX};
+  otaHeapSample(&held, "before the hold");
+  const bool closed = hueWorkerHold(kOtaHueWaitMs);
+  LOG("ota: Bridge connection %s\n", closed ? "closed" : "still busy");
   LOG("ota: %s -> %s (%u bytes)\n", FIRMWARE_VERSION, o.version, static_cast<unsigned>(o.size));
   if (!otaDownload(o)) {
+    hueWorkerRelease();
     gOtaUiPhase = OTA_UI_FAILED;
     return true;
   }

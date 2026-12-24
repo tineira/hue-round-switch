@@ -1198,6 +1198,11 @@ inline bool hueLinkDue() { return (long)(millis() - gLinkNextMs) >= 0; }
 // the loop's light sleep gate (power.h, TIN-1774), which must never freeze the worker mid-call.
 inline std::atomic<bool> gHueWorkerBusy{false};
 
+// An update's download needs the RAM of the kept-alive Bridge connection (ota.h): while held, the
+// worker keeps it closed and makes no request. gHueHeld: it is closed.
+// (gHueHold itself is in hue.h: requests check it too.)
+inline std::atomic<bool> gHueHeld{false};
+
 inline void hueWorkerPass() {
   // Power management (pm_lock.h): the pass (TLS, mDNS, a snapshot stream) runs at full speed and
   // the chip does not light-sleep inside it. The idle pass at READY holds it for microseconds.
@@ -1207,6 +1212,11 @@ inline void hueWorkerPass() {
     ~Busy() { gHueWorkerBusy = false; }
   } busy;
   for (uint8_t guard = 0; guard < 64; guard++) {
+    if (gHueHold) {
+      hueConnClose();
+      gHueHeld = true;
+      return;  // what is queued waits for the release
+    }
     hueLinkCheckEvents();
     if (gWifiStaForgotten || WiFi.status() != WL_CONNECTED) {
       hueConnClose();
@@ -1254,6 +1264,9 @@ inline void hueWorkerPass() {
 }
 
 inline uint32_t hueWorkerWaitMs() {
+  if (gHueHold) {
+    return 5000;  // the release wakes it
+  }
   // Wi-Fi down: nothing to do until the loop notifies the Wi-Fi up edge.
   if (gWifiStaForgotten || WiFi.status() != WL_CONNECTED) {
     return 1000;
@@ -1266,6 +1279,24 @@ inline uint32_t hueWorkerWaitMs() {
     return left > 1000 ? 1000 : static_cast<uint32_t>(left);
   }
   return 5000;
+}
+
+// Console task: hold the worker for a download. false: still inside a request after waitMs (the
+// hold stays, and takes effect at its end).
+inline bool hueWorkerHold(uint32_t waitMs) {
+  gHueHeld = false;
+  gHueHold = true;
+  hueJobNotify();
+  const unsigned long t0 = millis();
+  while (!gHueHeld && millis() - t0 < waitMs) {
+    delay(10);
+  }
+  return gHueHeld;
+}
+
+inline void hueWorkerRelease() {
+  gHueHold = false;
+  hueJobNotify();
 }
 
 // Any task: the worker has nothing to do (no pass running, no user, refresh or snapshot job

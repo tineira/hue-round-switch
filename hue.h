@@ -138,6 +138,11 @@ inline void hueNoteAuth(int code, const String *body, bool withKey) {
 // so setInsecure() skips validating that CA (LAN only, not cloud).
 static const unsigned long kHueConnIdleMs = 60000;
 
+// An update is about to download or downloading (hue_job.h, hueWorkerHold): no new Bridge request,
+// also not the next one of a pass that makes several. Not an answer from the Bridge, so the link
+// state stays as it is.
+inline std::atomic<bool> gHueHold{false};
+
 inline YieldTlsClient *gHueTls = nullptr;
 inline HTTPClient *gHueConnHttp = nullptr;
 inline String gHueConnHost;
@@ -172,6 +177,9 @@ inline bool hueUrlHost(const String &url, String *host) {
 // fails fast with a negative code; that case is retried once on a fresh connection.
 inline int hueConnRequest(const String &url, const char *method, const char *body, String *response,
                           Stream *sink, int timeoutMs) {
+  if (gHueHold) {
+    return -1;
+  }
   if (!gHueTls) {
     gHueTls = new YieldTlsClient();
     gHueTls->setInsecure();
@@ -263,6 +271,9 @@ inline int hueConnRequest(const String &url, const char *method, const char *bod
 inline int hueHttpOnce(const String &url, const char *method, const char *body, String *response, bool insecure,
                        int timeoutMs = 8000) {
   hueConnClose();
+  if (gHueHold) {
+    return -1;
+  }
   YieldTlsClient client;
   if (insecure) {
     client.setInsecure();

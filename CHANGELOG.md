@@ -4,6 +4,11 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.20.1 — 2026-12-23
+
+- Important: if this update stops with "not enough memory", install it over USB from Setup. The later ones no longer stop for that reason.
+- An update from Switches no longer stops with "not enough memory" because the switch had just talked to your Bridge. It closes that connection first, and opens it again if the update fails.
+
 ### 0.20.0 — 2026-12-23
 
 - You can restart the Round from the console, without opening it: press Restart in its details on the Switches page. It restarts at its next check-in and keeps its Wi-Fi, its Bridge, its pages and its settings. If its screen is dark, it stays dark.
