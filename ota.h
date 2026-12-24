@@ -47,10 +47,9 @@ struct OtaOffer {
 
 // Retry a failed offer at most this often; size and sha block that version until reboot.
 static const unsigned long kOtaRetryMs = 60UL * 60UL * 1000UL;
-// Internal RAM needed to start (mbedtls allocates internal RAM on this core). Measured in the
-// Downgrade test (ota-round spec §7): the TLS session plus the 4 KB write buffer took ~57 KB in
-// all, its largest piece ~17 KB. Right after a restart the free RAM is fragmented (134 KB free,
-// largest block 47 KB), so the check is on both, with room, not on one large block.
+// Internal RAM needed to start. With the TLS record buffers in PSRAM (tls_mem.h) a download takes
+// ~23 KB. The limits are for the fallback, all of it in internal RAM: ~57 KB, largest piece ~17 KB
+// (Downgrade test, ota-round spec §7). Free RAM can be fragmented, so the check is on both.
 static const size_t kOtaMinFree = 80 * 1024;
 static const size_t kOtaMinBlock = 24 * 1024;
 static const unsigned long kOtaStallMs = 20000;
@@ -495,8 +494,9 @@ inline bool otaMaybeApply() {
     return false;
   }
   // The Bridge connection stays open up to a minute after its last request, and the register before
-  // this poll has just used it: two TLS sessions do not fit in the internal RAM. No touch reaches
-  // the page while the Updating screen is on, so nothing waits for the Bridge.
+  // this poll has just used it. Closed for the download: its RAM is free, also where the TLS buffers
+  // had to stay in internal RAM (tls_mem.h), and the Bridge takes no air time. No touch reaches the
+  // page while the Updating screen is on, so nothing waits for the Bridge.
   OtaHeapLow held{SIZE_MAX, SIZE_MAX, SIZE_MAX};
   otaHeapSample(&held, "before the hold");
   const bool closed = hueWorkerHold(kOtaHueWaitMs);
