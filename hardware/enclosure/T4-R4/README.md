@@ -2,7 +2,7 @@
 
 **Mechanically validated on two assembled switches.** Both units worked with the white PLA body and recessed cover. The display fit, USB-C access, antenna route, inserts and cover worked together.
 
-**For new prints, use the [validated R4.1 profile](../T4-R4.1/).** It uses the same parts, fasteners and assembly instructions. The original R4 print left some loose strands under supported surfaces. They did not affect operation.
+**For new prints, use the [R4.2 enclosure](../T4-R4.2/).** It moves the antenna slot and keeps the same cover and fasteners. The original R4 print left some loose strands under supported surfaces. They did not affect operation.
 
 ![White enclosure with round glass and rear USB-C opening](Assembled.png)
 
