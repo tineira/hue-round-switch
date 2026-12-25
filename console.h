@@ -419,6 +419,10 @@ inline void consoleFetchConfigHttp() {
     if (wifiTxQuery(report, sizeof(report), joined, gWifiTxApplied, gWifiTxLimitPub)) {
       path += report;
     }
+    // The battery level (battery_level.h; contract #126).
+    if (battQuery(report, sizeof(report), gBattReportPct.load())) {
+      path += report;
+    }
   }
   uint32_t sentBoot = 0;
   {
