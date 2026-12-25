@@ -1,6 +1,6 @@
 # Round tabletop enclosure · T4 R4.1
 
-**Official print profile, validated on a physical print.** The finish was good. The supports took some effort to remove and came out successfully. R4.1 keeps the [R4 geometry](../T4-R4/) and changes three support settings.
+**Previous profile, validated on a physical print.** For new prints, use [R4.2](../T4-R4.2/) with the relocated antenna slot. The finish was good. The supports took some effort to remove and came out successfully. R4.1 keeps the [R4 geometry](../T4-R4/) and changes three support settings.
 
 ![White tabletop switch with recessed USB-C opening](../T4-R4/Assembled.png)
 

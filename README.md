@@ -8,8 +8,8 @@ The contract this firmware implements lives in the console repo: `hue-switch-con
 
 ## Tabletop enclosure
 
-Use the [T4 R4.1 enclosure](hardware/enclosure/T4-R4.1/) for new prints.
-The validated OrcaSlicer profile uses the original R4 parts with revised support settings.
+Use the [T4 R4.2 enclosure](hardware/enclosure/T4-R4.2/) for new prints.
+The antenna slot now sits behind the paired posts. Reuse your R4 cover with the body-only print.
 The guide links to the STL files, printer-specific G-code, 3D viewer and assembly instructions.
 
 ## Setup
