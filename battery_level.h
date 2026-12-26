@@ -1,7 +1,10 @@
 #pragma once
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <atomic>
 
 // Battery level (TIN-1771): the LiPo on the Round Display's JST connector, read on D0 through the
 // Round's divider. Pure: no Arduino or hardware headers, so the host tests include it
@@ -71,9 +74,9 @@ inline float battSmoothMv(float smooth, int mv, bool first) {
 
 // The level to show: it follows pct only when pct is kBattHystPct or more away, so a reading
 // that wobbles by one point at a threshold does not flicker the sign. Unknown (-1) on either
-// side is taken at once.
+// side is taken at once, and so is 100: from 99 it could never get there.
 inline int battHyst(int shown, int pct) {
-  if (shown < 0 || pct < 0) {
+  if (shown < 0 || pct < 0 || pct == 100) {
     return pct;
   }
   const int d = pct > shown ? pct - shown : shown - pct;
@@ -224,3 +227,31 @@ inline int gBattWakeMv = -1;
 inline int gBattWakePct = -1;
 inline int gBattTimerWakes = 0;
 inline int gBattTouchWakes = 0;
+
+// --- Report (contract tineira/hue-switch-console#126) ---
+
+// The level for the poll's `battery`, -1 to leave it out: no battery read, or a computer on USB (the
+// reading is too high while it charges). A charger cannot be told from the battery. The loop writes
+// it, the console task reads it.
+inline std::atomic<int8_t> gBattReportPct{-1};
+
+inline int8_t battReportPct(int shown, bool onBattery) {
+  return onBattery && shown >= 0 && shown <= 100 ? static_cast<int8_t>(shown) : -1;
+}
+
+// `&battery=…` into `out`, or "" without a level. false: `out` is too small, with `out` empty.
+inline bool battQuery(char *out, size_t size, int pct) {
+  if (!out || size == 0) {
+    return false;
+  }
+  out[0] = '\0';
+  if (pct < 0 || pct > 100) {
+    return true;
+  }
+  const int n = snprintf(out, size, "&battery=%d", pct);
+  if (n < 0 || static_cast<size_t>(n) >= size) {
+    out[0] = '\0';
+    return false;
+  }
+  return true;
+}

@@ -652,7 +652,213 @@ static void testPollRetry() {
   CHECK(pollDue(30000, 0, 30000, 60, 0));
 }
 
+// TIN-2003: a ceiling of `ceiling` learned at battery level `pct`, signal -42 dBm.
+static WifiTx learnedAt(uint32_t now, int pct, uint8_t ceiling) {
+  WifiTx t;
+  t.floor = ceiling + 1;
+  t.floorAt = now;
+  wifiTxStep(t, now, -42, true);
+  CHECK(!wifiTxOnDrop(t, now, true, 6, pct));
+  CHECK(wifiTxOnDrop(t, now + 1000, true, 6, pct));
+  CHECK(t.ceiling == ceiling);
+  CHECK(t.ceilingPct == pct);
+  return t;
+}
+
+// Reads `pct` every 10 s for `ms`. Returns whether the ceiling was cleared.
+static bool readFor(WifiTx &t, uint32_t &now, int pct, uint32_t ms) {
+  bool cleared = false;
+  for (uint32_t at = 0; at <= ms; at += 10000) {
+    cleared = wifiTxChargeStep(t, now, pct) || cleared;
+    now += 10000;
+  }
+  return cleared;
+}
+
+static void testChargeClears() {
+  const uint32_t kMin = 60000;
+  struct Case {
+    int learned, reads;
+    bool clears;
+  };
+  for (const Case &c : {Case{25, 35, true}, Case{25, 34, false}, Case{25, 30, false}, Case{84, 94, true},
+                        Case{84, 93, false}, Case{90, 100, true}, Case{95, 99, false}, Case{95, 100, true},
+                        Case{0, 10, true}}) {
+    uint32_t now = 5000;
+    WifiTx t = learnedAt(now, c.learned, 1);
+    CHECK(!readFor(t, now, c.learned, 5 * kMin));
+    CHECK(readFor(t, now, c.reads, 31 * kMin) == c.clears);
+    CHECK((t.ceiling == kWifiTxFull) == c.clears);
+  }
+  // A short plug-in: 29 minutes at the mark, then back below. Again later: the time starts over.
+  uint32_t now = 5000;
+  WifiTx s = learnedAt(now, 50, 1);
+  CHECK(!readFor(s, now, 50, kMin));
+  CHECK(!readFor(s, now, 100, 29 * kMin));
+  CHECK(!readFor(s, now, 52, kMin));
+  CHECK(!readFor(s, now, 100, 29 * kMin));
+  CHECK(s.ceiling == 1);
+  CHECK(readFor(s, now, 100, 2 * kMin));
+  // Learned on a full battery: 100 that never went below is not a charge.
+  now = 5000;
+  WifiTx f = learnedAt(now, 100, 1);
+  CHECK(!readFor(f, now, 100, 120 * kMin));
+  CHECK(!readFor(f, now, 98, kMin));
+  CHECK(readFor(f, now, 100, 31 * kMin));
+  // No battery level when it was learned, or none now: never by a charge.
+  now = 5000;
+  WifiTx u = learnedAt(now, -1, 1);
+  CHECK(!readFor(u, now, 100, 60 * kMin));
+  WifiTx g = learnedAt(now, 30, 1);
+  CHECK(!readFor(g, now, 30, kMin));
+  CHECK(!readFor(g, now, 60, 20 * kMin));
+  CHECK(!readFor(g, now, -1, kMin));
+  CHECK(!readFor(g, now, 60, 20 * kMin));
+  // Lowered again at another level: that level counts, and the charge starts over.
+  now = 5000;
+  WifiTx l = learnedAt(now, 60, 1);
+  CHECK(!readFor(l, now, 60, kMin));
+  l.level = 1;
+  l.sig = 0;
+  wifiTxOnDrop(l, now, true, 6, 40);
+  l.level = 1;
+  CHECK(wifiTxOnDrop(l, now + 1000, true, 6, 40));
+  CHECK(l.ceiling == 0);
+  CHECK(l.ceilingPct == 40);
+  CHECK(!readFor(l, now, 40, kMin));
+  CHECK(readFor(l, now, 50, 31 * kMin));
+  // No ceiling: nothing to clear, whatever the battery does.
+  WifiTx n;
+  CHECK(!readFor(n, now, 10, kMin));
+  CHECK(!readFor(n, now, 100, 60 * kMin));
+  // Half an hour without a reading (no network) is not half an hour at the mark.
+  now = 5000;
+  WifiTx p = learnedAt(now, 30, 1);
+  CHECK(!readFor(p, now, 30, kMin));
+  CHECK(!readFor(p, now, 60, kMin));
+  now += 40 * kMin;
+  CHECK(!readFor(p, now, 60, 20 * kMin));
+  CHECK(readFor(p, now, 60, 11 * kMin));
+  // Across the millis() wrap.
+  now = 0xFFFFFFFFu - 10 * kMin;
+  WifiTx w = learnedAt(now, 20, 1);
+  CHECK(!readFor(w, now, 20, kMin));
+  CHECK(readFor(w, now, 80, 31 * kMin));
+}
+
+static void testKeepLowWithCeiling() {
+  // Round 1: a limit of 14 dBm and a strong signal. Two failures stay at 8.5 dBm; a third within the
+  // quiet time says the access point does not hear it.
+  uint32_t now = 1000;
+  WifiTx t = learnedAt(now, 80, 1);
+  CHECK(wifiTxStep(t, now + 2000, -42, true) == 0);
+  wifiTxOnFailure(t, now + 100000, true);
+  CHECK(wifiTxStep(t, now + 101000, -42, true) == 0);
+  wifiTxOnFailure(t, now + 130000, true);  // within a minute: the same one
+  wifiTxOnFailure(t, now + 200000, true);
+  CHECK(wifiTxStep(t, now + 201000, -42, true) == 0);
+  wifiTxOnFailure(t, now + 300000, true);
+  CHECK(wifiTxStep(t, now + 301000, -42, true) == 1);
+  // Back to the lowest after the quiet time. This access point is known now: one failure raises.
+  CHECK(wifiTxStep(t, now + 300000 + kWifiTxQuietMs, -42, true) == 0);
+  wifiTxOnFailure(t, now + 400000 + kWifiTxQuietMs, true);
+  CHECK(wifiTxStep(t, now + 401000 + kWifiTxQuietMs, -42, true) == 1);
+  // Another access point starts with its own count; the first one is remembered.
+  const uint8_t a[6] = {1, 0, 0, 0, 0, 1};
+  const uint8_t b[6] = {1, 0, 0, 0, 0, 2};
+  WifiTx r = learnedAt(now, 80, 1);
+  wifiTxOnAssociated(r, now + 2000, -42, a);
+  for (uint32_t i = 1; i <= 3; i++) {
+    wifiTxStep(r, now + i * 100000, -42, true);
+    wifiTxOnFailure(r, now + i * 100000 + 1, true);
+  }
+  CHECK(r.lowNotHeard);
+  wifiTxOnAssociated(r, now + 400000, -42, b);
+  CHECK(!r.lowNotHeard);
+  wifiTxOnFailure(r, now + 500000, true);
+  CHECK(wifiTxStep(r, now + 501000, -42, true) == 0);
+  wifiTxOnAssociated(r, now + 600000, -42, a);
+  CHECK(r.lowNotHeard);
+  // Forgotten after a day.
+  wifiTxStep(r, now + 300001 + kWifiTxCeilingRetryMs, -42, true);
+  CHECK(!r.lowNotHeard);
+  // Drops count the same way.
+  WifiTx d = learnedAt(now, 80, 1);
+  for (uint32_t i = 1; i <= 3; i++) {
+    CHECK(wifiTxStep(d, now + i * 200000, -42, true) == 0);
+    CHECK(!wifiTxOnDrop(d, now + i * 200000 + 1, true, 6, 80));
+  }
+  CHECK(wifiTxStep(d, now + 700000, -42, true) == 1);
+  CHECK(d.ceiling == 1);
+  // Drops 100 s apart: three are enough.
+  WifiTx c = learnedAt(now, 80, 1);
+  for (uint32_t i = 1; i <= 3; i++) {
+    wifiTxStep(c, now + i * 100000, -42, true);
+    wifiTxOnDrop(c, now + i * 100000 + 1, true, 200, 80);
+  }
+  CHECK(c.lowNotHeard);
+  // A join that only got through at 14 dBm stays there, on a known and on a new access point.
+  WifiTx j = learnedAt(now, 80, 1);
+  const uint8_t home[6] = {1, 0, 0, 0, 0, 9};
+  wifiTxOnAssociated(j, now + 2000, -50, home, 1);
+  CHECK(wifiTxStep(j, now + 3000, -50, true) == 1);
+  WifiTx k = learnedAt(now, 80, 1);
+  wifiTxOnAssociated(k, now + 2000, -50, home);
+  CHECK(wifiTxStep(k, now + 3000, -50, true) == 0);
+  wifiTxOnAssociated(k, now + 60000, -50, home, 1);
+  CHECK(wifiTxStep(k, now + 61000, -50, true) == 1);
+  // The same access point with a stronger signal than before the join: judged by the signal now.
+  WifiTx e = learnedAt(now, 80, 1);
+  wifiTxOnAssociated(e, now + 2000, -65, home);
+  wifiTxStep(e, now + 3000, -65, true);
+  wifiTxOnAssociated(e, now + 60000, -50, home, 1);
+  CHECK(wifiTxStep(e, now + 61000, -50, true) == 1);
+  // And weaker than before: its own level, no mark.
+  WifiTx w = learnedAt(now, 80, 1);
+  wifiTxOnAssociated(w, now + 2000, -50, home);
+  wifiTxStep(w, now + 3000, -50, true);
+  wifiTxOnAssociated(w, now + 60000, -65, home, 1);
+  CHECK(!w.lowNotHeard);
+  // The Bridge alone keeps failing while the lowest level is kept: noted once a minute, and the
+  // third note, two minutes after the first, raises the power.
+  WifiTx h = learnedAt(now, 80, 1);
+  std::atomic<bool> hue{false};
+  std::atomic<bool> console{false};
+  gWifiTxFailNoted.store(false);
+  uint32_t raisedAt = 0;
+  for (uint32_t at = 100000; at <= 400000 && !raisedAt; at += 5000) {
+    wifiTxNoteRequest(hue, console, -1, true, at);
+    if (gWifiTxFailNoted.exchange(false)) {
+      wifiTxOnFailure(h, at, true);
+    }
+    const uint8_t level = wifiTxStep(h, at, -42, true);
+    gWifiTxLowHeld.store(wifiTxLowHeld(h, true));
+    raisedAt = level > 0 ? at : 0;
+  }
+  CHECK(raisedAt >= 220000 && raisedAt <= 230000);
+  CHECK(!gWifiTxLowHeld.load());
+  // A limit of 8.5 dBm: nothing more to give, so no extra notes.
+  WifiTx z = learnedAt(now, 80, 0);
+  wifiTxStep(z, now + 2000, -42, true);
+  CHECK(!wifiTxLowHeld(z, true));
+  // A weaker signal: a failure still raises, up to the limit.
+  WifiTx m = learnedAt(now, 80, 1);
+  wifiTxOnFailure(m, now + 100000, true);
+  CHECK(wifiTxStep(m, now + 101000, -65, true) == 1);
+  // On USB from a computer: as without a limit.
+  WifiTx u = learnedAt(now, 80, 1);
+  wifiTxOnFailure(u, now + 100000, false);
+  CHECK(wifiTxStep(u, now + 101000, -42, false) >= 1);
+  // No limit: the first failure raises, as before.
+  WifiTx n;
+  wifiTxStep(n, now, -42, true);
+  wifiTxOnFailure(n, now + 1000, true);
+  CHECK(wifiTxStep(n, now + 2000, -42, true) == 1);
+}
+
 int main() {
+  testChargeClears();
+  testKeepLowWithCeiling();
   testReportDrops();
   testReportQuery();
   testSignalLevel();

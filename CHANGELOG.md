@@ -4,6 +4,12 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.21.0 — 2026-12-24
+
+- The switch now tells the console its battery level at each check-in, so you can see there which Round needs a charge. While it sees a computer on USB it leaves the level out, because it reads too high. On a phone charger it can still read too high.
+- When a weak battery made the switch limit its Wi-Fi power, charging it now removes that limit, on a computer or a charger: once the battery reads clearly higher than when the limit was set (10 points, or full) for 30 minutes. Before, the limit stayed until the next day or a restart.
+- With that limit and a good Wi-Fi signal, the first failed request no longer raises the Wi-Fi power, which could make a weak battery drop the connection again. It rises after several failures.
+
 ### 0.20.2 — 2026-12-24
 
 - The switch keeps much more of its fast memory free while it talks to your Bridge and to the console at the same time, for example right after it starts. You should not notice a difference.

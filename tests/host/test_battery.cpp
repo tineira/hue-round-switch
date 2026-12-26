@@ -4,6 +4,7 @@
 #include "battery_level.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static int gFailures = 0;
 static int gChecks = 0;
@@ -85,6 +86,8 @@ static void testHyst() {
   CHECK_EQ(battHyst(21, 19), 19);  // two points: follows
   CHECK_EQ(battHyst(19, 21), 21);
   CHECK_EQ(battHyst(40, -1), -1);  // the battery went away: unknown at once
+  CHECK_EQ(battHyst(99, 100), 100);  // full is reached from one point below
+  CHECK_EQ(battHyst(100, 99), 100);  // and does not flicker
   // A reading that wobbles 20/21/20/21 from 21 never shows the sign.
   int shown = 21;
   for (int i = 0; i < 10; i++) {
@@ -260,7 +263,28 @@ static void testFillLook() {
   CHECK(!battFillSignLook(false, white, red, rgb(0x202020)).chip);
 }
 
+static void testReport() {
+  CHECK_EQ(battReportPct(64, true), 64);
+  CHECK_EQ(battReportPct(0, true), 0);
+  CHECK_EQ(battReportPct(100, true), 100);
+  CHECK_EQ(battReportPct(-1, true), -1);   // no battery read
+  CHECK_EQ(battReportPct(64, false), -1);  // a computer on USB
+  char q[16];
+  CHECK(battQuery(q, sizeof(q), 6));
+  CHECK_EQ(strcmp(q, "&battery=6"), 0);
+  CHECK(battQuery(q, sizeof(q), 100));
+  CHECK_EQ(strcmp(q, "&battery=100"), 0);
+  CHECK(battQuery(q, sizeof(q), -1));
+  CHECK_EQ(q[0], 0);
+  CHECK(battQuery(q, sizeof(q), 101));
+  CHECK_EQ(q[0], 0);
+  char small[10];
+  CHECK(!battQuery(small, sizeof(small), 64));
+  CHECK_EQ(small[0], 0);
+}
+
 int main() {
+  testReport();
   testPct();
   testSmooth();
   testHyst();
