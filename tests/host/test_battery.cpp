@@ -39,12 +39,29 @@ static void testPct() {
   for (int i = 0; i < kBattCurvePts; i++) {
     CHECK_EQ(battPctFromCellMv((float)kBattCurve[i].cellMv), kBattCurve[i].pct);
   }
-  CHECK_EQ(battPctFromCellMv(3900.0f), 57);
-  CHECK_EQ(battPctFromCellMv(3750.0f), 19);
-  CHECK_EQ(battPctFromCellMv(3660.0f), 9);
-  // Between points: linear (3.99 V = 83, 4.12 V = 100: 4.02 V is about 87).
-  CHECK_EQ(battPctFromCellMv(4020.0f), 87);
-  CHECK_EQ(battPctFromMv(1995), 87);  // 1995 mV at the pin is 4.02 V at the cell
+  CHECK_EQ(battPctFromCellMv(3950.0f), 68);
+  CHECK_EQ(battPctFromCellMv(3750.0f), 22);
+  CHECK_EQ(battPctFromCellMv(3650.0f), 9);
+  // Between points: linear (3.82 V = 48, 3.95 V = 68: 3.885 V is 58).
+  CHECK_EQ(battPctFromCellMv(3885.0f), 58);
+  CHECK_EQ(battPctFromMv(1995), 98);  // 1995 mV at the pin is 4.02 V at the cell
+  // The 132.7 h discharge it was measured in (TIN-2090): hours since the unplug at which each
+  // voltage was first read. The level is the share of the time left, 100 to 2.5 (the stop),
+  // within 4 points.
+  static const struct { float cellMv, hours; } kRun[] = {
+      {4001, 7.7f},   {3988, 18.2f},  {3974, 26.7f},  {3957, 42.2f},  {3943, 47.2f},  {3922, 50.2f},
+      {3902, 54.7f},  {3880, 57.7f},  {3856, 62.2f},  {3833, 67.7f},  {3812, 72.7f},  {3805, 78.7f},
+      {3798, 83.2f},  {3788, 89.7f},  {3776, 95.2f},  {3764, 100.2f}, {3754, 104.2f}, {3746, 107.2f},
+      {3730, 109.7f}, {3714, 112.2f}, {3695, 115.2f}, {3675, 120.2f}, {3645, 124.2f}, {3585, 130.2f},
+      {3544, 132.7f}};
+  for (const auto &r : kRun) {
+    const float want = 2.5f + 97.5f * (1.0f - r.hours / 132.7f);
+    const float d = (float)battPctFromCellMv(r.cellMv) - want;
+    if (d < -4.0f || d > 4.0f) {
+      fprintf(stderr, "  %.0f mV: %d, want %.1f\n", r.cellMv, battPctFromCellMv(r.cellMv), want);
+    }
+    CHECK(d >= -4.0f && d <= 4.0f);
+  }
   // Clamped at both ends; full on USB reads 100.
   CHECK_EQ(battPctFromCellMv(4120.0f), 100);
   CHECK_EQ(battPctFromCellMv(4350.0f), 100);
@@ -52,13 +69,13 @@ static void testPct() {
   CHECK_EQ(battPctFromCellMv(3000.0f), 0);
   CHECK_EQ(battPctFromMv(pinFor(4250.0f)), 100);
   CHECK_EQ(battPctFromMv(pinFor(3200.0f)), 0);
-  // The thresholds on this curve: the sign at about 3.75 V, red at about 3.67 V, "Charge
+  // The thresholds on this curve: the sign at about 3.73 V, red at about 3.66 V, "Charge
   // battery" at about 3.55 V.
-  CHECK_EQ(battPctFromCellMv(3753.0f), kBattSignPct);
-  CHECK(battPctFromCellMv(3740.0f) < kBattSignPct);
-  CHECK_EQ(battPctFromCellMv(3670.0f), kBattWarnPct);
-  CHECK(battPctFromCellMv(3680.0f) > kBattWarnPct);
-  CHECK_EQ(battPctFromCellMv(3548.0f), kBattEmptyPct);
+  CHECK_EQ(battPctFromCellMv(3733.0f), kBattSignPct);
+  CHECK(battPctFromCellMv(3720.0f) < kBattSignPct);
+  CHECK_EQ(battPctFromCellMv(3657.0f), kBattWarnPct);
+  CHECK(battPctFromCellMv(3667.0f) > kBattWarnPct);
+  CHECK_EQ(battPctFromCellMv(3550.0f), kBattEmptyPct);
   CHECK(battPctFromCellMv(3560.0f) > kBattEmptyPct);
   // Monotonic from empty to full.
   int last = 0;

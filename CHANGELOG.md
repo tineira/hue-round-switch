@@ -4,6 +4,11 @@ User-facing release notes for the Round switch. One `### <version> — <date>` h
 
 Start a bullet with `Important: ` when the person must know or do something before or right after updating (a button to press, a setting to redo). The console shows those first, with an Important label, when Setup offers the update. Do not use it for new features.
 
+### 0.21.1 — 2026-12-30
+
+- The battery percentage now follows how long the switch really lasts on a charge, measured over a full charge of five and a half days. Before, it fell too fast in the first hours. Right after this update the percentage can change by a few points, up to about 10 with the battery nearly full; the battery itself lasts the same.
+- The low-battery sign now appears about a day before the switch stops, and turns red about 10 hours before. The switch stops at the same battery charge as before.
+
 ### 0.21.0 — 2026-12-24
 
 - The switch now tells the console its battery level at each check-in, so you can see there which Round needs a charge. While it sees a computer on USB it leaves the level out, because it reads too high. On a phone charger it can still read too high.

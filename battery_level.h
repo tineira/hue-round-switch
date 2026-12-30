@@ -17,17 +17,20 @@
 // this to pin mV / cell mV.
 inline constexpr float kBattPinPerCell = 0.4963f;
 // Cell mV (as read under load) to percent, highest first; linear between points. Measured on
-// Tomas's board in a full discharge on battery (2026-12-17): constant draw, so the real charge is
-// the share of active time left (353 min from 4.12 V off the charger to "Charge battery", about
-// 3.57 V at rest by then). Measured at a ~130 mA draw: measure it again after TIN-1774 lowers the
-// draw, as less sag shifts the curve up. At or above the first point is 100%.
+// Tomas's board in a full discharge on battery at the light-sleep draw (2026-12-24 to 12-30,
+// TIN-2090): 132.7 h from a full charge to "Charge battery" (3.55 V), in normal use. The percent is
+// the share of that time left. The voltages come from the levels the console kept, through the
+// curve before this one, so they are good to about half an hour. The draw was not constant, so
+// expect a few points of error. The points under 3.6 V set where the switch stops: the same
+// voltage as before, within a few mV. At or above the first point is 100%. The history in the
+// console from before 0.21.1 is in the old percent. Measure it again when the draw changes.
 struct BattCurvePt {
   int cellMv;
   int pct;
 };
 inline constexpr BattCurvePt kBattCurve[] = {
-    {4120, 100}, {3990, 83}, {3900, 57}, {3830, 45}, {3790, 33}, {3760, 23}, {3750, 19},
-    {3710, 14},  {3690, 12}, {3660, 9},  {3570, 6},  {3540, 2},  {3470, 0}};
+    {4120, 100}, {4015, 98}, {3950, 68}, {3820, 48}, {3780, 31}, {3750, 22},
+    {3690, 15},  {3650, 9},  {3570, 5},  {3540, 2},  {3470, 0}};
 inline constexpr int kBattCurvePts = sizeof(kBattCurve) / sizeof(kBattCurve[0]);
 // Below this the pin is not connected to a battery (the Round's switch OFF, or a floating pad):
 // no level is known, so nothing is shown and the switch never stops for an empty battery.
