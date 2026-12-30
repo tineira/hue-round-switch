@@ -19,11 +19,12 @@ inline constexpr float kBattPinPerCell = 0.4963f;
 // Cell mV (as read under load) to percent, highest first; linear between points. Measured on
 // Tomas's board in a full discharge on battery at the light-sleep draw (2026-12-24 to 12-30,
 // TIN-2090): 132.7 h from a full charge to "Charge battery" (3.55 V), in normal use. The percent is
-// the share of that time left. The voltages come from the levels the console kept, through the
-// curve before this one, so they are good to about half an hour. The draw was not constant, so
-// expect a few points of error. The points under 3.6 V set where the switch stops: the same
-// voltage as before, within a few mV. At or above the first point is 100%. The history in the
-// console from before 0.21.1 is in the old percent. Measure it again when the draw changes.
+// the share of that time left, from 100 at the unplug to about 2.5 at the stop. The voltages are
+// estimates: the levels the console kept (one each half hour, 2-point steps) put back through the
+// curve before this one. The draw was not constant either, so expect a few points of error. The
+// points under 3.6 V set where the switch stops: the same voltage as before, within a few mV. At or
+// above the first point is 100%. The history in the console from before 0.21.1 is in the old
+// percent. Measure it again when the draw changes.
 struct BattCurvePt {
   int cellMv;
   int pct;

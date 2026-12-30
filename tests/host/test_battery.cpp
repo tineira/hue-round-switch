@@ -45,8 +45,8 @@ static void testPct() {
   // Between points: linear (3.82 V = 48, 3.95 V = 68: 3.885 V is 58).
   CHECK_EQ(battPctFromCellMv(3885.0f), 58);
   CHECK_EQ(battPctFromMv(1995), 98);  // 1995 mV at the pin is 4.02 V at the cell
-  // The 132.7 h discharge it was measured in (TIN-2090): hours since the unplug at which each
-  // voltage was first read. The level is the share of the time left, 100 to 2.5 (the stop),
+  // The 132.7 h discharge it was measured in (TIN-2090): the hours since the unplug at which each
+  // voltage was first seen. Estimates, from the console's half-hourly levels. The level is the share of the time left, 100 to 2.5 (the stop),
   // within 4 points.
   static const struct { float cellMv, hours; } kRun[] = {
       {4001, 7.7f},   {3988, 18.2f},  {3974, 26.7f},  {3957, 42.2f},  {3943, 47.2f},  {3922, 50.2f},
@@ -77,6 +77,12 @@ static void testPct() {
   CHECK(battPctFromCellMv(3667.0f) > kBattWarnPct);
   CHECK_EQ(battPctFromCellMv(3550.0f), kBattEmptyPct);
   CHECK(battPctFromCellMv(3560.0f) > kBattEmptyPct);
+  // Where a running switch stops, with the hysteresis: within 10 mV of the curve before 0.21.1
+  // (below 3551 mV from 5%, below 3544 mV from 4%).
+  CHECK(!battPctEmpty(battHyst(5, battPctFromCellMv(3561.0f))));
+  CHECK(battPctEmpty(battHyst(5, battPctFromCellMv(3541.0f))));
+  CHECK(!battPctEmpty(battHyst(4, battPctFromCellMv(3553.0f))));
+  CHECK(battPctEmpty(battHyst(4, battPctFromCellMv(3534.0f))));
   // Monotonic from empty to full.
   int last = 0;
   for (int mv = 3200; mv <= 4250; mv += 5) {
@@ -252,8 +258,11 @@ static void testWakeBack() {
   CHECK(battWakeBack(17));
   CHECK(!battWakeBack(kBattBackPct - 1));
   CHECK(!battWakeBack(3));
-  // From pin mV: 17% (about 3.73 V at the cell, Tomas's reading after the reset) ends it.
+  // From pin mV: about 3.73 V at the cell (Tomas's reading after the reset) ends it, and the
+  // lowest voltage that does is within 10 mV of the curve before 0.21.1 (3615 mV).
   CHECK(battWakeBack(battPctFromMv(pinFor(3730.0f))));
+  CHECK(battWakeBack(battPctFromMv(pinFor(3625.0f))));
+  CHECK(!battWakeBack(battPctFromMv(pinFor(3605.0f))));
   CHECK(!battWakeBack(battPctFromMv(pinFor(3560.0f))));
   CHECK(battWakeBack(battPctFromMv(500.0f)));  // under kBattNoneMv: no battery, restart
 }

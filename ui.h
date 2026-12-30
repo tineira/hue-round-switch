@@ -120,7 +120,7 @@ static const int16_t kBattChipW = kBattSignW + 2 + 2 * kBattChipPadX;  // + the 
 //   the current association (wifi_listen.h; 0: the driver's default) and, while on a network, the
 //   received signal in dBm (TIN-1972). A part not known yet is left out. Kept once back on USB.
 //   Fill only (the Classic button disc is too narrow there).
-// - BATT_DBG_MV=1 (TIN-1771 calibration): "1995mV 4.02V 80% w0" (smoothed pin mV, the cell voltage
+// - BATT_DBG_MV=1 (TIN-1771 calibration): "1995mV 4.02V 98% w0" (smoothed pin mV, the cell voltage
 //   from kBattPinPerCell, the level before hysteresis, Wi-Fi drops); "no batt" below kBattNoneMv.
 static const int16_t kBattDbgY = 50;
 static const int16_t kBattDbgY2 = 36;

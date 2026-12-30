@@ -6,7 +6,7 @@ Start a bullet with `Important: ` when the person must know or do something befo
 
 ### 0.21.1 — 2026-12-30
 
-- The battery percentage now follows how long the switch really lasts on a charge, measured over a full charge of five and a half days. Before, it fell too fast in the first hours. Right after this update the percentage can change by a few points, up to about 10 with the battery nearly full; the battery itself lasts the same.
+- The battery percentage now follows how long the switch really lasts on a charge, measured over a full charge of five and a half days. Before, it fell too fast in the first hours. Right after this update the percentage can change by a few points, up to about 12 with the battery nearly full; the battery itself lasts the same.
 - The low-battery sign now appears about a day before the switch stops, and turns red about 10 hours before. The switch stops at the same battery charge as before.
 
 ### 0.21.0 — 2026-12-24
